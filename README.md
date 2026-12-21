@@ -14,7 +14,8 @@
 ## 1. Yêu cầu để chạy ứng dụng (Người dùng cuối)
 
 - **Hệ điều hành:** Windows 10 / 11 (64-bit).
-- **Không cần cài thêm gì** (bản phát hành đã đóng gói sẵn `.NET 10`, `LibVLC`, `FFmpeg/ffprobe` và mô hình AI).
+- **Dung lượng chiếm dụng trên ổ đĩa:** **~916 MB** (gồm `app/` ~517 MB đã tích hợp `.NET 10`, `LibVLC`, `FFmpeg/ffprobe` và `models/` ~400 MB cho toàn bộ AI offline; nếu không dùng tìm kiếm ngữ nghĩa SigLIP 2 chỉ còn ~552 MB).
+- **Không cần cài thêm gì** — chạy trực tiếp từ thư mục trên ổ cứng.
 - **Cách chạy:**
   1. Chạy `LocalVault.Setup.exe` (trong `publish/release/`) để cài mới hoặc cập nhật ứng dụng lên ổ đĩa mong muốn (ví dụ `K:\LocalVault`).
   2. Mở **`<Ổ_ĐĨA>\LocalVault\LocalVault.exe`** để sử dụng.
