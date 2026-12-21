@@ -1,5 +1,7 @@
 using System.IO.Compression;
 using LocalVault.Core.Configuration;
+using LocalVault.Core.Data;
+using LocalVault.Core.Media;
 
 namespace LocalVault.Core.Import;
 
@@ -20,11 +22,13 @@ public sealed class TakeoutInboxWatcherService : IDisposable
     private readonly VaultPaths _paths;
     private readonly VaultConfig _config;
     private readonly ImportQueueService _queue;
+    private readonly VaultRepository? _repo;
     private readonly object _sync = new();
 
     private readonly Dictionary<string, (long Size, DateTime LastWriteUtc)> _seenStableCandidates = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _enqueuedSignatures = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<Guid, string> _taskToZipPath = new();
+    private readonly Dictionary<Guid, (string ZipPath, long Length, long LastWriteTicks, string Signature)> _taskToZipInfo = new();
+    private string ProcessedHistoryFilePath => Path.Combine(_paths.DataDirectory, "inbox_processed_zips.txt");
 
     private Timer? _pollTimer;
     private int _isScanning;
@@ -37,13 +41,40 @@ public sealed class TakeoutInboxWatcherService : IDisposable
     public event Action<string>? InboxZipAutoDeleted;
     public event Action<string>? StatusMessage;
 
-    public TakeoutInboxWatcherService(VaultPaths paths, VaultConfig config, ImportQueueService queue)
+    public TakeoutInboxWatcherService(VaultPaths paths, VaultConfig config, ImportQueueService queue, VaultRepository? repo = null)
     {
         _paths = paths;
         _config = config;
         _queue = queue;
+        _repo = repo;
 
+        LoadProcessedSignatures();
         _queue.TaskFinished += OnQueueTaskFinished;
+    }
+
+    private void LoadProcessedSignatures()
+    {
+        try
+        {
+            if (!File.Exists(ProcessedHistoryFilePath))
+                return;
+            foreach (string line in File.ReadAllLines(ProcessedHistoryFilePath))
+            {
+                if (!string.IsNullOrWhiteSpace(line))
+                    _enqueuedSignatures.Add(line.Trim());
+            }
+        }
+        catch { }
+    }
+
+    private void PersistProcessedSignature(string signature)
+    {
+        try
+        {
+            Directory.CreateDirectory(_paths.DataDirectory);
+            File.AppendAllText(ProcessedHistoryFilePath, signature + Environment.NewLine);
+        }
+        catch { }
     }
 
     public void Start(TimeSpan? pollInterval = null)
@@ -161,7 +192,7 @@ public sealed class TakeoutInboxWatcherService : IDisposable
                 {
                     _enqueuedSignatures.Add(sig);
                     if (added)
-                        _taskToZipPath[queuedTask.TaskId] = fi.FullName;
+                        _taskToZipInfo[queuedTask.TaskId] = (fi.FullName, fi.Length, fi.LastWriteTimeUtc.Ticks, sig);
                 }
 
                 if (added)
@@ -194,30 +225,93 @@ public sealed class TakeoutInboxWatcherService : IDisposable
 
     private void OnQueueTaskFinished(QueuedImportTask task)
     {
-        string? zipPath;
+        (string ZipPath, long Length, long LastWriteTicks, string Signature) zipInfo;
         lock (_sync)
         {
-            if (!_taskToZipPath.Remove(task.TaskId, out zipPath))
+            if (!_taskToZipInfo.Remove(task.TaskId, out zipInfo))
                 return;
+        }
+
+        // Lưu chữ ký gói ZIP đã xử lý xong (kể cả giữ lại file ZIP) để lần mở app sau không quét/băm lại (BUG-001)
+        if (task.Status is QueueTaskStatus.Completed or QueueTaskStatus.CompletedWithWarnings && task.Report is { FailedCount: 0 })
+        {
+            PersistProcessedSignature(zipInfo.Signature);
         }
 
         if (!_config.AutoDeleteVerifiedTakeoutZip)
             return;
 
-        // An toàn tuyệt đối: CHỈ xóa file ZIP khi đợt nhập thành công hoàn toàn (0 lỗi, có dữ liệu được nhập/đối soát trùng)
+        // An toàn tuyệt đối (DATA-001 / #1 & #2): CHỈ xóa file ZIP khi:
+        // - Đợt nhập hoàn tất không có bất kỳ lỗi nào (FailedCount == 0, Errors == 0)
+        // - Không có tệp không hỗ trợ bị bỏ qua (SkippedUnsupportedCount == 0)
+        // - Không có sidecar JSON lỗi cú pháp hoặc mơ hồ (MalformedMetadataCount == 0, AmbiguousMetadataCount == 0)
+        // - Có ít nhất 1 mục media được nhập hoặc đối soát trùng hợp lệ
+        // - Chính xác phiên bản file ZIP trên đĩa (kích thước + thời gian sửa) khớp với bản vừa kiểm tra
         if (task.Status != QueueTaskStatus.Completed || task.Report is not { } r)
             return;
-        if (r.FailedCount > 0 || (r.ImportedCount == 0 && r.DuplicatePendingCount == 0))
+        if (!r.IsFullyVerifiedWithoutErrors)
             return;
+        if (r.ImportedCount == 0 && r.DuplicatePendingCount == 0)
+            return;
+
+        // TB-01 / IO-01: Đối chiếu lại toàn bộ tệp đích đã commit trong đợt nhập này ngay tại thời điểm quyết định xóa ZIP!
+        if (_repo is not null)
+        {
+            if (r.ImportedCount > 0 && r.JobId <= 0)
+                return;
+
+            var committedTargets = r.JobId > 0
+                ? _repo.GetCommittedTargetsForJob(r.JobId)
+                : new List<(string TargetRelativePath, string? Sha256)>();
+
+            if (r.ImportedCount > 0 && committedTargets.Count < r.ImportedCount)
+            {
+                StatusMessage?.Invoke($"Giữ lại '{Path.GetFileName(zipInfo.ZipPath)}' vì danh sách tệp đích đã xác minh ({committedTargets.Count}) ít hơn số tệp nhập ({r.ImportedCount}).");
+                return;
+            }
+
+            foreach (var (targetRel, expectedSha) in committedTargets)
+            {
+                string full = _paths.ToFullPath(targetRel);
+                if (!File.Exists(full))
+                {
+                    StatusMessage?.Invoke($"Giữ lại '{Path.GetFileName(zipInfo.ZipPath)}' vì phát hiện tệp đích bị thiếu: {targetRel}");
+                    return;
+                }
+                if (!string.IsNullOrWhiteSpace(expectedSha))
+                {
+                    try
+                    {
+                        string actualSha = Sha256Hasher.ComputeFileHashAsync(full).GetAwaiter().GetResult();
+                        if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                        {
+                            StatusMessage?.Invoke($"Giữ lại '{Path.GetFileName(zipInfo.ZipPath)}' vì tệp đích bị sai SHA-256: {targetRel}");
+                            return;
+                        }
+                    }
+                    catch
+                    {
+                        return;
+                    }
+                }
+            }
+        }
 
         try
         {
-            if (File.Exists(zipPath))
+            if (!File.Exists(zipInfo.ZipPath))
+                return;
+
+            var currentFi = new FileInfo(zipInfo.ZipPath);
+            if (currentFi.Length != zipInfo.Length || currentFi.LastWriteTimeUtc.Ticks != zipInfo.LastWriteTicks)
             {
-                File.Delete(zipPath);
-                InboxZipAutoDeleted?.Invoke(zipPath);
-                StatusMessage?.Invoke($"Đã tự xóa gói ZIP sau khi xác minh SHA-256 thành công 100%: {Path.GetFileName(zipPath)}");
+                StatusMessage?.Invoke($"Giữ lại '{currentFi.Name}' vì tệp đã thay đổi sau khi xếp hàng đợi.");
+                return;
             }
+
+            File.Delete(zipInfo.ZipPath);
+            InboxZipAutoDeleted?.Invoke(zipInfo.ZipPath);
+            StatusMessage?.Invoke($"Đã tự xóa gói ZIP sau khi xác minh SHA-256 thành công 100%: {Path.GetFileName(zipInfo.ZipPath)}");
         }
         catch
         {

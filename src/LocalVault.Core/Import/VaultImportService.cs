@@ -344,6 +344,8 @@ public sealed class VaultImportService
             combinedReport.DeferredMetadataStoredCount += zipReport.DeferredMetadataStoredCount;
             combinedReport.DeferredMetadataMatchedCount += zipReport.DeferredMetadataMatchedCount;
             combinedReport.AmbiguousMetadataCount += zipReport.AmbiguousMetadataCount;
+            combinedReport.MalformedMetadataCount += zipReport.MalformedMetadataCount;
+            combinedReport.SkippedUnsupportedCount += zipReport.SkippedUnsupportedCount;
             combinedReport.FailedCount += zipReport.FailedCount;
             combinedReport.Warnings.AddRange(zipReport.Warnings);
             combinedReport.Errors.AddRange(zipReport.Errors);
@@ -645,7 +647,21 @@ public sealed class VaultImportService
         // Ước lượng tổng dung lượng chưa nén của các entry media trước khi nhập
         long estimatedMediaBytes = 0;
         int totalMediaEntries = 0;
+        int malformedJsonCount = 0;
+        int skippedUnsupportedCount = 0;
+        var malformedJsonWarnings = new List<string>();
+        var skippedUnsupportedWarnings = new List<string>();
         var inBatchJsonByKey = new Dictionary<string, List<ParsedTakeoutJson>>(StringComparer.OrdinalIgnoreCase);
+        var inBatchJsonByDirAndKey = new Dictionary<string, List<ParsedTakeoutJson>>(StringComparer.OrdinalIgnoreCase);
+        var inBatchMediaCountByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        static string BuildDirAndKey(string dir, string key) => $"{dir}\u001f{key}";
+        static bool IsKnownTakeoutSystemEntry(string fileName) =>
+            fileName.Equals("metadata.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("archive_browser.html", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("print-subscriptions.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("shared_album_comments.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("user-generated-memory-titles.json", StringComparison.OrdinalIgnoreCase);
 
         // Pass 1: Đọc trước toàn bộ mục lục & JSON siêu nhẹ từ tất cả các file ZIP được truyền vào
         foreach (string zipPath in zipFilePaths)
@@ -670,12 +686,32 @@ public sealed class VaultImportService
                             inBatchJsonByKey[parsed.MatchKey] = list;
                         }
                         list.Add(parsed);
+
+                        string dirKey = BuildDirAndKey(parsed.EntryDirectory, parsed.MatchKey);
+                        if (!inBatchJsonByDirAndKey.TryGetValue(dirKey, out var dirList))
+                        {
+                            dirList = new List<ParsedTakeoutJson>();
+                            inBatchJsonByDirAndKey[dirKey] = dirList;
+                        }
+                        dirList.Add(parsed);
+                    }
+                    else
+                    {
+                        malformedJsonCount++;
+                        malformedJsonWarnings.Add($"Sidecar JSON lỗi cú pháp hoặc không đọc được: '{entry.FullName}' (đã chặn tự xóa ZIP).");
                     }
                 }
                 else if (MediaFormats.IsSupportedMedia(entry.Name))
                 {
                     totalMediaEntries++;
                     estimatedMediaBytes += entry.Length;
+                    string mk = TakeoutMetadataParser.ComputeMatchKey(entry.Name);
+                    inBatchMediaCountByKey[mk] = inBatchMediaCountByKey.TryGetValue(mk, out int existingCnt) ? existingCnt + 1 : 1;
+                }
+                else if (!IsKnownTakeoutSystemEntry(entry.Name))
+                {
+                    skippedUnsupportedCount++;
+                    skippedUnsupportedWarnings.Add($"Bỏ qua tệp định dạng không hỗ trợ trong ZIP: '{entry.FullName}' (đã chặn tự xóa ZIP).");
                 }
             }
         }
@@ -687,11 +723,20 @@ public sealed class VaultImportService
                 $"Không đủ dung lượng trống cho gói Takeout. Cần tối thiểu {FormatGb(reqBytes)}, hiện còn {FormatGb(freeBytes)}.");
         }
 
-        var report = new ImportReport { TotalSourceMediaFiles = totalMediaEntries };
+        var report = new ImportReport
+        {
+            TotalSourceMediaFiles = totalMediaEntries,
+            MalformedMetadataCount = malformedJsonCount,
+            SkippedUnsupportedCount = skippedUnsupportedCount
+        };
+        report.Warnings.AddRange(malformedJsonWarnings);
+        report.Warnings.AddRange(skippedUnsupportedWarnings);
         long jobId = _repo.CreateImportJob("takeout_zip", string.Join(";", zipFilePaths), totalMediaEntries);
         report.JobId = jobId;
 
-        var usedInBatchJsonKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedInBatchJsons = new HashSet<ParsedTakeoutJson>();
+        var conflictedMatchKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var inBatchSourceDirs = new Dictionary<long, string>();
         int processed = 0;
         long processedZipBytes = 0;
 
@@ -722,39 +767,75 @@ public sealed class VaultImportService
                         report.DuplicatePendingCount));
 
                     string matchKey = TakeoutMetadataParser.ComputeMatchKey(entry.Name);
+                    string entryDir = TakeoutMetadataParser.NormalizeArchiveDirectory(entry.FullName);
+                    string dirAndKey = BuildDirAndKey(entryDir, matchKey);
                     string? albumName = TakeoutMetadataParser.ExtractAlbumName(entry.FullName);
                     ParsedTakeoutJson? matchedJson = null;
+                    long? matchedPendingMetadataId = null;
 
-                    // 1. Thử khớp với JSON trong cùng lô ZIP
-                    if (inBatchJsonByKey.TryGetValue(matchKey, out var candidates))
+                    // 1a. Ưu tiên khớp chính xác theo (thư mục nguồn + tên chuẩn hóa) trong cùng lô ZIP
+                    if (inBatchJsonByDirAndKey.TryGetValue(dirAndKey, out var dirCandidates))
                     {
-                        if (candidates.Count == 1)
+                        if (dirCandidates.Count == 1)
                         {
-                            matchedJson = candidates[0];
-                            usedInBatchJsonKeys.Add(matchKey);
+                            matchedJson = dirCandidates[0];
+                            usedInBatchJsons.Add(matchedJson);
                             albumName ??= matchedJson.AlbumName;
                         }
-                        else if (candidates.Count > 1)
+                        else if (dirCandidates.Count > 1)
                         {
-                            // Nếu nhiều JSON cùng trỏ 1 ảnh (ví dụ bản ở thư mục Năm + bản ở thư mục Album cùng timestamp)
-                            var distinctTimestamps = candidates.Select(c => c.PhotoTakenTimeUtc).Distinct().ToList();
-                            if (distinctTimestamps.Count == 1)
+                            if (AreTakeoutMetadataConsistent(dirCandidates))
                             {
-                                matchedJson = candidates.FirstOrDefault(c => !string.IsNullOrEmpty(c.AlbumName)) ?? candidates[0];
-                                usedInBatchJsonKeys.Add(matchKey);
-                                albumName ??= candidates.Select(c => c.AlbumName).FirstOrDefault(a => !string.IsNullOrEmpty(a));
+                                matchedJson = dirCandidates.FirstOrDefault(c => !string.IsNullOrEmpty(c.AlbumName)) ?? dirCandidates[0];
+                                foreach (var c in dirCandidates) usedInBatchJsons.Add(c);
+                                albumName ??= dirCandidates.Select(c => c.AlbumName).FirstOrDefault(a => !string.IsNullOrEmpty(a));
                             }
                             else
                             {
-                                // Không tự đoán bừa khi có mâu thuẫn rõ ràng!
+                                conflictedMatchKeys.Add(matchKey);
                                 report.AmbiguousMetadataCount++;
-                                report.Warnings.Add($"Mơ hồ metadata JSON cho '{entry.FullName}': có {candidates.Count} JSON khác thời điểm chụp; bỏ qua tự ghép.");
+                                report.Warnings.Add($"Mơ hồ metadata JSON trong cùng thư mục cho '{entry.FullName}': có {dirCandidates.Count} JSON khác nội dung/thời điểm chụp; bỏ qua tự ghép.");
                             }
+                        }
+                    }
+                    // 1b. Chỉ fallback sang ghép xuyên thư mục khi tên tệp là DUY NHẤT trong cả lô media (tránh gán nhầm JSON thư mục A sang ảnh khác cùng tên ở thư mục B!)
+                    else if (inBatchJsonByKey.TryGetValue(matchKey, out var candidates))
+                    {
+                        int mediaWithSameKey = inBatchMediaCountByKey.TryGetValue(matchKey, out int cnt) ? cnt : 1;
+                        if (mediaWithSameKey == 1)
+                        {
+                            if (candidates.Count == 1)
+                            {
+                                matchedJson = candidates[0];
+                                usedInBatchJsons.Add(matchedJson);
+                                albumName ??= matchedJson.AlbumName;
+                            }
+                            else if (candidates.Count > 1)
+                            {
+                                if (AreTakeoutMetadataConsistent(candidates))
+                                {
+                                    matchedJson = candidates.FirstOrDefault(c => !string.IsNullOrEmpty(c.AlbumName)) ?? candidates[0];
+                                    foreach (var c in candidates) usedInBatchJsons.Add(c);
+                                    albumName ??= candidates.Select(c => c.AlbumName).FirstOrDefault(a => !string.IsNullOrEmpty(a));
+                                }
+                                else
+                                {
+                                    conflictedMatchKeys.Add(matchKey);
+                                    report.AmbiguousMetadataCount++;
+                                    report.Warnings.Add($"Mơ hồ metadata JSON cho '{entry.FullName}': có {candidates.Count} JSON khác nội dung/thời điểm chụp; bỏ qua tự ghép.");
+                                }
+                            }
+                        }
+                        else
+                        {
+                            // Nhiều ảnh cùng tên ở các thư mục khác nhau và ảnh này không có sidecar cùng thư mục -> không được mượn JSON của thư mục khác!
+                            report.AmbiguousMetadataCount++;
+                            report.Warnings.Add($"Không tự ghép JSON khác thư mục cho '{entry.FullName}' vì có {mediaWithSameKey} ảnh trùng tên '{entry.Name}' trong lô.");
                         }
                     }
 
                     // 2. Nếu chưa thấy trong lô này, kiểm tra bảng pending_takeout_metadata từ các ZIP trước
-                    //    (Không trộn metadata công khai với Locked Folder)
+                    //    (Không trộn metadata công khai với Locked Folder, và chỉ xóa pending SAU KHI import thành công!)
                     if (matchedJson is null && targetContext?.MarkAsLocked != true)
                     {
                         var pendingList = _repo.FindPendingTakeoutMetadataByKey(matchKey);
@@ -776,8 +857,7 @@ public sealed class VaultImportService
                                 AlbumName = pm.AlbumName
                             };
                             albumName ??= pm.AlbumName;
-                            _repo.DeletePendingTakeoutMetadata(pm.Id);
-                            report.DeferredMetadataMatchedCount++;
+                            matchedPendingMetadataId = pm.Id;
                         }
                         else if (pendingList.Count > 1)
                         {
@@ -786,6 +866,7 @@ public sealed class VaultImportService
                         }
                     }
 
+                    int failedBefore = report.FailedCount;
                     await using var entryStream = entry.Open();
                     await ProcessSingleStreamAsync(
                         jobId: jobId,
@@ -798,7 +879,16 @@ public sealed class VaultImportService
                         matchedTakeoutJson: matchedJson,
                         report: report,
                         targetContext: targetContext,
-                        ct: ct).ConfigureAwait(false);
+                        ct: ct,
+                        sourceDirectory: entryDir,
+                        inBatchSourceDirs: inBatchSourceDirs).ConfigureAwait(false);
+
+                    // Chỉ giải phóng bản ghi pending sau khi tệp media đã commit hoặc đối soát trùng thành công (không lỗi)
+                    if (matchedPendingMetadataId.HasValue && report.FailedCount == failedBefore)
+                    {
+                        _repo.DeletePendingTakeoutMetadata(matchedPendingMetadataId.Value);
+                        report.DeferredMetadataMatchedCount++;
+                    }
 
                     processedZipBytes += entry.Length;
                     progress?.Report(new ImportProgressInfo(
@@ -813,12 +903,28 @@ public sealed class VaultImportService
             }
 
             // Pass 3: Xử lý các JSON còn lại chưa khớp trong lô ZIP này -> Ghép trễ với ảnh từ các ZIP trước, hoặc lưu vào bảng chờ cho ZIP sau!
+            // Tuyệt đối bỏ qua các matchKey đã bị đánh dấu xung đột/mơ hồ ở Pass 2 (DATA-006) hoặc có >=2 JSON xung đột trong Pass 3 (TB-03)!
             foreach (var kv in inBatchJsonByKey)
             {
-                if (usedInBatchJsonKeys.Contains(kv.Key))
+                if (conflictedMatchKeys.Contains(kv.Key))
                     continue;
 
-                foreach (var jsonMeta in kv.Value)
+                var unusedForKey = kv.Value.Where(j => !usedInBatchJsons.Contains(j)).ToList();
+                if (unusedForKey.Count == 0)
+                    continue;
+
+                if (unusedForKey.Count > 1 && !AreTakeoutMetadataConsistent(unusedForKey))
+                {
+                    report.AmbiguousMetadataCount++;
+                    report.Warnings.Add($"Mơ hồ metadata trễ cho '{kv.Key}': có {unusedForKey.Count} JSON khác nội dung/thời điểm chụp; không tự ghép.");
+                    continue;
+                }
+
+                var toProcess = unusedForKey.Count > 1
+                    ? new List<ParsedTakeoutJson> { unusedForKey.FirstOrDefault(c => !string.IsNullOrEmpty(c.AlbumName)) ?? unusedForKey[0] }
+                    : unusedForKey;
+
+                foreach (var jsonMeta in toProcess)
                 {
                     var waitingMedia = _repo.FindWaitingTakeoutMediaByKey(jsonMeta.MatchKey, isLocked: targetContext?.MarkAsLocked == true);
                     if (waitingMedia.Count == 1)
@@ -1000,7 +1106,9 @@ public sealed class VaultImportService
         ParsedTakeoutJson? matchedTakeoutJson,
         ImportReport report,
         CancellationToken ct,
-        ImportTargetContext? targetContext = null)
+        ImportTargetContext? targetContext = null,
+        string? sourceDirectory = null,
+        Dictionary<long, string>? inBatchSourceDirs = null)
     {
         MediaKind? kind = MediaFormats.DetectKind(originalFileName);
         if (kind is null)
@@ -1010,12 +1118,20 @@ public sealed class VaultImportService
         string ext = Path.GetExtension(originalFileName).ToLowerInvariant();
         string tempPartRel = $"staging/temp/{Guid.NewGuid():N}{ext}.part";
         string tempPartFull = _paths.ToFullPath(tempPartRel);
+        string? movedVaultFile = null;
+        long? insertedMediaId = null;
 
         try
         {
             // Bước 1: COPYING -> ghi ra .part trong staging/temp và tính SHA-256 trong 1 lượt đọc
             _repo.UpdateImportItemState(importItemId, ImportItemState.Copying, tempPartRelativePath: tempPartRel);
             var (sha256, bytesWritten) = await Sha256Hasher.CopyAndHashAsync(sourceStream, tempPartFull, ct).ConfigureAwait(false);
+
+            // TB-02: Từ chối tệp 0 byte (rỗng/hỏng) thay vì nhập thành công rồi cho xóa ZIP!
+            if (bytesWritten == 0)
+            {
+                throw new InvalidDataException($"Tệp rỗng 0 byte không hợp lệ: '{originalFileName}'.");
+            }
 
             // Bước 2: VERIFIED -> xác minh lại tệp .part đã ghi trên đĩa khớp SHA-256
             string verifyHash = await Sha256Hasher.ComputeFileHashAsync(tempPartFull, ct).ConfigureAwait(false);
@@ -1030,9 +1146,28 @@ public sealed class VaultImportService
             var existing = _repo.FindActiveBySha256(sha256, onlyLocked: targetIsLocked);
             if (existing is not null)
             {
+                bool existingPhysicallyValid = await VerifyExistingPhysicalFileAsync(existing, sha256, ct).ConfigureAwait(false);
+
+                if (!existingPhysicallyValid)
+                {
+                    // Tuyệt đối KHÔNG xóa staging và KHÔNG cho tự xóa ZIP nguồn khi bản vật lý trong kho bị thiếu/hỏng!
+                    // Chuyển sang staging/quarantine/ để StartupRecoveryService không tự dọn mất khi mở lại app (DATA-005).
+                    string quarantineDir = Path.Combine(_paths.StagingDirectory, "quarantine");
+                    Directory.CreateDirectory(quarantineDir);
+                    string quarantineFull = EnsureUniquePath(Path.Combine(quarantineDir, $"{sha256[..12]}_{Path.GetFileName(originalFileName)}"));
+                    File.Move(tempPartFull, quarantineFull, overwrite: false);
+                    string quarantineRel = _paths.ToRelativePosixPath(quarantineFull);
+
+                    string errMsg = $"Tệp gốc trong kho bị thiếu hoặc sai SHA-256 ({existing.RelativePath}). Đã cất bản cứu hộ tại '{quarantineRel}' và chặn xóa nguồn để phục hồi.";
+                    _repo.UpdateImportItemState(importItemId, ImportItemState.Failed, tempPartRelativePath: quarantineRel, sha256: sha256, errorMessage: errMsg);
+                    report.FailedCount++;
+                    report.Errors.Add(errMsg);
+                    return;
+                }
+
                 // Nếu cùng là ảnh lặp giữa thư mục Năm & Album của Takeout và người dùng yêu cầu KHÔNG tự bỏ qua mọi ảnh trùng:
                 // -> Đưa vào danh sách Duplicate Pending (KHÔNG tự ghi đè/xóa/bỏ qua).
-                // Với trùng tuyệt đối 100% SHA-256, không cần giữ bản copy vật lý thừa trong staging vì ảnh cũ trong kho giống hệt từng bit.
+                // Với trùng tuyệt đối 100% SHA-256 đã xác minh bản vật lý còn nguyên vẹn, không cần giữ bản copy thừa trong staging.
                 var inspectionDup = await _inspector.InspectAsync(tempPartFull, kind.Value, originalFileName, ct).ConfigureAwait(false);
                 DateTime? dupDateTaken = matchedTakeoutJson?.PhotoTakenTimeUtc ?? inspectionDup.DateTakenUtc;
 
@@ -1062,6 +1197,13 @@ public sealed class VaultImportService
 
             // Bước 4: Đọc metadata & xác định ngày chụp chuẩn + thư mục Năm/Quý
             var inspection = await _inspector.InspectAsync(tempPartFull, kind.Value, originalFileName, ct).ConfigureAwait(false);
+
+            // IO-03: Chặn tệp giả đuôi, 15-byte rác, ảnh cắt cụt hoặc video không đọc được bằng ffprobe (vẫn cho qua RAW hợp lệ!)
+            if (!_inspector.ValidateMediaFormatAndReadability(tempPartFull, kind.Value, ext, inspection, out string? invalidFormatReason))
+            {
+                throw new InvalidDataException(invalidFormatReason ?? $"Tệp media không hợp lệ hoặc không đọc được: '{originalFileName}'.");
+            }
+
             string livePairKey = ComputeLivePairKey(originalFileName);
 
             DateTime importedNowUtc = DateTime.UtcNow;
@@ -1076,7 +1218,7 @@ public sealed class VaultImportService
             if (kind.Value == MediaKind.Video && IsEligibleAppleLiveVideo(ext, inspection.DurationMs, bytesWritten))
             {
                 var candidateImages = _repo.FindPairingCandidateImages(livePairKey, isLocked: targetIsLocked);
-                var matchedImg = SelectBestLivePairMatch(candidateImages, effectiveDateTaken);
+                var matchedImg = SelectBestLivePairMatch(candidateImages, effectiveDateTaken, dateSource, sourceDirectory, inBatchSourceDirs);
                 if (matchedImg is not null)
                 {
                     string imgFull = _paths.ToFullPath(matchedImg.RelativePath);
@@ -1086,9 +1228,10 @@ public sealed class VaultImportService
 
                     Directory.CreateDirectory(imgDir);
                     File.Move(tempPartFull, liveTargetFull, overwrite: false);
+                    ApplyReadOnlyProtectionIfEnabled(liveTargetFull);
                     string liveRel = _paths.ToRelativePosixPath(liveTargetFull);
 
-                    _repo.AttachLiveVideoToImage(matchedImg.Id, liveRel, inspection.DurationMs);
+                    _repo.AttachLiveVideoToImage(matchedImg.Id, liveRel, inspection.DurationMs, sha256, bytesWritten);
                     _repo.UpdateImportItemState(importItemId, ImportItemState.Committed, targetRelativePath: liveRel, sha256: sha256);
                     report.ImportedCount++;
                     return;
@@ -1107,6 +1250,7 @@ public sealed class VaultImportService
                 Directory.CreateDirectory(targetDir);
 
             File.Move(tempPartFull, targetFullPath, overwrite: false);
+            movedVaultFile = targetFullPath;
             ApplyReadOnlyProtectionIfEnabled(targetFullPath);
             _repo.UpdateImportItemState(importItemId, ImportItemState.MovedToVault, targetRelativePath: targetRelPath, sha256: sha256);
 
@@ -1120,7 +1264,10 @@ public sealed class VaultImportService
                 var candidateVideos = _repo.FindPairingCandidateShortVideos(livePairKey, isLocked: targetIsLocked);
                 var matchedVideo = SelectBestLivePairMatch(
                     candidateVideos.Where(v => IsEligibleAppleLiveVideo(v.Extension, v.DurationMs, v.FileSize)).ToList(),
-                    effectiveDateTaken);
+                    effectiveDateTaken,
+                    dateSource,
+                    sourceDirectory,
+                    inBatchSourceDirs);
 
                 if (matchedVideo is not null)
                 {
@@ -1165,6 +1312,8 @@ public sealed class VaultImportService
                 PerceptualHash = perceptualHash,
                 RelativePath = targetRelPath,
                 LiveVideoRelativePath = pairedLiveVideoRel,
+                LiveVideoSha256 = absorbedShortVideo?.Sha256,
+                LiveVideoFileSize = absorbedShortVideo?.FileSize,
                 LivePairKey = livePairKey,
                 ThumbnailRelativePath = thumbRel,
                 OriginalFileName = originalFileName,
@@ -1196,6 +1345,7 @@ public sealed class VaultImportService
             };
 
             long mediaId = _repo.InsertMedia(mediaItem);
+            insertedMediaId = mediaId;
 
             // Nếu vừa hấp thụ 1 bản ghi video ngắn rời thành companion video của Live Photo -> gỡ bản ghi video rời trên Timeline
             if (absorbedShortVideo is not null)
@@ -1218,10 +1368,30 @@ public sealed class VaultImportService
             }
 
             _repo.UpdateImportItemState(importItemId, ImportItemState.Committed, targetRelativePath: targetRelPath, sha256: sha256);
+            if (inBatchSourceDirs is not null && sourceDirectory is not null)
+                inBatchSourceDirs[mediaId] = sourceDirectory;
+            insertedMediaId = null;
+            movedVaultFile = null;
             report.ImportedCount++;
         }
         catch (Exception ex)
         {
+            // TB-05: Rollback bản ghi DB & tệp vừa chuyển vào kho nếu bước gắn album sau InsertMedia gặp lỗi!
+            if (insertedMediaId.HasValue)
+            {
+                try { _repo.DeleteMediaRecordPermanently(insertedMediaId.Value); } catch { }
+            }
+            if (!string.IsNullOrEmpty(movedVaultFile) && File.Exists(movedVaultFile))
+            {
+                try
+                {
+                    var attrs = File.GetAttributes(movedVaultFile);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(movedVaultFile, attrs & ~FileAttributes.ReadOnly);
+                    File.Delete(movedVaultFile);
+                }
+                catch { }
+            }
             TryDeleteFile(tempPartFull);
             _repo.UpdateImportItemState(importItemId, ImportItemState.Failed, errorMessage: ex.Message);
             report.FailedCount++;
@@ -1244,7 +1414,9 @@ public sealed class VaultImportService
         long fileSizeBytes,
         ImportReport report,
         CancellationToken ct,
-        ImportTargetContext? targetContext = null)
+        ImportTargetContext? targetContext = null,
+        string? sourceDirectory = null,
+        Dictionary<long, string>? inBatchSourceDirs = null)
     {
         MediaKind? kind = MediaFormats.DetectKind(originalFileName);
         if (kind is null)
@@ -1253,6 +1425,7 @@ public sealed class VaultImportService
         long importItemId = _repo.CreateImportItem(jobId, sourceFullPath);
         string ext = Path.GetExtension(originalFileName).ToLowerInvariant();
         string? movedTargetFullPath = null;
+        long? insertedMediaId = null;
 
         try
         {
@@ -1260,11 +1433,21 @@ public sealed class VaultImportService
             string sha256 = await Sha256Hasher.ComputeFileHashAsync(sourceFullPath, ct).ConfigureAwait(false);
             _repo.UpdateImportItemState(importItemId, ImportItemState.Verified, tempPartRelativePath: SameVolumeMoveMarker, sha256: sha256);
 
-            // Bước 2: Kiểm tra trùng tuyệt đối SHA-256 -> nếu trùng, GIỮ NGUYÊN tệp nguồn bên ngoài!
+            // Bước 2: Kiểm tra trùng tuyệt đối SHA-256 -> xác minh bản vật lý trong kho trước khi coi là duplicate (DATA-008)!
             bool targetIsLocked = targetContext?.MarkAsLocked == true;
             var existing = _repo.FindActiveBySha256(sha256, onlyLocked: targetIsLocked);
             if (existing is not null)
             {
+                bool existingPhysicallyValid = await VerifyExistingPhysicalFileAsync(existing, sha256, ct).ConfigureAwait(false);
+                if (!existingPhysicallyValid)
+                {
+                    string errMsg = $"Tệp gốc trong kho bị thiếu hoặc sai SHA-256 ({existing.RelativePath}). Giữ nguyên tệp nguồn '{sourceFullPath}' và không đánh dấu trùng.";
+                    _repo.UpdateImportItemState(importItemId, ImportItemState.Failed, tempPartRelativePath: SameVolumeMoveMarker, sha256: sha256, errorMessage: errMsg);
+                    report.FailedCount++;
+                    report.Errors.Add(errMsg);
+                    return;
+                }
+
                 var inspectionDup = await _inspector.InspectAsync(sourceFullPath, kind.Value, originalFileName, ct).ConfigureAwait(false);
 
                 _repo.InsertDuplicateCandidate(new DuplicateCandidate
@@ -1290,6 +1473,13 @@ public sealed class VaultImportService
 
             // Bước 3: Đọc metadata & xác định thư mục đích Năm/Quý
             var inspection = await _inspector.InspectAsync(sourceFullPath, kind.Value, originalFileName, ct).ConfigureAwait(false);
+
+            // IO-03: Chặn di chuyển tệp giả đuôi hoặc không đọc được vào kho (giữ nguyên tệp nguồn!)
+            if (!_inspector.ValidateMediaFormatAndReadability(sourceFullPath, kind.Value, ext, inspection, out string? invalidFormatReason))
+            {
+                throw new InvalidDataException(invalidFormatReason ?? $"Tệp media không hợp lệ hoặc không đọc được: '{originalFileName}'.");
+            }
+
             string livePairKey = ComputeLivePairKey(originalFileName);
             DateTime importedNowUtc = DateTime.UtcNow;
             DateTime? effectiveDateTaken = inspection.DateTakenUtc ?? importedNowUtc;
@@ -1315,7 +1505,7 @@ public sealed class VaultImportService
 
                     _repo.UpdateImportItemState(importItemId, ImportItemState.MovedToVault,
                         tempPartRelativePath: SameVolumeMoveMarker, targetRelativePath: liveRel, sha256: sha256);
-                    _repo.AttachLiveVideoToImage(matchedImg.Id, liveRel, inspection.DurationMs);
+                    _repo.AttachLiveVideoToImage(matchedImg.Id, liveRel, inspection.DurationMs, sha256, fileSizeBytes);
                     _repo.UpdateImportItemState(importItemId, ImportItemState.Committed,
                         tempPartRelativePath: SameVolumeMoveMarker, targetRelativePath: liveRel, sha256: sha256);
                     movedTargetFullPath = null;
@@ -1352,7 +1542,10 @@ public sealed class VaultImportService
                 var candidateVideos = _repo.FindPairingCandidateShortVideos(livePairKey, isLocked: targetIsLocked);
                 var matchedVideo = SelectBestLivePairMatch(
                     candidateVideos.Where(v => IsEligibleAppleLiveVideo(v.Extension, v.DurationMs, v.FileSize)).ToList(),
-                    effectiveDateTaken);
+                    effectiveDateTaken,
+                    dateSource,
+                    sourceDirectory,
+                    inBatchSourceDirs);
 
                 if (matchedVideo is not null)
                 {
@@ -1394,6 +1587,8 @@ public sealed class VaultImportService
                 PerceptualHash = perceptualHash,
                 RelativePath = targetRelPath,
                 LiveVideoRelativePath = pairedLiveVideoRel,
+                LiveVideoSha256 = absorbedShortVideo?.Sha256,
+                LiveVideoFileSize = absorbedShortVideo?.FileSize,
                 LivePairKey = livePairKey,
                 ThumbnailRelativePath = thumbRel,
                 OriginalFileName = originalFileName,
@@ -1419,6 +1614,7 @@ public sealed class VaultImportService
             };
 
             long mediaId = _repo.InsertMedia(mediaItem);
+            insertedMediaId = mediaId;
 
             if (absorbedShortVideo is not null)
                 _repo.DeleteMediaRecordPermanently(absorbedShortVideo.Id);
@@ -1428,11 +1624,18 @@ public sealed class VaultImportService
 
             _repo.UpdateImportItemState(importItemId, ImportItemState.Committed,
                 tempPartRelativePath: SameVolumeMoveMarker, targetRelativePath: targetRelPath, sha256: sha256);
+            insertedMediaId = null;
             movedTargetFullPath = null;
             report.ImportedCount++;
         }
         catch (Exception ex)
         {
+            // TB-05: Rollback bản ghi DB nếu bước gắn album lỗi sau InsertMedia!
+            if (insertedMediaId.HasValue)
+            {
+                try { _repo.DeleteMediaRecordPermanently(insertedMediaId.Value); } catch { }
+            }
+
             // Nếu đã di chuyển tệp vào kho nhưng chưa commit DB -> lập tức trả tệp về đúng vị trí nguồn ban đầu!
             if (!string.IsNullOrEmpty(movedTargetFullPath) && File.Exists(movedTargetFullPath) && !File.Exists(sourceFullPath))
             {
@@ -1507,6 +1710,16 @@ public sealed class VaultImportService
             return false;
 
         long importItemId = _repo.CreateImportItem(jobId, sourceFullPath);
+        bool existingPhysicallyValid = await VerifyExistingPhysicalFileAsync(existing, fullSha, ct).ConfigureAwait(false);
+        if (!existingPhysicallyValid)
+        {
+            string errMsg = $"Tệp gốc trong kho bị thiếu hoặc sai SHA-256 ({existing.RelativePath}). Giữ nguyên tệp nguồn '{sourceFullPath}' và không đánh dấu trùng.";
+            _repo.UpdateImportItemState(importItemId, ImportItemState.Failed, sha256: fullSha, errorMessage: errMsg);
+            report.FailedCount++;
+            report.Errors.Add(errMsg);
+            return true;
+        }
+
         var inspectionDup = await _inspector.InspectAsync(sourceFullPath, kind.Value, originalFileName, ct).ConfigureAwait(false);
 
         _repo.InsertDuplicateCandidate(new DuplicateCandidate
@@ -1528,6 +1741,47 @@ public sealed class VaultImportService
         _repo.UpdateImportItemState(importItemId, ImportItemState.DuplicatePending, sha256: fullSha);
         report.DuplicatePendingCount++;
         return true;
+    }
+
+    private static bool AreTakeoutMetadataConsistent(IReadOnlyList<ParsedTakeoutJson> list)
+    {
+        if (list.Count <= 1)
+            return true;
+
+        var first = list[0];
+        for (int i = 1; i < list.Count; i++)
+        {
+            var cur = list[i];
+            if (cur.PhotoTakenTimeUtc != first.PhotoTakenTimeUtc)
+                return false;
+            if (!string.Equals(cur.Description?.Trim() ?? string.Empty, first.Description?.Trim() ?? string.Empty, StringComparison.Ordinal))
+                return false;
+            if (cur.IsFavorite != first.IsFavorite || cur.IsArchived != first.IsArchived || cur.IsTrashed != first.IsTrashed)
+                return false;
+        }
+        return true;
+    }
+
+    private async Task<bool> VerifyExistingPhysicalFileAsync(MediaItem existing, string expectedSha256, CancellationToken ct)
+    {
+        string relToCheck = string.Equals(existing.LiveVideoSha256, expectedSha256, StringComparison.OrdinalIgnoreCase)
+                            && !string.IsNullOrWhiteSpace(existing.LiveVideoRelativePath)
+            ? existing.LiveVideoRelativePath
+            : existing.RelativePath;
+
+        string existingFull = _paths.ToFullPath(relToCheck);
+        if (!File.Exists(existingFull))
+            return false;
+
+        try
+        {
+            string actualHash = await Sha256Hasher.ComputeFileHashAsync(existingFull, ct).ConfigureAwait(false);
+            return string.Equals(actualHash, expectedSha256, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void AppendMoveJournalEntry(string sourceFullPath, string targetRelativePath, string sha256, long fileSizeBytes)
@@ -1640,25 +1894,61 @@ public sealed class VaultImportService
         return ext.Equals(".mov", StringComparison.OrdinalIgnoreCase) && fileSizeBytes < 25L * 1024 * 1024;
     }
 
-    private static MediaItem? SelectBestLivePairMatch(List<MediaItem> candidates, DateTime? incomingDateTakenUtc)
+    private static MediaItem? SelectBestLivePairMatch(
+        List<MediaItem> candidates,
+        DateTime? incomingDateTakenUtc,
+        string? incomingDateSource = null,
+        string? incomingSourceDir = null,
+        Dictionary<long, string>? inBatchSourceDirs = null)
     {
         if (candidates.Count == 0)
             return null;
 
-        // Nếu cả 2 đều có ngày chụp: yêu cầu khớp trong phạm vi ±5 phút để tránh ghép nhầm ảnh khác năm cùng tên IMG_0001
-        if (incomingDateTakenUtc.HasValue)
+        bool incomingHasRealTimestamp = incomingDateTakenUtc.HasValue
+            && !string.Equals(incomingDateSource, "imported_at", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(incomingDateSource, "unknown", StringComparison.OrdinalIgnoreCase);
+
+        foreach (var c in candidates)
         {
-            foreach (var c in candidates)
+            // IO-05: Nếu cả hai mục cùng nằm trong 1 gói ZIP/lô nhập nhưng khác thư mục nguồn (ví dụ 1/a.jpg và 2/a.mov)
+            // -> TUYỆT ĐỐI KHÔNG tự ghép thành Live Photo trừ khi cả hai có timestamp metadata thực khớp ±10 giây!
+            bool candidateSameBatchDiffDir = false;
+            if (inBatchSourceDirs is not null
+                && incomingSourceDir is not null
+                && inBatchSourceDirs.TryGetValue(c.Id, out string? candDir)
+                && !string.Equals(candDir, incomingSourceDir, StringComparison.OrdinalIgnoreCase))
+            {
+                candidateSameBatchDiffDir = true;
+            }
+
+            bool candHasRealTimestamp = c.DateTakenUtc.HasValue
+                && !string.Equals(c.DateTakenSource, "imported_at", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(c.DateTakenSource, "unknown", StringComparison.OrdinalIgnoreCase);
+
+            if (candidateSameBatchDiffDir)
+            {
+                if (incomingHasRealTimestamp && candHasRealTimestamp
+                    && Math.Abs((c.DateTakenUtc!.Value - incomingDateTakenUtc!.Value).TotalSeconds) <= 10.0)
+                {
+                    return c;
+                }
+                continue;
+            }
+
+            if (incomingDateTakenUtc.HasValue)
             {
                 if (!c.DateTakenUtc.HasValue)
                     return c;
                 if (Math.Abs((c.DateTakenUtc.Value - incomingDateTakenUtc.Value).TotalMinutes) <= 5.0)
                     return c;
             }
-            return null;
+            else if (candidates.Count == 1)
+            {
+                return c;
+            }
         }
 
-        return candidates.Count == 1 ? candidates[0] : null;
+        return null;
     }
 
     private void ApplyReadOnlyProtectionIfEnabled(string fullPath)

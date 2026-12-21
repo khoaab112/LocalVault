@@ -52,6 +52,10 @@ public sealed class DuplicateManagerService
         string? note = null,
         CancellationToken ct = default)
     {
+        // TB-06: Kiểm tra trạng thái pending thực tế trong DB -> chống xử lý lặp sinh bản thứ hai!
+        if (!string.Equals(_repo.GetDuplicateCandidateStatus(candidate.Id), "pending", StringComparison.OrdinalIgnoreCase))
+            return;
+
         var existing = candidate.ExistingMedia ?? _repo.GetMediaById(candidate.ExistingMediaId)
             ?? throw new InvalidOperationException($"Không tìm thấy bản ghi ảnh gốc #{candidate.ExistingMediaId}.");
 
@@ -97,13 +101,13 @@ public sealed class DuplicateManagerService
                 break;
 
             case DuplicateDecisionAction.KeepBoth:
-                await CreateKeptCopyAsync(candidate, existing, ct).ConfigureAwait(false);
+                await CreateKeptCopyAsync(candidate, existing, carryOverUserMetadata: false, ct).ConfigureAwait(false);
                 DeleteStagingIfAny(candidate.StagingRelativePath);
                 _repo.MarkDuplicateResolved(candidate.Id, action, note ?? "Giữ cả hai bản");
                 break;
 
             case DuplicateDecisionAction.ReplaceExisting:
-                await CreateKeptCopyAsync(candidate, existing, ct).ConfigureAwait(false);
+                await CreateKeptCopyAsync(candidate, existing, carryOverUserMetadata: true, ct).ConfigureAwait(false);
                 // Đưa bản cũ vào Trash (an toàn, vẫn khôi phục được!)
                 _repo.MoveToTrash(existing.Id);
                 DeleteStagingIfAny(candidate.StagingRelativePath);
@@ -251,7 +255,11 @@ public sealed class DuplicateManagerService
         }, ct);
     }
 
-    private async Task CreateKeptCopyAsync(DuplicateCandidate candidate, MediaItem existing, CancellationToken ct)
+    private async Task CreateKeptCopyAsync(
+        DuplicateCandidate candidate,
+        MediaItem existing,
+        bool carryOverUserMetadata,
+        CancellationToken ct)
     {
         string sourceFull = !string.IsNullOrWhiteSpace(candidate.StagingRelativePath)
             ? _paths.ToFullPath(candidate.StagingRelativePath)
@@ -275,6 +283,28 @@ public sealed class DuplicateManagerService
         File.Copy(sourceFull, targetFull, overwrite: false);
         string targetRel = _paths.ToRelativePosixPath(targetFull);
 
+        // DATA-009: Nếu bản cũ là Apple Live Photo có video đi kèm, sao chép riêng companion .mov cho bản mới
+        // để khi bản cũ vào Trash hoặc bị xóa vĩnh viễn thì bản mới vẫn giữ trọn vẹn Live Photo!
+        string? copiedLiveRel = null;
+        string? copiedLiveSha = null;
+        long? copiedLiveSize = null;
+        if (!string.IsNullOrWhiteSpace(existing.LiveVideoRelativePath))
+        {
+            string oldLiveFull = _paths.ToFullPath(existing.LiveVideoRelativePath);
+            if (File.Exists(oldLiveFull))
+            {
+                string liveExt = Path.GetExtension(oldLiveFull);
+                if (string.IsNullOrWhiteSpace(liveExt))
+                    liveExt = ".mov";
+                string newLiveStem = Path.GetFileNameWithoutExtension(targetFull);
+                string newLiveFull = EnsureUniqueCopyPath(Path.Combine(targetDir ?? _paths.MediaDirectory, $"{newLiveStem}_live{liveExt}"));
+                File.Copy(oldLiveFull, newLiveFull, overwrite: false);
+                copiedLiveRel = _paths.ToRelativePosixPath(newLiveFull);
+                copiedLiveSha = existing.LiveVideoSha256;
+                copiedLiveSize = existing.LiveVideoFileSize ?? new FileInfo(newLiveFull).Length;
+            }
+        }
+
         string? thumbRel = await _thumbnails.GenerateThumbnailAsync(targetFull, candidate.IncomingSha256, existing.MediaType, ct)
             .ConfigureAwait(false);
         string? pHash = existing.MediaType != MediaKind.Video && !string.IsNullOrWhiteSpace(thumbRel)
@@ -286,9 +316,12 @@ public sealed class DuplicateManagerService
             Sha256 = candidate.IncomingSha256,
             PerceptualHash = pHash,
             RelativePath = targetRel,
+            LiveVideoRelativePath = copiedLiveRel,
+            LiveVideoSha256 = copiedLiveSha,
+            LiveVideoFileSize = copiedLiveSize,
             ThumbnailRelativePath = thumbRel ?? existing.ThumbnailRelativePath,
             OriginalFileName = candidate.IncomingOriginalName,
-            MediaType = existing.MediaType,
+            MediaType = (existing.MediaType == MediaKind.LivePhoto && copiedLiveRel is null) ? MediaKind.Image : existing.MediaType,
             Extension = ext.ToLowerInvariant(),
             FileSize = candidate.IncomingFileSize,
             Width = candidate.IncomingWidth > 0 ? candidate.IncomingWidth : existing.Width,
@@ -298,10 +331,20 @@ public sealed class DuplicateManagerService
             DateTakenUtc = dateTaken,
             DateTakenSource = candidate.IncomingDateTakenUtc.HasValue ? "duplicate_incoming" : existing.DateTakenSource,
             ImportedAtUtc = DateTime.UtcNow,
+            Description = carryOverUserMetadata ? existing.Description : null,
+            IsFavorite = carryOverUserMetadata && existing.IsFavorite,
+            IsArchived = carryOverUserMetadata && existing.IsArchived,
+            IsLocked = existing.IsLocked,
             RawTakeoutJson = candidate.IncomingRawTakeoutJson ?? existing.RawTakeoutJson
         };
 
         long newId = _repo.InsertMedia(copyItem);
+        if (carryOverUserMetadata)
+        {
+            // TB-06: Khi Thay thế bản cũ -> kế thừa toàn bộ liên kết Album của ảnh cũ sang bản mới
+            foreach (long existingAlbumId in _repo.GetAlbumIdsForMedia(existing.Id))
+                _repo.AddMediaToAlbum(existingAlbumId, newId);
+        }
         if (!string.IsNullOrWhiteSpace(candidate.IncomingAlbumName))
         {
             long albumId = _repo.GetOrCreateAlbum(candidate.IncomingAlbumName);

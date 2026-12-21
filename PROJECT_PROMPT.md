@@ -120,6 +120,12 @@ Kiểm tra trùng lặp trên toàn bộ thư viện hiện có và trong chính
 | **Trash (Thùng rác)** | Ảnh bị xóa lưu mốc `trashed_at` và có thể khôi phục bất kỳ lúc nào. Sau **30 ngày** (khi người dùng bật chính sách tự dọn trong Settings), sẽ xóa vĩnh viễn cả tệp vật lý trong kho lẫn bản ghi DB. Do là ổ HDD rời không cắm thường xuyên, chỉ kiểm tra & dọn **khi người dùng cắm ổ và mở ứng dụng**, bắt buộc hiển thị **thông báo rõ ràng cùng thanh tiến trình đang dọn dẹp** (và có nút Empty Trash thủ công kèm xác nhận). |
 | **Tệp tạm lỗi khi import (`staging/temp/`)** | Tự động kiểm tra và dọn sạch sau khi xác nhận không còn phiên import nào đang sử dụng hoặc cần khôi phục. |
 
+### Quyết định nghiệp vụ đã chốt bởi Chủ sản phẩm (Bắt buộc tôn trọng khi nghiệm thu)
+1. **Locked Folder & Thùng rác:** Ảnh/video trong `Locked Folder` khi bị xóa được phép đưa vào **Thùng rác chung** để quản lý tập trung (không cần tách Thùng rác riêng). Ở trạng thái hoạt động bình thường (chưa xóa), dữ liệu Locked vẫn phải tách biệt tuyệt đối khỏi Thư viện, Album thường, Tìm kiếm, Kỷ niệm, People, Địa điểm và Trùng lặp.
+2. **Giải phóng dung lượng gói ZIP/RAR nguồn:** Khi kéo thả ZIP/RAR từ vị trí bất kỳ, mặc định giữ nguyên tệp nguồn để an toàn; riêng gói Takeout `.zip` trong `takeout_inbox/` khi bật tùy chọn tự xóa sẽ **tự động xóa file ZIP sau khi xác minh 100% nội dung bên trong đã an toàn** (0 lỗi, 0 tệp không hỗ trợ bị bỏ qua, 0 JSON lỗi/mơ hồ, tệp đích trong kho khớp SHA-256).
+3. **Bản đồ tương tác (Places Map) & Mini-Map Info:** Chủ sản phẩm chủ động chọn hiển thị nền bản đồ **OpenStreetMap** (miễn phí, không API key, tự lưu cache cục bộ tại `cache/map_tiles/osm/`) cùng nút mở tọa độ trên **Google Maps** của trình duyệt. Toàn bộ ảnh/video gốc, DB và AI Local vẫn xử lý 100% cục bộ, không gửi ảnh ra ngoài.
+4. **Chính sách Thùng rác 30 ngày:** Ưu tiên nhắc và chờ người dùng xác nhận thủ công thay vì tự xóa âm thầm.
+
 ---
 
 ## 7. Tìm kiếm 3 lớp và AI Local (Song ngữ Việt – Anh)

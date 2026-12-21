@@ -121,7 +121,7 @@ public sealed class LocalAiScanService : IDisposable
             // Bước 1: Quét Thú cưng (YOLOv8n ~12 MB) — nạp xong giải phóng VRAM ngay trước khi nạp Face models!
             if (scanPets && HasPetModels)
             {
-                var pendingPets = LoadAllUnscannedForPets();
+                var pendingPets = LoadAllUnscannedForPets(ct);
                 if (pendingPets.Count > 0)
                 {
                     using var petDetector = new YoloPetDetector(_paths.PetDetectorModelPath, preferGpu: true);
@@ -182,7 +182,7 @@ public sealed class LocalAiScanService : IDisposable
             // Bước 2: Quét & trích xuất đặc trưng khuôn mặt (SCRFD-500MF + MobileFaceNet ~16 MB)
             if (scanFaces && HasFaceModels)
             {
-                var pendingFaces = LoadAllUnscannedForFaces();
+                var pendingFaces = LoadAllUnscannedForFaces(ct);
                 if (pendingFaces.Count > 0)
                 {
                     using var faceDetector = new ScrfdFaceDetector(_paths.FaceDetectorModelPath, preferGpu: true);
@@ -401,27 +401,33 @@ public sealed class LocalAiScanService : IDisposable
         return assignedCount;
     }
 
-    private List<MediaItem> LoadAllUnscannedForPets()
+    private List<MediaItem> LoadAllUnscannedForPets(CancellationToken ct)
     {
         var all = new List<MediaItem>();
+        long lastId = 0;
         while (true)
         {
-            var batch = _repo.GetUnscannedMediaForPets(limit: 5000);
+            ct.ThrowIfCancellationRequested();
+            var batch = _repo.GetUnscannedMediaForPets(limit: 5000, afterId: lastId);
             if (batch.Count == 0) break;
             all.AddRange(batch);
+            lastId = batch[^1].Id;
             if (batch.Count < 5000) break;
         }
         return all;
     }
 
-    private List<MediaItem> LoadAllUnscannedForFaces()
+    private List<MediaItem> LoadAllUnscannedForFaces(CancellationToken ct)
     {
         var all = new List<MediaItem>();
+        long lastId = 0;
         while (true)
         {
-            var batch = _repo.GetUnscannedMediaForFaces(limit: 5000);
+            ct.ThrowIfCancellationRequested();
+            var batch = _repo.GetUnscannedMediaForFaces(limit: 5000, afterId: lastId);
             if (batch.Count == 0) break;
             all.AddRange(batch);
+            lastId = batch[^1].Id;
             if (batch.Count < 5000) break;
         }
         return all;

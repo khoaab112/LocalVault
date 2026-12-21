@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
         xmlns:controls="clr-namespace:LocalVault.App.Controls"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="LocalVault — Media Library"
         Icon="pack://application:,,,/Assets/logo.png"
         Width="1360" Height="840"
@@ -400,10 +401,45 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <ui:TextBox x:Name="SearchBox" Grid.Column="0" MaxWidth="460" HorizontalAlignment="Left" Width="440"
-                                    Icon="{ui:SymbolIcon Search20}"
-                                    PlaceholderText="Tìm theo nội dung ảnh (biển, mèo, hóa đơn...), tên tệp, năm..."
-                                    Margin="0,0,14,0" KeyDown="SearchBox_KeyDown" />
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ui:TextBox x:Name="SearchBox" MaxWidth="420" Width="380" HorizontalAlignment="Left"
+                                        Icon="{ui:SymbolIcon Search20}"
+                                        PlaceholderText="Tìm theo nội dung ảnh (biển, mèo, hóa đơn...), tên tệp, năm..."
+                                        Margin="0,0,10,0" KeyDown="SearchBox_KeyDown" />
+
+                            <!-- On-This-Day Memories Button (lights up + badge + inviting pulse when today has memories!) -->
+                            <Grid x:Name="MemoriesButtonHost" Margin="0,0,12,0" VerticalAlignment="Center"
+                                  RenderTransformOrigin="0.5,0.5">
+                                <Grid.RenderTransform>
+                                    <ScaleTransform x:Name="MemoriesPulseScale" ScaleX="1" ScaleY="1" />
+                                </Grid.RenderTransform>
+                                <Grid.Effect>
+                                    <DropShadowEffect x:Name="MemoriesGlowEffect" Color="#F59E0B"
+                                                      BlurRadius="16" ShadowDepth="0" Opacity="0" />
+                                </Grid.Effect>
+
+                                <ui:Button x:Name="BtnMemories" Padding="13,7" CornerRadius="18" Cursor="Hand"
+                                           ToolTip="Kỷ niệm — Ảnh &amp; video ngày này các năm trước"
+                                           Click="OnMemoriesClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon x:Name="MemoriesIcon" Symbol="Sparkle20" FontSize="15"
+                                                       Margin="0,0,6,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtBtnMemories" Text="Kỷ niệm" FontSize="12.5"
+                                                   FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </ui:Button>
+
+                                <Border x:Name="MemoriesCountBadge" Visibility="Collapsed"
+                                        HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-6,-6,0"
+                                        MinWidth="20" Height="20" Padding="5,0" CornerRadius="10"
+                                        Background="#EA580C" BorderBrush="#FFFFFF" BorderThickness="1.5"
+                                        IsHitTestVisible="False">
+                                    <TextBlock x:Name="MemoriesCountBadgeText" Text="0"
+                                               Foreground="#FFFFFF" FontSize="10.5" FontWeight="Bold"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                            </Grid>
+                        </StackPanel>
 
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                             <Grid Margin="0,0,8,0">
@@ -595,8 +631,22 @@
                 <!-- Section Header + Count Badge + Density Switcher + Quick Filter -->
                 <StackPanel Grid.Row="1" Margin="0,0,0,8">
                     <DockPanel>
-                        <!-- Right Header Controls: Compact AI Scan Buttons + Timeline Density -->
+                        <!-- Right Header Controls: Places View Toggle + Compact AI Scan Buttons + Timeline Density -->
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Border x:Name="PlacesViewModeBar" Visibility="Collapsed" CornerRadius="10" Padding="3"
+                                    Background="{DynamicResource ControlFillColorDefaultBrush}"
+                                    BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1"
+                                    Margin="0,0,8,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <ui:Button x:Name="BtnPlacesMapView" Content="Bản đồ" Icon="{ui:SymbolIcon Map20}"
+                                               Appearance="Primary" BorderThickness="0" CornerRadius="7"
+                                               Padding="11,5" FontSize="12.5" Click="OnPlacesViewModeClick" Tag="map" />
+                                    <ui:Button x:Name="BtnPlacesListView" Content="Danh sách" Icon="{ui:SymbolIcon Grid20}"
+                                               Appearance="Transparent" BorderThickness="0" CornerRadius="7"
+                                               Padding="11,5" FontSize="12.5" Margin="2,0,0,0" Click="OnPlacesViewModeClick" Tag="list" />
+                                </StackPanel>
+                            </Border>
+
                             <StackPanel x:Name="AiHeaderControls" Orientation="Horizontal" VerticalAlignment="Center"
                                         Visibility="Collapsed" Margin="0,0,8,0">
                                 <CheckBox x:Name="ChkShowHiddenPeople" Content="Hiện người ẩn" Visibility="Collapsed"
@@ -844,6 +894,29 @@
                               Padding="0,8,4,16">
                     <WrapPanel x:Name="PlacesCardsWrap" Orientation="Horizontal" />
                 </ScrollViewer>
+
+                <!-- View 1e: Interactive Photo Map (WebView2 + Leaflet + MarkerCluster + Local Tile Cache) -->
+                <Grid x:Name="PlacesMapPanel" Grid.Row="2" Visibility="Collapsed" Margin="0,4,0,6">
+                    <Border CornerRadius="14" ClipToBounds="True"
+                            BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1"
+                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
+                        <Grid>
+                            <wv2:WebView2 x:Name="PlacesMapWebView" DefaultBackgroundColor="Transparent" />
+
+                            <StackPanel x:Name="PlacesMapFallback" Visibility="Collapsed"
+                                        HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="420">
+                                <ui:SymbolIcon Symbol="Map24" FontSize="42" Opacity="0.6" HorizontalAlignment="Center" Margin="0,0,0,10" />
+                                <TextBlock x:Name="PlacesMapFallbackTitle" Text="Không thể khởi tạo Bản đồ tương tác"
+                                           FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center" TextAlignment="Center" />
+                                <TextBlock x:Name="PlacesMapFallbackDesc"
+                                           Text="Máy chưa có Microsoft Edge WebView2 Runtime. Bạn vẫn có thể xem đầy đủ địa điểm ở chế độ Danh sách."
+                                           FontSize="13" Opacity="0.75" TextWrapping="Wrap" TextAlignment="Center" Margin="0,6,0,14" />
+                                <ui:Button Content="Chuyển sang Danh sách" Appearance="Primary" Padding="14,7" CornerRadius="8"
+                                           HorizontalAlignment="Center" Click="OnPlacesViewModeClick" Tag="list" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                </Grid>
 
                 <!-- View 1: Google Photos Virtualized Justified Timeline + Scrubber -->
                 <Grid x:Name="MediaGridPanel" Grid.Row="2" SizeChanged="MediaGridPanel_SizeChanged">
@@ -2625,17 +2698,56 @@
                             </Grid>
 
                             <!-- Row 6: GPS / Location -->
-                            <Grid Margin="0,0,0,16">
+                            <Grid Margin="0,0,0,12">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="34" />
                                     <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <ui:SymbolIcon Grid.Column="0" Symbol="Location20" FontSize="19" Opacity="0.72" VerticalAlignment="Top" Margin="0,2,0,0" />
                                 <StackPanel Grid.Column="1">
                                     <TextBlock x:Name="InfoLocationTitle" FontSize="14" FontWeight="Medium" TextWrapping="Wrap" />
                                     <TextBlock x:Name="InfoLocationSub" FontSize="12" Opacity="0.68" Margin="0,2,0,0" TextWrapping="Wrap" />
                                 </StackPanel>
+                                <ui:Button x:Name="BtnOpenGoogleMaps" Grid.Column="2" Visibility="Collapsed"
+                                           Icon="{ui:SymbolIcon Open20}" Appearance="Transparent"
+                                           BorderThickness="0" Padding="7,6" CornerRadius="8" Cursor="Hand"
+                                           VerticalAlignment="Center" Margin="6,0,0,0"
+                                           ToolTip="Mở vị trí này trên Google Maps"
+                                           Click="OnOpenGoogleMapsClick" />
                             </Grid>
+
+                            <!-- Native WPF Mini-Map (shared OSM disk tile cache, 0 extra WebView2!) -->
+                            <Border x:Name="InfoMiniMapCard" Visibility="Collapsed"
+                                    Height="186" Margin="0,0,0,16" CornerRadius="12" ClipToBounds="True"
+                                    BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1"
+                                    Background="#E8EEF5" Cursor="Hand"
+                                    ToolTip="Bấm để mở vị trí này trên Bản đồ"
+                                    MouseLeftButtonUp="OnInfoMiniMapClick">
+                                <Grid>
+                                    <Image x:Name="InfoMiniMapImage" Stretch="UniformToFill"
+                                           RenderOptions.BitmapScalingMode="HighQuality" />
+
+                                    <!-- Red Location Pin centered at exact GPS pixel -->
+                                    <Canvas Width="28" Height="36" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                            Margin="0,-24,0,0" IsHitTestVisible="False">
+                                        <Path Data="M14,1 C7.37,1 2,6.37 2,13 C2,21.5 14,34 14,34 C14,34 26,21.5 26,13 C26,6.37 20.63,1 14,1 Z"
+                                              Fill="#EA4335" Stroke="#FFFFFF" StrokeThickness="1.8">
+                                            <Path.Effect>
+                                                <DropShadowEffect Color="#000000" BlurRadius="8" ShadowDepth="2" Direction="270" Opacity="0.38" />
+                                            </Path.Effect>
+                                        </Path>
+                                        <Ellipse Canvas.Left="9.5" Canvas.Top="8.5" Width="9" Height="9" Fill="#FFFFFF" />
+                                    </Canvas>
+
+                                    <!-- Subtle bottom-right OSM attribution -->
+                                    <Border HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                            Margin="0,0,6,6" Padding="6,2" CornerRadius="4"
+                                            Background="#B3FFFFFF" IsHitTestVisible="False">
+                                        <TextBlock Text="© OpenStreetMap" FontSize="9.5" Foreground="#334155" />
+                                    </Border>
+                                </Grid>
+                            </Border>
 
                             <!-- Row 7: Offline OCR Extracted Text (with 1-click Copy!) -->
                             <Border x:Name="InfoOcrSection" Visibility="Collapsed" Margin="0,4,0,8" Padding="12,10"

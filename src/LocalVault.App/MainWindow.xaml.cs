@@ -281,6 +281,10 @@ public partial class MainWindow : FluentWindow
     private string _currentSection = "library";
     private long? _selectedAlbumId;
     private long? _selectedLockedAlbumId;
+    private int? _selectedMemoryYear;
+    private List<MediaItem> _cachedTodayMemories = new();
+    private int _memoriesBadgeVersion;
+    private bool _isMemoriesPulseRunning;
     private string _albumSortMode = "newest";
     private MediaItem? _viewingMedia;
     private string? _viewingDirectPathOverride;
@@ -743,6 +747,14 @@ public partial class MainWindow : FluentWindow
         BtnTopCreate.Content = Strings.T("Tạo", "Create");
         BtnImportFolder.Content = Strings.T("Import Thư mục", "Import Folder");
         BtnImportTakeout.Content = Strings.T("Import Google Takeout (.zip)", "Import Google Takeout (.zip)");
+        TxtBtnMemories.Text = Strings.T("Kỷ niệm", "Memories");
+        BtnMemories.ToolTip = Strings.T(
+            "Kỷ niệm — Ảnh & video ngày này các năm trước",
+            "Memories — Photos & videos from this day in past years");
+        ApplyMemoriesButtonVisualState(_cachedTodayMemories);
+        UpdatePlacesViewModeToggleUi();
+        if (_placesMapReady && PlacesMapPanel.Visibility == Visibility.Visible)
+            _ = PushPlacesMapDataAsync(fitBounds: false);
         DropOverlayTitle.Text = Strings.T(
             "Thả tệp hoặc thư mục vào đây để xếp vào hàng đợi nhập",
             "Drop files or folders here to add to import queue");
@@ -876,6 +888,241 @@ public partial class MainWindow : FluentWindow
             SidebarVaultCard.BorderBrush = activeFg;
         else
             SidebarVaultCard.ClearValue(Border.BorderBrushProperty);
+
+        ApplyMemoriesButtonVisualState(_cachedTodayMemories);
+        UpdatePlacesViewModeToggleUi();
+        if (_placesMapReady && PlacesMapPanel.Visibility == Visibility.Visible)
+            _ = PushPlacesMapDataAsync(fitBounds: false);
+    }
+
+    private void UpdateMemoriesButtonAsync()
+    {
+        int ver = Interlocked.Increment(ref _memoriesBadgeVersion);
+        _ = Task.Run(() => _session.Repository.QueryMemoriesOnThisDay())
+            .ContinueWith(t =>
+            {
+                if (!t.IsCompletedSuccessfully || ver != _memoriesBadgeVersion)
+                    return;
+
+                var list = t.Result;
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (ver != _memoriesBadgeVersion)
+                        return;
+
+                    _cachedTodayMemories = list;
+                    ApplyMemoriesButtonVisualState(list);
+                    if (_currentSection == "memories")
+                        BuildMemoriesYearChips(list);
+                }, DispatcherPriority.Background);
+            }, TaskScheduler.Default);
+    }
+
+    private void ApplyMemoriesButtonVisualState(List<MediaItem> memories)
+    {
+        int count = memories.Count;
+        bool isActive = _currentSection == "memories";
+        bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
+
+        if (count > 0)
+        {
+            MemoriesCountBadge.Visibility = Visibility.Visible;
+            MemoriesCountBadgeText.Text = count > 99 ? "99+" : count.ToString();
+
+            var years = memories
+                .Select(m => (m.DateTakenUtc ?? m.ImportedAtUtc).ToLocalTime().Year)
+                .Distinct()
+                .OrderByDescending(y => y)
+                .ToList();
+            string yearsText = string.Join(", ", years);
+            BtnMemories.ToolTip = Strings.T(
+                $"Có {count} kỷ niệm ngày {DateTime.Now:dd/MM} từ các năm {yearsText} — Bấm để xem lại!",
+                $"{count} memories on {DateTime.Now:MMM dd} from {yearsText} — Click to view!");
+
+            if (isActive)
+            {
+                var activeGrad = new LinearGradientBrush(
+                    Color.FromRgb(245, 158, 11),
+                    Color.FromRgb(234, 88, 12),
+                    new Point(0, 0),
+                    new Point(1, 1));
+                activeGrad.Freeze();
+
+                BtnMemories.Background = activeGrad;
+                BtnMemories.BorderBrush = CreateFrozenBrush(217, 119, 6);
+                BtnMemories.Foreground = Brushes.White;
+                MemoriesIcon.Foreground = Brushes.White;
+                TxtBtnMemories.Foreground = Brushes.White;
+
+                StopMemoriesPulseAnimation();
+                MemoriesGlowEffect.Opacity = 0.28;
+            }
+            else
+            {
+                var warmGrad = isLight
+                    ? new LinearGradientBrush(Color.FromRgb(254, 243, 199), Color.FromRgb(253, 230, 138), new Point(0, 0), new Point(1, 1))
+                    : new LinearGradientBrush(Color.FromRgb(120, 53, 15), Color.FromRgb(154, 52, 18), new Point(0, 0), new Point(1, 1));
+                warmGrad.Freeze();
+
+                var fgBrush = isLight ? CreateFrozenBrush(146, 64, 14) : CreateFrozenBrush(254, 243, 199);
+                var iconBrush = isLight ? CreateFrozenBrush(217, 119, 6) : CreateFrozenBrush(252, 211, 77);
+                var borderBrush = isLight ? CreateFrozenBrush(245, 158, 11) : CreateFrozenBrush(245, 158, 11);
+
+                BtnMemories.Background = warmGrad;
+                BtnMemories.BorderBrush = borderBrush;
+                BtnMemories.Foreground = fgBrush;
+                MemoriesIcon.Foreground = iconBrush;
+                TxtBtnMemories.Foreground = fgBrush;
+
+                StartMemoriesPulseAnimation();
+            }
+        }
+        else
+        {
+            MemoriesCountBadge.Visibility = Visibility.Collapsed;
+            StopMemoriesPulseAnimation();
+            MemoriesGlowEffect.Opacity = 0;
+
+            BtnMemories.ToolTip = Strings.T(
+                $"Chưa có kỷ niệm cho ngày {DateTime.Now:dd/MM} các năm trước",
+                $"No memories on {DateTime.Now:MMM dd} from past years yet");
+
+            if (isActive)
+            {
+                var activeBg = CreateFrozenBrush(isLight ? Color.FromArgb(26, 26, 115, 232) : Color.FromArgb(42, 56, 189, 248));
+                var activeFg = CreateFrozenBrush(isLight ? Color.FromRgb(26, 115, 232) : Color.FromRgb(125, 211, 252));
+                BtnMemories.Background = activeBg;
+                BtnMemories.BorderBrush = activeFg;
+                BtnMemories.Foreground = activeFg;
+                MemoriesIcon.Foreground = activeFg;
+                TxtBtnMemories.Foreground = activeFg;
+            }
+            else
+            {
+                BtnMemories.ClearValue(BackgroundProperty);
+                BtnMemories.ClearValue(BorderBrushProperty);
+                BtnMemories.ClearValue(ForegroundProperty);
+                MemoriesIcon.ClearValue(ForegroundProperty);
+                TxtBtnMemories.ClearValue(TextBlock.ForegroundProperty);
+            }
+        }
+    }
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b) => CreateFrozenBrush(Color.FromRgb(r, g, b));
+
+    private static SolidColorBrush CreateFrozenBrush(Color color)
+    {
+        var b = new SolidColorBrush(color);
+        b.Freeze();
+        return b;
+    }
+
+    private void StartMemoriesPulseAnimation()
+    {
+        if (_isMemoriesPulseRunning)
+            return;
+
+        _isMemoriesPulseRunning = true;
+        var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
+        var duration = TimeSpan.FromMilliseconds(1150);
+
+        var scaleAnim = new DoubleAnimation(1.0, 1.045, duration)
+        {
+            AutoReverse = true,
+            RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = ease
+        };
+        var glowAnim = new DoubleAnimation(0.16, 0.58, duration)
+        {
+            AutoReverse = true,
+            RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = ease
+        };
+
+        MemoriesPulseScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim);
+        MemoriesPulseScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim);
+        MemoriesGlowEffect.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty, glowAnim);
+    }
+
+    private void StopMemoriesPulseAnimation()
+    {
+        if (!_isMemoriesPulseRunning)
+            return;
+
+        _isMemoriesPulseRunning = false;
+        MemoriesPulseScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        MemoriesPulseScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        MemoriesPulseScale.ScaleX = 1.0;
+        MemoriesPulseScale.ScaleY = 1.0;
+        MemoriesGlowEffect.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty, null);
+    }
+
+    private void OnMemoriesClick(object sender, RoutedEventArgs e)
+    {
+        ClearSelection();
+        _currentSection = "memories";
+        _selectedAlbumId = null;
+        _selectedLockedAlbumId = null;
+        _selectedPersonId = null;
+        _selectedPlaceKey = null;
+        _selectedPetKind = "all";
+        _selectedMemoryYear = null;
+        RefreshCurrentView();
+    }
+
+    private void BuildMemoriesYearChips(List<MediaItem> allTodayMemories)
+    {
+        PetsFilterChipsPanel.Children.Clear();
+        if (allTodayMemories.Count == 0)
+        {
+            PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        int currentYear = DateTime.Now.Year;
+        var yearGroups = allTodayMemories
+            .GroupBy(m => (m.DateTakenUtc ?? m.ImportedAtUtc).ToLocalTime().Year)
+            .OrderByDescending(g => g.Key)
+            .ToList();
+
+        PetsFilterChipsPanel.Visibility = Visibility.Visible;
+        AddMemoryYearChip(
+            null,
+            Strings.T($"Tất cả các năm ({allTodayMemories.Count})", $"All years ({allTodayMemories.Count})"));
+
+        foreach (var group in yearGroups)
+        {
+            int year = group.Key;
+            int yearsAgo = Math.Max(1, currentYear - year);
+            int count = group.Count();
+            string label = Strings.T(
+                $"{yearsAgo} năm trước • {year} ({count})",
+                yearsAgo == 1 ? $"1 year ago • {year} ({count})" : $"{yearsAgo} years ago • {year} ({count})");
+            AddMemoryYearChip(year, label);
+        }
+    }
+
+    private void AddMemoryYearChip(int? year, string label)
+    {
+        bool isActive = _selectedMemoryYear == year;
+        var btn = new Wpf.Ui.Controls.Button
+        {
+            Content = label,
+            Padding = new Thickness(12, 5, 12, 5),
+            CornerRadius = new CornerRadius(14),
+            Margin = new Thickness(0, 0, 7, 4),
+            FontSize = 12,
+            FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+            Appearance = isActive ? ControlAppearance.Primary : ControlAppearance.Secondary
+        };
+        btn.Click += (_, _) =>
+        {
+            _selectedMemoryYear = year;
+            ClearSelection();
+            BuildMemoriesYearChips(_cachedTodayMemories);
+            LoadMediaGrid();
+        };
+        PetsFilterChipsPanel.Children.Add(btn);
     }
 
     private void OnToggleExploreClick(object sender, RoutedEventArgs e)
@@ -1054,6 +1301,7 @@ public partial class MainWindow : FluentWindow
         {
             bool hasSubSelection = _selectedAlbumId.HasValue || _selectedLockedAlbumId.HasValue
                 || _selectedPersonId.HasValue || !string.IsNullOrEmpty(_selectedPlaceKey)
+                || _selectedMapMediaIds is { Count: > 0 }
                 || _selectedPetKind != "all";
 
             if (string.Equals(_currentSection, tag, StringComparison.OrdinalIgnoreCase) && !hasSubSelection)
@@ -1065,7 +1313,10 @@ public partial class MainWindow : FluentWindow
             _selectedLockedAlbumId = null;
             _selectedPersonId = null;
             _selectedPlaceKey = null;
+            _selectedMapMediaIds = null;
+            _selectedMapAreaLabel = null;
             _selectedPetKind = "all";
+            _selectedMemoryYear = null;
             RefreshCurrentView();
         }
     }
@@ -1097,12 +1348,15 @@ public partial class MainWindow : FluentWindow
         AlbumsGridPanel.Visibility = Visibility.Collapsed;
         PeopleOverviewPanel.Visibility = Visibility.Collapsed;
         PlacesOverviewPanel.Visibility = Visibility.Collapsed;
+        PlacesMapPanel.Visibility = Visibility.Collapsed;
+        PlacesViewModeBar.Visibility = Visibility.Collapsed;
         DuplicatesPanel.Visibility = Visibility.Collapsed;
         StoragePanel.Visibility = Visibility.Collapsed;
         SettingsPanel.Visibility = Visibility.Collapsed;
         QueuePanel.Visibility = Visibility.Collapsed;
 
         UpdateDuplicateBadge();
+        UpdateMemoriesButtonAsync();
         UpdateSidebarDriveCard();
 
         bool isAlbumOverview = (_currentSection == "albums" && !_selectedAlbumId.HasValue)
@@ -1110,9 +1364,9 @@ public partial class MainWindow : FluentWindow
         bool isAlbumDetail = (_currentSection == "albums" && _selectedAlbumId.HasValue)
             || (_currentSection == "locked_albums" && _selectedLockedAlbumId.HasValue);
         bool isPersonDetail = _currentSection == "people" && _selectedPersonId.HasValue;
-        bool isPlaceDetail = _currentSection == "places" && !string.IsNullOrEmpty(_selectedPlaceKey);
+        bool isPlaceDetail = _currentSection == "places" && (!string.IsNullOrEmpty(_selectedPlaceKey) || _selectedMapMediaIds is { Count: > 0 });
 
-        bool isTimelineView = _currentSection is "library" or "favorites" or "recent"
+        bool isTimelineView = _currentSection is "library" or "favorites" or "recent" or "memories"
             or "photos_only" or "videos" or "livephotos"
             or "documents" or "screenshots" or "pets" or "archive"
             or "locked" or "trash"
@@ -1330,6 +1584,15 @@ public partial class MainWindow : FluentWindow
                 break;
             }
 
+            case "memories":
+                SectionTitle.Text = Strings.T(
+                    $"Kỷ niệm — Ngày {DateTime.Now:dd/MM}",
+                    $"Memories — {DateTime.Now:MMM dd}");
+                MediaGridPanel.Visibility = Visibility.Visible;
+                BuildMemoriesYearChips(_cachedTodayMemories);
+                LoadMediaGrid();
+                break;
+
             case "pets":
                 SectionTitle.Text = Strings.T("Thú cưng", "Pets");
                 AiHeaderControls.Visibility = Visibility.Visible;
@@ -1351,6 +1614,15 @@ public partial class MainWindow : FluentWindow
             case "places":
             {
                 string? selectedPlaceKey = _selectedPlaceKey;
+                var selectedMapIds = _selectedMapMediaIds;
+                if (selectedMapIds is { Count: > 0 })
+                {
+                    SectionTitle.Text = _selectedMapAreaLabel ?? Strings.T("Khu vực trên bản đồ", "Map area");
+                    MediaGridPanel.Visibility = Visibility.Visible;
+                    LoadMediaGrid();
+                    break;
+                }
+
                 if (string.IsNullOrEmpty(selectedPlaceKey))
                 {
                     SectionTitle.Text = Strings.T("Địa điểm", "Places");
@@ -1401,8 +1673,17 @@ public partial class MainWindow : FluentWindow
                             }
                             else
                             {
-                                PlacesOverviewPanel.Visibility = Visibility.Visible;
-                                BuildPlacesCardsGrid(navVer);
+                                PlacesViewModeBar.Visibility = Visibility.Visible;
+                                UpdatePlacesViewModeToggleUi();
+                                if (string.Equals(_placesViewMode, "map", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    ShowPlacesMapAsync(navVer);
+                                }
+                                else
+                                {
+                                    PlacesOverviewPanel.Visibility = Visibility.Visible;
+                                    BuildPlacesCardsGrid(navVer);
+                                }
                             }
                         }
                     });
@@ -1464,7 +1745,11 @@ public partial class MainWindow : FluentWindow
         if (_currentSection == "people")
             _selectedPersonId = null;
         else if (_currentSection == "places")
+        {
             _selectedPlaceKey = null;
+            _selectedMapMediaIds = null;
+            _selectedMapAreaLabel = null;
+        }
         else if (_currentSection == "locked_albums")
             _selectedLockedAlbumId = null;
         else
@@ -2006,8 +2291,10 @@ public partial class MainWindow : FluentWindow
         long? lockedAlbumId = _selectedLockedAlbumId;
         long? personId = _selectedPersonId;
         string? placeKey = _selectedPlaceKey;
+        HashSet<long>? mapMediaIds = _selectedMapMediaIds is { Count: > 0 } ? new HashSet<long>(_selectedMapMediaIds) : null;
         string petKind = _selectedPetKind;
         string docFilterMode = _selectedDocFilter;
+        int? selectedMemoryYear = _selectedMemoryYear;
         string quickFilter = _quickFilter;
         int? filterYear = _filterYear;
         string? filterCamera = _filterCamera;
@@ -2020,32 +2307,47 @@ public partial class MainWindow : FluentWindow
 
         _ = Task.Run(() =>
         {
+            // PERF-002: Đẩy toàn bộ bộ lọc cấu trúc (Loại, Năm, Thiết bị, Địa điểm, Yêu thích) xuống SQLite WHERE trước LIMIT
+            MediaKind? qKind = quickFilter switch
+            {
+                "image" => MediaKind.Image,
+                "video" => MediaKind.Video,
+                "live" => MediaKind.LivePhoto,
+                _ => null
+            };
+            bool qFav = filterFavOnly || quickFilter == "fav";
+
             var items = section switch
             {
-                "favorites" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: true, limit: maxItems),
-                "recent" => _session.Repository.QueryMedia(searchQuery: query, sortByImportedAt: true, limit: maxItems),
-                "photos_only" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.Image, limit: maxItems),
-                "videos" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.Video, limit: maxItems),
-                "livephotos" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.LivePhoto, limit: maxItems),
-                "screenshots" => _session.Repository.QueryMedia(searchQuery: query, onlyScreenshotsHeuristic: true, limit: maxItems),
-                "places" => !string.IsNullOrEmpty(placeKey)
-                    ? _session.Repository.QueryMediaByPlace(placeKey, searchQuery: query, limit: maxItems)
-                    : _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, limit: maxItems),
+                "memories" => _session.Repository.QueryMemoriesOnThisDay(filterYear: selectedMemoryYear),
+                "favorites" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: true, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "recent" => _session.Repository.QueryMedia(searchQuery: query, sortByImportedAt: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "photos_only" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.Image, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "videos" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.Video, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "livephotos" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.LivePhoto, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "screenshots" => _session.Repository.QueryMedia(searchQuery: query, onlyScreenshotsHeuristic: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "places" => mapMediaIds is { Count: > 0 }
+                    ? _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems)
+                        .Where(m => mapMediaIds.Contains(m.Id))
+                        .ToList()
+                    : !string.IsNullOrEmpty(placeKey)
+                        ? _session.Repository.QueryMediaByPlace(placeKey, searchQuery: query, limit: maxItems)
+                        : _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
                 "people" => personId.HasValue
                     ? _session.Repository.QueryMediaByPerson(personId.Value, searchQuery: query, limit: maxItems)
                     : new List<MediaItem>(),
                 "pets" => _session.Repository.QueryMediaByPets(petKind, searchQuery: query, limit: maxItems),
                 "documents" => _session.Repository.QueryDocuments(docFilterMode, searchQuery: query, limit: maxItems),
-                "archive" => _session.Repository.QueryMedia(searchQuery: query, onlyArchived: true, limit: maxItems),
-                "locked" => _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, limit: maxItems),
-                "trash" => _session.Repository.QueryMedia(searchQuery: query, onlyTrashed: true, limit: maxItems),
+                "archive" => _session.Repository.QueryMedia(searchQuery: query, onlyArchived: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "locked" => _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "trash" => _session.Repository.QueryMedia(searchQuery: query, onlyTrashed: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
                 "albums" => albumId.HasValue
-                    ? _session.Repository.QueryMedia(searchQuery: query, albumId: albumId, limit: maxItems)
+                    ? _session.Repository.QueryMedia(searchQuery: query, albumId: albumId, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems)
                     : new List<MediaItem>(),
                 "locked_albums" => lockedAlbumId.HasValue
-                    ? _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, albumId: lockedAlbumId, limit: maxItems)
+                    ? _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, albumId: lockedAlbumId, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems)
                     : new List<MediaItem>(),
-                _ => _session.Repository.QueryMedia(searchQuery: query, limit: maxItems)
+                _ => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems)
             };
 
             // Lớp 3 — Tìm kiếm ngữ nghĩa song ngữ Việt–Anh (SigLIP 2) kết hợp mượt với Metadata + OCR!
@@ -2125,6 +2427,23 @@ public partial class MainWindow : FluentWindow
                     return;
 
                 _currentMediaItems = t.Result;
+                if (section == "memories"
+                    && !selectedMemoryYear.HasValue
+                    && string.IsNullOrWhiteSpace(query)
+                    && quickFilter == "all"
+                    && !filterFavOnly
+                    && !filterYear.HasValue
+                    && string.IsNullOrWhiteSpace(filterCamera)
+                    && string.IsNullOrWhiteSpace(filterPlace))
+                {
+                    _cachedTodayMemories = _currentMediaItems;
+                    ApplyMemoriesButtonVisualState(_cachedTodayMemories);
+        UpdatePlacesViewModeToggleUi();
+        if (_placesMapReady && PlacesMapPanel.Visibility == Visibility.Visible)
+            _ = PushPlacesMapDataAsync(fitBounds: false);
+                    BuildMemoriesYearChips(_cachedTodayMemories);
+                }
+
                 SectionCountLabel.Text = Strings.T($"{_currentMediaItems.Count:N0} mục", $"{_currentMediaItems.Count:N0} items");
                 bool showBreakdown = _currentSection is not ("photos_only" or "videos" or "livephotos") && _currentMediaItems.Count > 0;
                 SectionBreakdownPanel.Visibility = showBreakdown ? Visibility.Visible : Visibility.Collapsed;
@@ -2204,6 +2523,18 @@ public partial class MainWindow : FluentWindow
                         $"Hoặc kéo thả ảnh, video, thư mục trực tiếp vào đây để tự động gắn vào album \"{albName}\".",
                         $"Or drag & drop photos, videos, or folders directly here to tag them into \"{albName}\".");
                 }
+                break;
+
+            case "memories":
+                mainIcon = SymbolRegular.Sparkle24;
+                secondaryIcon = SymbolRegular.CalendarLtr24;
+                badgeIcon = SymbolRegular.Heart16;
+                accent = Color.FromRgb(245, 158, 11);
+                title = Strings.T(
+                    $"Chưa có kỷ niệm nào cho ngày {DateTime.Now:dd/MM}",
+                    $"No memories for {DateTime.Now:MMM dd} yet");
+                subtitle = string.Empty;
+                hint = string.Empty;
                 break;
 
             case "documents":
@@ -2403,7 +2734,9 @@ public partial class MainWindow : FluentWindow
 
         EmptyStateTitle.Text = title;
         EmptyStateSubtitle.Text = subtitle;
+        EmptyStateSubtitle.Visibility = string.IsNullOrWhiteSpace(subtitle) ? Visibility.Collapsed : Visibility.Visible;
         EmptyStateHint.Text = hint;
+        EmptyStateHint.Visibility = string.IsNullOrWhiteSpace(hint) ? Visibility.Collapsed : Visibility.Visible;
 
         if (!string.IsNullOrWhiteSpace(phasePillText))
         {
@@ -3361,6 +3694,7 @@ public partial class MainWindow : FluentWindow
 
         string targetFolder = dlg.FolderName;
         int copied = 0;
+        int liveCompanionCount = 0;
         int failed = 0;
 
         StatusText.Text = Strings.T($"Đang tải {selected.Count} tệp gốc về máy...", $"Exporting {selected.Count} original files...");
@@ -3370,19 +3704,24 @@ public partial class MainWindow : FluentWindow
             {
                 try
                 {
-                    string src = _session.Paths.ToFullPath(item.RelativePath);
-                    if (!File.Exists(src)) { failed++; continue; }
+                    string baseName = Path.GetFileNameWithoutExtension(item.OriginalFileName);
+                    string ext = Path.GetExtension(item.OriginalFileName);
+                    string? liveExt = !string.IsNullOrWhiteSpace(item.LiveVideoRelativePath)
+                        ? Path.GetExtension(item.LiveVideoRelativePath)
+                        : null;
 
                     string dest = Path.Combine(targetFolder, item.OriginalFileName);
                     int suffix = 1;
-                    string baseName = Path.GetFileNameWithoutExtension(item.OriginalFileName);
-                    string ext = Path.GetExtension(item.OriginalFileName);
-                    while (File.Exists(dest))
+                    while (File.Exists(dest)
+                           || (!string.IsNullOrEmpty(liveExt) && File.Exists(Path.Combine(targetFolder, $"{Path.GetFileNameWithoutExtension(dest)}{liveExt}"))))
                     {
                         dest = Path.Combine(targetFolder, $"{baseName}_{suffix++}{ext}");
                     }
-                    File.Copy(src, dest, overwrite: false);
+
+                    var (_, liveDest) = _session.ExportMediaItem(item, dest, overwrite: false);
                     copied++;
+                    if (liveDest is not null)
+                        liveCompanionCount++;
                 }
                 catch
                 {
@@ -3392,9 +3731,12 @@ public partial class MainWindow : FluentWindow
         });
 
         ClearSelection();
+        string liveNote = liveCompanionCount > 0
+            ? Strings.T($" (kèm {liveCompanionCount} video Live Photo)", $" (including {liveCompanionCount} Live Photo video(s))")
+            : string.Empty;
         StatusText.Text = failed == 0
-            ? Strings.T($"Đã tải xuống thành công {copied} tệp gốc vào {targetFolder}.", $"Exported {copied} files to {targetFolder}.")
-            : Strings.T($"Đã tải xuống {copied} tệp ({failed} lỗi).", $"Exported {copied} files ({failed} failed).");
+            ? Strings.T($"Đã tải xuống thành công {copied} mục{liveNote} vào {targetFolder}.", $"Exported {copied} item(s){liveNote} to {targetFolder}.")
+            : Strings.T($"Đã tải xuống {copied} mục{liveNote} ({failed} lỗi).", $"Exported {copied} item(s){liveNote} ({failed} failed).");
 
         ModernMessageDialog.ShowInfo(
             owner: this,
@@ -5314,6 +5656,7 @@ public partial class MainWindow : FluentWindow
         UpdateViewerTopBarStates(item);
 
         // Hiện Lightbox NGAY LẬP TỨC (< 5ms)
+        SetPlacesMapAirspaceHidden(true);
         ViewerOverlay.Visibility = Visibility.Visible;
         ApplyViewerZoomLayout();
 
@@ -5476,11 +5819,19 @@ public partial class MainWindow : FluentWindow
                 ? $"{item.PlaceCity}, {item.PlaceCountry}".Trim(',', ' ')
                 : "Vị trí GPS";
             InfoLocationSub.Text = $"{item.Latitude:F5}, {item.Longitude:F5}";
+            BtnOpenGoogleMaps.Visibility = Visibility.Visible;
+            InfoMiniMapCard.Visibility = Visibility.Visible;
+            if (ViewerInfoPanel.Visibility == Visibility.Visible)
+                LoadInfoMiniMapAsync(item.Latitude.Value, item.Longitude.Value);
         }
         else
         {
             InfoLocationTitle.Text = "Chưa có vị trí GPS";
             InfoLocationSub.Text = "Không tìm thấy tọa độ trong metadata";
+            BtnOpenGoogleMaps.Visibility = Visibility.Collapsed;
+            InfoMiniMapCard.Visibility = Visibility.Collapsed;
+            InfoMiniMapImage.Source = null;
+            CancelInfoMiniMapLoad();
         }
 
         if (!string.IsNullOrWhiteSpace(item.OcrText))
@@ -5767,9 +6118,12 @@ public partial class MainWindow : FluentWindow
 
     private void OnViewerInfoToggleClick(object sender, RoutedEventArgs e)
     {
-        ViewerInfoPanel.Visibility = ViewerInfoPanel.Visibility == Visibility.Visible
-            ? Visibility.Collapsed
-            : Visibility.Visible;
+        bool opening = ViewerInfoPanel.Visibility != Visibility.Visible;
+        ViewerInfoPanel.Visibility = opening ? Visibility.Visible : Visibility.Collapsed;
+        if (opening && _viewingMedia is { Latitude: not null, Longitude: not null })
+            LoadInfoMiniMapAsync(_viewingMedia.Latitude.Value, _viewingMedia.Longitude.Value);
+        else if (!opening)
+            CancelInfoMiniMapLoad();
     }
 
     private void OnViewerMoreClick(object sender, RoutedEventArgs e)
@@ -5818,18 +6172,27 @@ public partial class MainWindow : FluentWindow
         {
             try
             {
-                File.Copy(srcFull, dlg.FileName, overwrite: true);
-                StatusText.Text = $"Đã tải về: {dlg.FileName}";
+                var (primaryDest, liveDest) = _session.ExportMediaItem(_viewingMedia, dlg.FileName, overwrite: true);
+                StatusText.Text = liveDest is not null
+                    ? Strings.T($"Đã tải về kèm video Live Photo: {primaryDest}", $"Exported with Live Photo video: {primaryDest}")
+                    : Strings.T($"Đã tải về: {primaryDest}", $"Exported: {primaryDest}");
+                var bullets = new List<ModernDialogBullet>
+                {
+                    new(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), primaryDest)
+                };
+                if (liveDest is not null)
+                    bullets.Add(new(SymbolRegular.Record20, Color.FromRgb(124, 58, 237), Strings.T($"Kèm video Live Photo: {Path.GetFileName(liveDest)}", $"Includes Live Photo video: {Path.GetFileName(liveDest)}")));
+
                 ModernMessageDialog.ShowInfo(
                     owner: this,
                     title: Strings.T("Tải về — LocalVault", "Download — LocalVault"),
                     headline: Strings.T("Đã lưu bản gốc thành công!", "Original file saved!"),
-                    bullets: new[] { new ModernDialogBullet(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), dlg.FileName) },
+                    bullets: bullets,
                     kind: ModernDialogKind.Success);
             }
             catch (Exception ex)
             {
-                ModernMessageDialog.ShowError(this, $"Không thể lưu tệp: {ex.Message}");
+                ModernMessageDialog.ShowError(this, Strings.T($"Không thể lưu tệp: {ex.Message}", $"Could not save file: {ex.Message}"));
             }
         }
     }
@@ -6826,6 +7189,7 @@ public partial class MainWindow : FluentWindow
         ViewerInfoPanel.Visibility = Visibility.Collapsed;
         FullViewerImage.Source = null;
         ViewerOverlay.Visibility = Visibility.Collapsed;
+        SetPlacesMapAirspaceHidden(false);
         _viewingMedia = null;
 
         if (_needsGridRefreshOnViewerClose)
@@ -6993,21 +7357,23 @@ public partial class MainWindow : FluentWindow
 
     // --- Storage, Backup & Trash 30-day Cleanup ---
 
-    private void OnBackupNowClick(object sender, RoutedEventArgs e)
+    private async void OnBackupNowClick(object sender, RoutedEventArgs e)
     {
         try
         {
-            string backupPath = _session.CreateManualBackup();
+            StatusText.Text = Strings.T("Đang sao lưu cơ sở dữ liệu (.db)...", "Backing up database (.db)...");
+            string backupPath = await Task.Run(() => _session.CreateManualBackup());
+            StatusText.Text = Strings.T("Đã sao lưu cơ sở dữ liệu xong.", "Database backup completed.");
             ModernMessageDialog.ShowInfo(
                 owner: this,
-                title: Strings.T("Sao lưu dữ liệu", "Backup Data"),
-                headline: Strings.T("Đã sao lưu dữ liệu thành công!", "Database backup completed!"),
+                title: Strings.T("Sao lưu cơ sở dữ liệu (.db)", "Backup Database (.db)"),
+                headline: Strings.T("Đã sao lưu cơ sở dữ liệu thành công!", "Database backup completed!"),
                 bullets: new[]
                 {
                     new ModernDialogBullet(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), backupPath),
                     new ModernDialogBullet(SymbolRegular.ShieldError20, Color.FromRgb(217, 119, 6),
-                        Strings.T("Lưu ý: Sao lưu trên cùng ổ đĩa chỉ phòng lỗi dữ liệu, hãy sao lưu thêm sang ổ đĩa thứ 2 định kỳ.",
-                            "Note: Same-drive backup only guards against DB errors; back up to a second drive periodically."))
+                        Strings.T("Lưu ý: Tệp .db chỉ lưu chỉ mục, album, mô tả & dữ liệu AI — ảnh/video gốc nằm ở thư mục media/ cần sao lưu riêng sang ổ đĩa thứ 2.",
+                            "Note: The .db file stores index, albums, notes & AI data only — original photos/videos in media/ should be backed up separately to a second drive."))
                 },
                 kind: ModernDialogKind.Success,
                 okText: Strings.T("Đóng", "Close"));
@@ -7018,22 +7384,28 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private void OnBackupExternalClick(object sender, RoutedEventArgs e)
+    private async void OnBackupExternalClick(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFolderDialog
         {
-            Title = Strings.T("Chọn thư mục trên ổ đĩa thứ 2 để lưu bản sao lưu LocalVault", "Select folder on a second drive for backup")
+            Title = Strings.T("Chọn thư mục trên ổ đĩa thứ 2 để lưu cơ sở dữ liệu (.db)", "Select folder on a second drive for database (.db) backup")
         };
         if (dlg.ShowDialog() != true)
             return;
 
         try
         {
-            string backupPath = _session.ExportBackupToFolder(dlg.FolderName);
-            bool sameDrive = _session.DriveScanner.IsSameVolumeAsVault(dlg.FolderName);
+            string targetFolder = dlg.FolderName;
+            StatusText.Text = Strings.T("Đang xuất bản sao lưu cơ sở dữ liệu (.db)...", "Exporting database (.db) backup...");
+            string backupPath = await Task.Run(() => _session.ExportBackupToFolder(targetFolder));
+            StatusText.Text = Strings.T("Đã xuất bản sao lưu cơ sở dữ liệu xong.", "Database backup exported.");
+            bool sameDrive = _session.DriveScanner.IsSameVolumeAsVault(targetFolder);
             var bullets = new List<ModernDialogBullet>
             {
-                new(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), backupPath)
+                new(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), backupPath),
+                new(SymbolRegular.Info20, Color.FromRgb(100, 116, 139),
+                    Strings.T("Tệp .db chứa chỉ mục & album; để phòng hỏng ổ cứng, hãy sao chép thêm thư mục media/ sang ổ đĩa thứ 2.",
+                        "The .db file contains index & albums; copy the media/ folder to a second drive to protect original files."))
             };
             if (sameDrive)
             {
@@ -7044,8 +7416,8 @@ public partial class MainWindow : FluentWindow
 
             ModernMessageDialog.ShowInfo(
                 owner: this,
-                title: Strings.T("Sao lưu sang ổ khác", "External Backup"),
-                headline: Strings.T("Đã xuất bản sao lưu thành công!", "External backup completed!"),
+                title: Strings.T("Sao lưu cơ sở dữ liệu (.db)", "Backup Database (.db)"),
+                headline: Strings.T("Đã xuất bản sao lưu cơ sở dữ liệu thành công!", "Database backup exported!"),
                 bullets: bullets,
                 kind: ModernDialogKind.Success,
                 okText: Strings.T("Đóng", "Close"));

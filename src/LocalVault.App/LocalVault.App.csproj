@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <PackageReference Include="LibVLCSharp.WPF" Version="3.10.2" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
     <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.24" />
     <PackageReference Include="WPF-UI" Version="4.3.0" />
   </ItemGroup>
@@ -22,6 +23,9 @@
   <ItemGroup>
     <Resource Include="..\..\assets\logo.png" Link="Assets\logo.png" />
     <Resource Include="..\..\assets\live_photo_icon.png" Link="Assets\live_photo_icon.png" />
+    <Content Include="wwwroot\map\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
 </Project>

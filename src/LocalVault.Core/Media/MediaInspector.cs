@@ -64,12 +64,12 @@ public sealed class MediaInspector
             {
                 if (subIfd.TryGetDateTime(ExifDirectoryBase.TagDateTimeOriginal, out DateTime dtOrig))
                 {
-                    result.DateTakenUtc = DateTime.SpecifyKind(dtOrig, DateTimeKind.Local).ToUniversalTime();
+                    result.DateTakenUtc = ConvertExifDateTimeToUtc(dtOrig, subIfd.GetString(0x9011) ?? subIfd.GetString(0x9010));
                     result.DateTakenSource = "exif";
                 }
                 else if (subIfd.TryGetDateTime(ExifDirectoryBase.TagDateTimeDigitized, out DateTime dtDig))
                 {
-                    result.DateTakenUtc = DateTime.SpecifyKind(dtDig, DateTimeKind.Local).ToUniversalTime();
+                    result.DateTakenUtc = ConvertExifDateTimeToUtc(dtDig, subIfd.GetString(0x9012) ?? subIfd.GetString(0x9010));
                     result.DateTakenSource = "exif";
                 }
             }
@@ -85,7 +85,7 @@ public sealed class MediaInspector
                 if (result.DateTakenUtc is null &&
                     ifd0.TryGetDateTime(ExifDirectoryBase.TagDateTime, out DateTime dt0))
                 {
-                    result.DateTakenUtc = DateTime.SpecifyKind(dt0, DateTimeKind.Local).ToUniversalTime();
+                    result.DateTakenUtc = ConvertExifDateTimeToUtc(dt0, subIfd?.GetString(0x9010));
                     result.DateTakenSource = "exif";
                 }
             }
@@ -268,6 +268,200 @@ public sealed class MediaInspector
         catch
         {
             // Bỏ qua lỗi ffprobe để không chặn quá trình import
+        }
+    }
+
+    public static DateTime ConvertExifDateTimeToUtc(DateTime exifDateTime, string? offsetRaw)
+    {
+        // IO-06: Ưu tiên OffsetTimeOriginal / OffsetTimeDigitized / OffsetTime trong EXIF (ví dụ "-05:00", "+07:00", "Z")
+        if (!string.IsNullOrWhiteSpace(offsetRaw))
+        {
+            string trimmed = offsetRaw.Trim();
+            if (trimmed.Equals("Z", StringComparison.OrdinalIgnoreCase))
+                return DateTime.SpecifyKind(exifDateTime, DateTimeKind.Utc);
+
+            if (TryParseExifOffset(trimmed, out TimeSpan offset))
+            {
+                var dto = new DateTimeOffset(DateTime.SpecifyKind(exifDateTime, DateTimeKind.Unspecified), offset);
+                return dto.UtcDateTime;
+            }
+        }
+
+        return DateTime.SpecifyKind(exifDateTime, DateTimeKind.Local).ToUniversalTime();
+    }
+
+    private static bool TryParseExifOffset(string s, out TimeSpan offset)
+    {
+        offset = TimeSpan.Zero;
+        if (s.Length < 5 || (s[0] != '+' && s[0] != '-'))
+            return false;
+
+        int sign = s[0] == '-' ? -1 : 1;
+        string rest = s[1..].Replace(":", string.Empty);
+        if (rest.Length != 4 || !int.TryParse(rest[..2], out int hours) || !int.TryParse(rest[2..4], out int minutes))
+            return false;
+        if (hours > 14 || minutes >= 60)
+            return false;
+
+        offset = new TimeSpan(sign * hours, sign * minutes, 0);
+        return true;
+    }
+
+    public bool HasFfprobe => !string.IsNullOrEmpty(_ffmpegLocator.FindFfprobePath());
+
+    /// <summary>
+    /// IO-03: Kiểm tra chữ ký byte (magic bytes), khả năng đọc kích thước/metadata và phát hiện tệp cắt cụt/giả đuôi.
+    /// Riêng ảnh RAW (.dng/.cr2/.cr3/.nef/.arw/.orf/.rw2): chỉ cần chữ ký hợp lệ, KHÔNG từ chối nếu thiếu decoder!
+    /// </summary>
+    public bool ValidateMediaFormatAndReadability(
+        string filePath,
+        MediaKind kind,
+        string extension,
+        MediaInspectionResult inspection,
+        out string? errorReason)
+    {
+        errorReason = null;
+        string ext = extension.ToLowerInvariant();
+
+        FileInfo fi;
+        try
+        {
+            fi = new FileInfo(filePath);
+            if (!fi.Exists || fi.Length <= 0)
+            {
+                errorReason = $"Tệp rỗng hoặc không tồn tại ({ext}).";
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            errorReason = $"Không đọc được tệp: {ex.Message}";
+            return false;
+        }
+
+        byte[] header = new byte[Math.Min(16, (int)fi.Length)];
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            int read = fs.Read(header, 0, header.Length);
+            if (read < 2)
+            {
+                errorReason = $"Tệp quá nhỏ, không phải định dạng media hợp lệ ({ext}).";
+                return false;
+            }
+
+            if (!HasValidMagicSignature(header.AsSpan(0, read), kind, ext, out string sigReason))
+            {
+                errorReason = sigReason;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            errorReason = $"Lỗi đọc phần đầu tệp: {ex.Message}";
+            return false;
+        }
+
+        if (kind == MediaKind.Image)
+        {
+            // Giữ ảnh RAW nếu chữ ký định dạng đúng (tránh loại bỏ RAW chỉ vì thiếu decoder)
+            if (MediaFormats.IsRawImage(ext))
+                return true;
+
+            if (inspection.Width <= 0 || inspection.Height <= 0)
+            {
+                errorReason = $"Không đọc được kích thước ảnh ({ext}); tệp có thể bị hỏng hoặc không đúng định dạng.";
+                return false;
+            }
+
+            // Phát hiện JPEG bị cắt cụt giữa chừng (nếu không phải Motion Photo có MP4 nối đuôi)
+            if ((ext == ".jpg" || ext == ".jpeg") && !inspection.IsLivePhoto && !HasJpegEoiMarkerNearEnd(filePath, fi.Length))
+            {
+                errorReason = "Tệp JPEG thiếu điểm kết thúc (EOI 0xFFD9); nghi ngờ bị cắt cụt hoặc tải lỗi.";
+                return false;
+            }
+
+            return true;
+        }
+
+        // Video: nếu có ffprobe mà không đọc được cả kích thước lẫn thời lượng -> video bị cắt cụt/hỏng
+        if (HasFfprobe && inspection.Width <= 0 && (!inspection.DurationMs.HasValue || inspection.DurationMs.Value <= 0))
+        {
+            errorReason = $"Không đọc được luồng video ({ext}) bằng ffprobe; tệp có thể bị cắt cụt hoặc sai định dạng.";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool HasValidMagicSignature(ReadOnlySpan<byte> h, MediaKind kind, string ext, out string reason)
+    {
+        reason = $"Chữ ký tệp không khớp định dạng {ext}.";
+
+        static bool IsAsciiAt(ReadOnlySpan<byte> span, int offset, string text)
+        {
+            if (span.Length < offset + text.Length) return false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (span[offset + i] != (byte)text[i]) return false;
+            }
+            return true;
+        }
+
+        if (kind == MediaKind.Image)
+        {
+            return ext switch
+            {
+                ".jpg" or ".jpeg" => h.Length >= 3 && h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF,
+                ".png" => h.Length >= 8 && h[0] == 0x89 && h[1] == 0x50 && h[2] == 0x4E && h[3] == 0x47
+                          && h[4] == 0x0D && h[5] == 0x0A && h[6] == 0x1A && h[7] == 0x0A,
+                ".gif" => IsAsciiAt(h, 0, "GIF87a") || IsAsciiAt(h, 0, "GIF89a"),
+                ".bmp" => h.Length >= 2 && h[0] == 0x42 && h[1] == 0x4D,
+                ".webp" => h.Length >= 12 && IsAsciiAt(h, 0, "RIFF") && IsAsciiAt(h, 8, "WEBP"),
+                ".tif" or ".tiff" => h.Length >= 4
+                                     && ((h[0] == 0x49 && h[1] == 0x49 && h[2] == 0x2A && h[3] == 0x00)
+                                         || (h[0] == 0x4D && h[1] == 0x4D && h[2] == 0x00 && h[3] == 0x2A)),
+                ".heic" or ".heif" or ".avif" or ".cr3" => h.Length >= 8 && IsAsciiAt(h, 4, "ftyp"),
+                // RAW TIFF-based (.dng, .cr2, .nef, .arw, .orf, .rw2)
+                ".dng" or ".cr2" or ".nef" or ".arw" or ".orf" or ".rw2" =>
+                    h.Length >= 4 && ((h[0] == 0x49 && h[1] == 0x49) || (h[0] == 0x4D && h[1] == 0x4D)),
+                _ => true
+            };
+        }
+
+        // Video containers
+        return ext switch
+        {
+            ".mp4" or ".mov" or ".m4v" or ".3gp" =>
+                h.Length >= 8 && (IsAsciiAt(h, 4, "ftyp") || IsAsciiAt(h, 4, "moov") || IsAsciiAt(h, 4, "mdat")
+                                  || IsAsciiAt(h, 4, "wide") || IsAsciiAt(h, 4, "free") || IsAsciiAt(h, 4, "skip")
+                                  || IsAsciiAt(h, 4, "pnot") || IsAsciiAt(h, 4, "uuid")),
+            ".mkv" or ".webm" => h.Length >= 4 && h[0] == 0x1A && h[1] == 0x45 && h[2] == 0xDF && h[3] == 0xA3,
+            ".avi" => h.Length >= 12 && IsAsciiAt(h, 0, "RIFF") && IsAsciiAt(h, 8, "AVI "),
+            ".mts" or ".m2ts" => (h.Length >= 1 && h[0] == 0x47) || (h.Length >= 5 && h[4] == 0x47),
+            _ => true
+        };
+    }
+
+    private static bool HasJpegEoiMarkerNearEnd(string filePath, long fileLength)
+    {
+        try
+        {
+            int tailLen = (int)Math.Min(fileLength, 65536);
+            byte[] tail = new byte[tailLen];
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            fs.Seek(fileLength - tailLen, SeekOrigin.Begin);
+            int read = fs.Read(tail, 0, tailLen);
+            for (int i = read - 2; i >= 0; i--)
+            {
+                if (tail[i] == 0xFF && tail[i + 1] == 0xD9)
+                    return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
         }
     }
 }

@@ -11,6 +11,11 @@ public static class MediaFormats
         ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2"
     };
 
+    private static readonly HashSet<string> RawImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2"
+    };
+
     private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".3gp", ".mts", ".m2ts"
@@ -18,6 +23,9 @@ public static class MediaFormats
 
     public static bool IsImage(string filePathOrName) =>
         ImageExtensions.Contains(Path.GetExtension(filePathOrName));
+
+    public static bool IsRawImage(string filePathOrName) =>
+        RawImageExtensions.Contains(Path.GetExtension(filePathOrName));
 
     public static bool IsVideo(string filePathOrName) =>
         VideoExtensions.Contains(Path.GetExtension(filePathOrName));

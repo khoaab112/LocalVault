@@ -123,13 +123,13 @@ public sealed class PortableDeployerService
             };
         }
 
-        if (hasDb && !hasAppExe && installedVersion is null)
+        if (hasDb && !hasAppExe)
         {
             return new DeployPlanInfo
             {
                 Kind = DeployPlanKind.RepairRequired,
                 PayloadVersion = payloadVersion,
-                InstalledVersion = null
+                InstalledVersion = installedVersion
             };
         }
 
@@ -225,6 +225,21 @@ public sealed class PortableDeployerService
         bool isUpgrade = File.Exists(targetPaths.DatabasePath);
         string? backupPath = null;
 
+        // An toàn triển khai (DATA-002): Kiểm tra TRƯỚC khi tạo thư mục hay chép tệp —
+        // KHÔNG nhận diện nhầm bằng mỗi version.json chung chung; chỉ coi là bản LocalVault nếu có LocalVault.App.exe hoặc DB kho.
+        if (Directory.Exists(targetPaths.AppDirectory))
+        {
+            bool hasAnyEntries = Directory.EnumerateFileSystemEntries(targetPaths.AppDirectory).Any();
+            bool looksLikeLocalVault = File.Exists(Path.Combine(targetPaths.AppDirectory, "LocalVault.App.exe"))
+                || isUpgrade;
+
+            if (hasAnyEntries && !looksLikeLocalVault)
+            {
+                throw new InvalidOperationException(
+                    $"Thư mục '{targetPaths.AppDirectory}' đang chứa dữ liệu không thuộc LocalVault. Vui lòng chọn một thư mục trống hoặc thư mục con mới để tránh mất dữ liệu.");
+            }
+        }
+
         // 1. Đảm bảo toàn bộ cấu trúc thư mục kho tồn tại (không bao giờ xóa media/, data/, thumbnails/...)
         targetPaths.EnsureDirectoriesExist();
 
@@ -254,9 +269,8 @@ public sealed class PortableDeployerService
         int totalSteps = sourceFiles.Length + modelFiles.Length + (File.Exists(launcherExePath) ? 1 : 0);
         int done = 0;
 
-        string stagingAppDir = Path.Combine(targetPaths.VaultRoot, "app_updating");
-        if (Directory.Exists(stagingAppDir))
-            Directory.Delete(stagingAppDir, recursive: true);
+        string runSuffix = Guid.NewGuid().ToString("N")[..8];
+        string stagingAppDir = Path.Combine(targetPaths.VaultRoot, $"app_updating_{runSuffix}");
         Directory.CreateDirectory(stagingAppDir);
 
         foreach (string srcFile in sourceFiles)
@@ -273,55 +287,76 @@ public sealed class PortableDeployerService
             progress?.Report((done, totalSteps, $"Đang chép: app/{rel}"));
         }
 
-        // Thay thế thư mục app/ bằng app_updating/ (chỉ đụng duy nhất thư mục app/)
-        string oldAppBackup = Path.Combine(targetPaths.VaultRoot, "app_old_tmp");
-        if (Directory.Exists(oldAppBackup))
-            Directory.Delete(oldAppBackup, recursive: true);
+        // Thay thế thư mục app/ bằng bản staging của đúng phiên cài này (giữ oldAppBackup tới khi toàn bộ models & launcher chép xong để rollback nếu lỗi — REL-001)
+        string oldAppBackup = Path.Combine(targetPaths.VaultRoot, $"app_old_tmp_{runSuffix}");
+        bool swappedApp = false;
+        try
+        {
+            if (Directory.Exists(targetPaths.AppDirectory))
+                Directory.Move(targetPaths.AppDirectory, oldAppBackup);
 
-        if (Directory.Exists(targetPaths.AppDirectory))
-            Directory.Move(targetPaths.AppDirectory, oldAppBackup);
+            Directory.Move(stagingAppDir, targetPaths.AppDirectory);
+            swappedApp = true;
 
-        Directory.Move(stagingAppDir, targetPaths.AppDirectory);
+            // 4. Đồng bộ mô hình AI Local & cơ sở dữ liệu địa danh offline (payload/models -> <VaultRoot>/models)
+            // Không bao giờ xóa model tùy chỉnh người dùng tự thêm vào.
+            if (!string.IsNullOrEmpty(payloadModelsDir) && modelFiles.Length > 0)
+            {
+                foreach (string srcModel in modelFiles)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string rel = Path.GetRelativePath(payloadModelsDir, srcModel);
+                    string dstModel = Path.Combine(targetPaths.ModelsDirectory, rel);
+                    string? dstDir = Path.GetDirectoryName(dstModel);
+                    if (!string.IsNullOrEmpty(dstDir))
+                        Directory.CreateDirectory(dstDir);
+
+                    bool needCopy = !File.Exists(dstModel)
+                                    || new FileInfo(dstModel).Length != new FileInfo(srcModel).Length
+                                    || File.GetLastWriteTimeUtc(srcModel) > File.GetLastWriteTimeUtc(dstModel).AddSeconds(2);
+
+                    if (needCopy)
+                    {
+                        await CopyFileAsync(srcModel, dstModel, ct).ConfigureAwait(false);
+                    }
+
+                    done++;
+                    progress?.Report((done, totalSteps, $"Đang đồng bộ: models/{rel}"));
+                }
+            }
+
+            // 5. Chép launcher LocalVault.exe ra thư mục gốc kho
+            if (!string.IsNullOrWhiteSpace(launcherExePath) && File.Exists(launcherExePath))
+            {
+                string dstLauncher = Path.Combine(targetPaths.VaultRoot, "LocalVault.exe");
+                await CopyFileAsync(launcherExePath, dstLauncher, ct).ConfigureAwait(false);
+                done++;
+                progress?.Report((done, totalSteps, "Đang chép: LocalVault.exe"));
+            }
+        }
+        catch
+        {
+            // Rollback thư mục app/ về bản cũ nếu bước chép models hoặc launcher gặp lỗi giữa chừng!
+            if (swappedApp && Directory.Exists(oldAppBackup))
+            {
+                try
+                {
+                    if (Directory.Exists(targetPaths.AppDirectory))
+                        Directory.Delete(targetPaths.AppDirectory, recursive: true);
+                    Directory.Move(oldAppBackup, targetPaths.AppDirectory);
+                }
+                catch { }
+            }
+            if (Directory.Exists(stagingAppDir))
+            {
+                try { Directory.Delete(stagingAppDir, recursive: true); } catch { }
+            }
+            throw;
+        }
 
         if (Directory.Exists(oldAppBackup))
         {
             try { Directory.Delete(oldAppBackup, recursive: true); } catch { }
-        }
-
-        // 4. Đồng bộ mô hình AI Local & cơ sở dữ liệu địa danh offline (payload/models -> <VaultRoot>/models)
-        // Không bao giờ xóa model tùy chỉnh người dùng tự thêm vào.
-        if (!string.IsNullOrEmpty(payloadModelsDir) && modelFiles.Length > 0)
-        {
-            foreach (string srcModel in modelFiles)
-            {
-                ct.ThrowIfCancellationRequested();
-                string rel = Path.GetRelativePath(payloadModelsDir, srcModel);
-                string dstModel = Path.Combine(targetPaths.ModelsDirectory, rel);
-                string? dstDir = Path.GetDirectoryName(dstModel);
-                if (!string.IsNullOrEmpty(dstDir))
-                    Directory.CreateDirectory(dstDir);
-
-                bool needCopy = !File.Exists(dstModel)
-                                || new FileInfo(dstModel).Length != new FileInfo(srcModel).Length
-                                || File.GetLastWriteTimeUtc(srcModel) > File.GetLastWriteTimeUtc(dstModel).AddSeconds(2);
-
-                if (needCopy)
-                {
-                    await CopyFileAsync(srcModel, dstModel, ct).ConfigureAwait(false);
-                }
-
-                done++;
-                progress?.Report((done, totalSteps, $"Đang đồng bộ: models/{rel}"));
-            }
-        }
-
-        // 5. Chép launcher LocalVault.exe ra thư mục gốc kho
-        if (!string.IsNullOrWhiteSpace(launcherExePath) && File.Exists(launcherExePath))
-        {
-            string dstLauncher = Path.Combine(targetPaths.VaultRoot, "LocalVault.exe");
-            await CopyFileAsync(launcherExePath, dstLauncher, ct).ConfigureAwait(false);
-            done++;
-            progress?.Report((done, totalSteps, "Đang chép: LocalVault.exe"));
         }
 
         // 6. Khởi tạo schema & config mặc định nếu là triển khai mới

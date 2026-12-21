@@ -9,6 +9,7 @@ public sealed class ParsedTakeoutJson
 {
     public string Title { get; set; } = string.Empty;
     public string MatchKey { get; set; } = string.Empty;
+    public string EntryDirectory { get; set; } = string.Empty;
     public string RawJson { get; set; } = string.Empty;
     public DateTime? PhotoTakenTimeUtc { get; set; }
     public double? Latitude { get; set; }
@@ -47,6 +48,16 @@ public static partial class TakeoutMetadataParser
         return true;
     }
 
+    public static string NormalizeArchiveDirectory(string entryPathInArchive)
+    {
+        if (string.IsNullOrWhiteSpace(entryPathInArchive))
+            return string.Empty;
+
+        string normalized = entryPathInArchive.Replace('\\', '/');
+        int lastSlash = normalized.LastIndexOf('/');
+        return lastSlash > 0 ? normalized[..lastSlash].Trim('/') : string.Empty;
+    }
+
     public static ParsedTakeoutJson? Parse(string rawJson, string entryPathInArchive)
     {
         try
@@ -69,6 +80,7 @@ public static partial class TakeoutMetadataParser
             var parsed = new ParsedTakeoutJson
             {
                 Title = title.Trim(),
+                EntryDirectory = NormalizeArchiveDirectory(entryPathInArchive),
                 RawJson = rawJson,
                 Description = TryGetString(root, "description"),
                 IsFavorite = TryGetBool(root, "favorited"),

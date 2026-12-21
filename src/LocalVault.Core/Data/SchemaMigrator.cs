@@ -59,6 +59,11 @@ public static class SchemaMigrator
         {
             ApplyV8(conn);
         }
+
+        if (currentVersion < 9)
+        {
+            ApplyV9(conn);
+        }
     }
 
     private static int GetCurrentVersion(SqliteConnection conn)
@@ -417,6 +422,38 @@ public static class SchemaMigrator
             CREATE INDEX IF NOT EXISTS idx_semantic_model ON media_semantic_embeddings(model_id);
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (8, datetime('now'));
             """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyV9(SqliteConnection conn)
+    {
+        bool hasLiveSha = false;
+        bool hasLiveSize = false;
+        using (var check = conn.CreateCommand())
+        {
+            check.CommandText = "PRAGMA table_info(media_items);";
+            using var r = check.ExecuteReader();
+            while (r.Read())
+            {
+                string col = r.GetString(1);
+                if (string.Equals(col, "live_video_sha256", StringComparison.OrdinalIgnoreCase))
+                    hasLiveSha = true;
+                else if (string.Equals(col, "live_video_file_size", StringComparison.OrdinalIgnoreCase))
+                    hasLiveSize = true;
+            }
+        }
+
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        var sb = new System.Text.StringBuilder();
+        if (!hasLiveSha)
+            sb.AppendLine("ALTER TABLE media_items ADD COLUMN live_video_sha256 TEXT NULL;");
+        if (!hasLiveSize)
+            sb.AppendLine("ALTER TABLE media_items ADD COLUMN live_video_file_size INTEGER NULL;");
+        sb.AppendLine("INSERT INTO schema_migrations(version, applied_at_utc) VALUES (9, datetime('now'));");
+        cmd.CommandText = sb.ToString();
         cmd.ExecuteNonQuery();
         tx.Commit();
     }

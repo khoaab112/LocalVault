@@ -29,7 +29,7 @@ public sealed class IntegrityCheckReport
     public string? LogFilePath { get; set; }
     public List<IntegrityIssue> Issues { get; } = new();
     public int MissingCount => Issues.Count(i => i.Kind is "missing" or "live_video_missing");
-    public int CorruptedCount => Issues.Count(i => i.Kind is "sha256_mismatch" or "size_mismatch");
+    public int CorruptedCount => Issues.Count(i => i.Kind is "sha256_mismatch" or "size_mismatch" or "live_video_sha256_mismatch" or "live_video_size_mismatch");
     public bool IsHealthy => Issues.Count == 0 && !WasCancelled;
 }
 
@@ -146,6 +146,52 @@ public sealed class VaultIntegrityService
                         "live_video_missing",
                         "Thiếu tệp video đi kèm của Live Photo."));
                     hasProblem = true;
+                }
+                else
+                {
+                    try
+                    {
+                        var liveFi = new FileInfo(liveFull);
+                        if (item.LiveVideoFileSize.HasValue && item.LiveVideoFileSize.Value > 0 && liveFi.Length != item.LiveVideoFileSize.Value)
+                        {
+                            report.Issues.Add(new IntegrityIssue(
+                                item.Id,
+                                item.OriginalFileName,
+                                item.LiveVideoRelativePath,
+                                "live_video_size_mismatch",
+                                $"Sai kích thước video Live Photo (DB: {item.LiveVideoFileSize.Value:N0} B, Đĩa: {liveFi.Length:N0} B)."));
+                            hasProblem = true;
+                        }
+                        else if (verifySha256 && !string.IsNullOrWhiteSpace(item.LiveVideoSha256))
+                        {
+                            string actualLiveSha = await Sha256Hasher.ComputeFileHashAsync(liveFull, ct).ConfigureAwait(false);
+                            if (!string.Equals(actualLiveSha, item.LiveVideoSha256, StringComparison.OrdinalIgnoreCase))
+                            {
+                                report.Issues.Add(new IntegrityIssue(
+                                    item.Id,
+                                    item.OriginalFileName,
+                                    item.LiveVideoRelativePath,
+                                    "live_video_sha256_mismatch",
+                                    "Video đi kèm của Live Photo không khớp mã băm SHA-256 (nghi ngờ hỏng dữ liệu / bit-rot)."));
+                                hasProblem = true;
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        report.WasCancelled = true;
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        report.Issues.Add(new IntegrityIssue(
+                            item.Id,
+                            item.OriginalFileName,
+                            item.LiveVideoRelativePath,
+                            "live_video_read_error",
+                            $"Không đọc được video Live Photo: {ex.Message}"));
+                        hasProblem = true;
+                    }
                 }
             }
 

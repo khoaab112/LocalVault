@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LocalVault Map</title>
+  <link rel="stylesheet" href="leaflet.css" />
+  <link rel="stylesheet" href="MarkerCluster.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body, #map {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      user-select: none;
+    }
+
+    body.theme-light { background: #e8eef5; color: #0f172a; }
+    body.theme-dark  { background: #0f172a; color: #f8fafc; }
+    body.theme-dark .leaflet-tile-pane {
+      filter: invert(100%) hue-rotate(180deg) brightness(94%) contrast(90%);
+    }
+
+    /* Photo pin (single) */
+    .lv-pin-wrap {
+      background: transparent !important;
+      border: none !important;
+    }
+    .lv-pin {
+      position: relative;
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      border: 3px solid #ffffff;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.34);
+      overflow: hidden;
+      background: #cbd5e1;
+      transition: transform 0.16s ease, box-shadow 0.16s ease;
+      cursor: pointer;
+    }
+    .lv-pin:hover {
+      transform: scale(1.14);
+      box-shadow: 0 6px 20px rgba(26, 115, 232, 0.48);
+      z-index: 9999;
+    }
+    .lv-pin img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .lv-pin-video {
+      position: absolute;
+      right: 3px;
+      bottom: 3px;
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      background: rgba(15, 23, 42, 0.78);
+      color: #ffffff;
+      font-size: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding-left: 1px;
+    }
+
+    /* Cluster pin (Google Photos style circular thumbnail + count pill) */
+    .lv-cluster-wrap {
+      background: transparent !important;
+      border: none !important;
+    }
+    .lv-cluster {
+      position: relative;
+      width: 56px;
+      height: 56px;
+      cursor: pointer;
+      transition: transform 0.16s ease;
+    }
+    .lv-cluster:hover {
+      transform: scale(1.1);
+    }
+    .lv-cluster-ring {
+      width: 56px;
+      height: 56px;
+      border-radius: 50%;
+      border: 3.5px solid #ffffff;
+      box-shadow: 0 5px 18px rgba(15, 23, 42, 0.38);
+      overflow: hidden;
+      background: #94a3b8;
+    }
+    .lv-cluster-ring img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .lv-cluster-badge {
+      position: absolute;
+      top: -5px;
+      right: -7px;
+      min-width: 24px;
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 11px;
+      background: #1a73e8;
+      color: #ffffff;
+      border: 2px solid #ffffff;
+      font-size: 11px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 8px rgba(26, 115, 232, 0.45);
+    }
+
+    /* Floating controls overlay */
+    .lv-floating-bar {
+      position: absolute;
+      left: 14px;
+      bottom: 14px;
+      z-index: 1000;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      border-radius: 22px;
+      background: rgba(255, 255, 255, 0.94);
+      color: #0f172a;
+      border: 1px solid rgba(15, 23, 42, 0.1);
+      box-shadow: 0 6px 20px rgba(15, 23, 42, 0.16);
+      backdrop-filter: blur(8px);
+      font-size: 12.5px;
+    }
+    body.theme-dark .lv-floating-bar {
+      background: rgba(30, 41, 59, 0.94);
+      color: #f8fafc;
+      border-color: rgba(255, 255, 255, 0.12);
+    }
+
+    .lv-btn {
+      border: none;
+      outline: none;
+      cursor: pointer;
+      padding: 5px 12px;
+      border-radius: 14px;
+      font-size: 12px;
+      font-weight: 600;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+    .lv-btn-primary {
+      background: #1a73e8;
+      color: #ffffff;
+    }
+    .lv-btn-primary:hover { background: #1557b0; }
+    .lv-btn-primary:disabled { opacity: 0.45; cursor: default; }
+
+    .lv-btn-secondary {
+      background: rgba(15, 23, 42, 0.08);
+      color: inherit;
+    }
+    body.theme-dark .lv-btn-secondary {
+      background: rgba(255, 255, 255, 0.12);
+    }
+    .lv-btn-secondary:hover { opacity: 0.85; }
+
+    .leaflet-control-attribution {
+      font-size: 10px !important;
+      opacity: 0.72;
+    }
+    body.theme-dark .leaflet-control-zoom a {
+      background: #1e293b;
+      color: #f8fafc;
+      border-color: #334155;
+    }
+  </style>
+</head>
+<body class="theme-light">
+  <div id="map"></div>
+
+  <div class="lv-floating-bar" id="floatingBar">
+    <span id="visibleStats">0 ảnh trong khung bản đồ</span>
+    <button class="lv-btn lv-btn-primary" id="btnViewVisible" disabled>Xem ảnh vùng này</button>
+    <button class="lv-btn lv-btn-secondary" id="btnFitAll">Toàn bộ</button>
+  </div>
+
+  <script src="leaflet.js"></script>
+  <script src="leaflet.markercluster.js"></script>
+  <script>
+    let currentTheme = 'light';
+    let currentLang = 'vi';
+    let allItems = [];
+    let markerList = [];
+
+    const map = L.map('map', {
+      center: [16.0544, 108.2022], // Vietnam default
+      zoom: 5,
+      minZoom: 2,
+      maxZoom: 18,
+      zoomControl: true
+    });
+
+    let tileLayer = null;
+    function setTileTheme(theme) {
+      currentTheme = theme === 'dark' ? 'dark' : 'light';
+      document.body.className = currentTheme === 'dark' ? 'theme-dark' : 'theme-light';
+      if (!tileLayer) {
+        tileLayer = L.tileLayer('https://localvault.tiles/{z}/{x}/{y}.png', {
+          maxZoom: 18,
+          attribution: '&copy; OpenStreetMap contributors'
+        }).addTo(map);
+      }
+    }
+    setTileTheme('light');
+
+    const clusterGroup = L.markerClusterGroup({
+      maxClusterRadius: 58,
+      showCoverageOnHover: false,
+      spiderfyOnMaxZoom: false,
+      zoomToBoundsOnClick: false,
+      iconCreateFunction: function (cluster) {
+        const children = cluster.getAllChildMarkers();
+        const count = children.length;
+        const firstThumb = children[0]?.options?.thumbUrl || '';
+        const countText = count > 999 ? '999+' : String(count);
+        return L.divIcon({
+          className: 'lv-cluster-wrap',
+          iconSize: [56, 56],
+          iconAnchor: [28, 28],
+          html: `<div class="lv-cluster">
+                   <div class="lv-cluster-ring">
+                     ${firstThumb ? `<img src="${firstThumb}" loading="lazy" />` : ''}
+                   </div>
+                   <div class="lv-cluster-badge">${countText}</div>
+                 </div>`
+        });
+      }
+    });
+
+    clusterGroup.on('clusterclick', function (ev) {
+      const cluster = ev.layer;
+      const bounds = cluster.getBounds();
+      const children = cluster.getAllChildMarkers();
+      const spanLat = Math.abs(bounds.getNorth() - bounds.getSouth());
+      const spanLng = Math.abs(bounds.getEast() - bounds.getWest());
+
+      if (map.getZoom() < 15 && (spanLat > 0.002 || spanLng > 0.002)) {
+        map.fitBounds(bounds, { padding: [55, 55], maxZoom: 16 });
+      } else {
+        const ids = children.map(m => m.options.mediaId);
+        const placeLabel = children[0]?.options?.placeName || '';
+        postToHost({ type: 'openCluster', ids, label: placeLabel });
+      }
+    });
+
+    map.addLayer(clusterGroup);
+
+    function postToHost(payload) {
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.postMessage(payload);
+      }
+    }
+
+    function updateVisibleStats() {
+      const bounds = map.getBounds();
+      let visibleIds = [];
+      for (let i = 0; i < allItems.length; i++) {
+        const it = allItems[i];
+        if (bounds.contains([it.lat, it.lng])) {
+          visibleIds.push(it.id);
+        }
+      }
+
+      const statsEl = document.getElementById('visibleStats');
+      const btnView = document.getElementById('btnViewVisible');
+      const btnFit = document.getElementById('btnFitAll');
+
+      if (currentLang === 'en') {
+        statsEl.textContent = `${visibleIds.length.toLocaleString()} item(s) in map area`;
+        btnView.textContent = visibleIds.length > 0 ? `View ${visibleIds.length} item(s)` : 'View area';
+        btnFit.textContent = 'Fit all';
+      } else {
+        statsEl.textContent = `${visibleIds.length.toLocaleString()} mục trong khung bản đồ`;
+        btnView.textContent = visibleIds.length > 0 ? `Xem ${visibleIds.length} mục` : 'Xem vùng này';
+        btnFit.textContent = 'Toàn bộ';
+      }
+
+      btnView.disabled = visibleIds.length === 0;
+      btnView.onclick = () => {
+        if (visibleIds.length > 0) {
+          postToHost({
+            type: 'openCluster',
+            ids: visibleIds,
+            label: currentLang === 'en' ? 'Map area' : 'Khu vực trên bản đồ'
+          });
+        }
+      };
+    }
+
+    document.getElementById('btnFitAll').onclick = () => {
+      if (markerList.length > 0) {
+        map.fitBounds(clusterGroup.getBounds(), { padding: [50, 50], maxZoom: 14 });
+      }
+    };
+
+    map.on('moveend zoomend', updateVisibleStats);
+
+    window.lvSetState = function (payload) {
+      if (!payload) return;
+      if (payload.lang) currentLang = payload.lang;
+      if (payload.theme && payload.theme !== currentTheme) {
+        setTileTheme(payload.theme);
+      }
+
+      allItems = Array.isArray(payload.items) ? payload.items : [];
+      clusterGroup.clearLayers();
+      markerList = [];
+
+      for (let i = 0; i < allItems.length; i++) {
+        const it = allItems[i];
+        const thumbUrl = it.thumb ? `https://localvault.thumbs/${it.thumb}` : '';
+        const icon = L.divIcon({
+          className: 'lv-pin-wrap',
+          iconSize: [48, 48],
+          iconAnchor: [24, 24],
+          html: `<div class="lv-pin" title="${(it.place || it.name || '').replace(/"/g, '&quot;')}">
+                   ${thumbUrl ? `<img src="${thumbUrl}" loading="lazy" />` : ''}
+                   ${it.isVideo ? '<div class="lv-pin-video">&#9654;</div>' : ''}
+                 </div>`
+        });
+
+        const marker = L.marker([it.lat, it.lng], {
+          icon,
+          mediaId: it.id,
+          thumbUrl,
+          placeName: it.place || ''
+        });
+
+        marker.on('click', () => {
+          postToHost({ type: 'openMedia', id: it.id });
+        });
+
+        markerList.push(marker);
+      }
+
+      clusterGroup.addLayers(markerList);
+
+      if (markerList.length > 0 && payload.fitBounds !== false) {
+        map.fitBounds(clusterGroup.getBounds(), { padding: [50, 50], maxZoom: 14 });
+      }
+      if (payload.focusLat != null && payload.focusLng != null) {
+        map.setView([payload.focusLat, payload.focusLng], payload.focusZoom || 15, { animate: true });
+      }
+      updateVisibleStats();
+    };
+
+    // Signal host that map page is ready
+    postToHost({ type: 'ready' });
+  </script>
+</body>
+</html>

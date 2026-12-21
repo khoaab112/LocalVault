@@ -207,11 +207,14 @@ public sealed partial class DocumentOcrService : IDisposable
                 _repo.ResetDocumentScanFlags();
 
             var pending = new List<MediaItem>();
+            long lastId = 0;
             while (true)
             {
-                var batch = _repo.GetUnscannedMediaForDocuments(limit: 5000);
+                ct.ThrowIfCancellationRequested();
+                var batch = _repo.GetUnscannedMediaForDocuments(limit: 5000, afterId: lastId);
                 if (batch.Count == 0) break;
                 pending.AddRange(batch);
+                lastId = batch[^1].Id;
                 if (batch.Count < 5000) break;
             }
 

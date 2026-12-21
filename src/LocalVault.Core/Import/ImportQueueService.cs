@@ -506,7 +506,11 @@ public sealed class ImportQueueService : IDisposable
                     task.EstimatedRemaining = TimeSpan.Zero;
                     if (task.TotalBytes > 0)
                         task.ProcessedBytes = task.TotalBytes;
-                    task.Status = report.FailedCount > 0 || report.RejectedInvalidCount > 0 || report.AmbiguousMetadataCount > 0
+                    task.Status = report.FailedCount > 0
+                        || report.RejectedInvalidCount > 0
+                        || report.AmbiguousMetadataCount > 0
+                        || report.MalformedMetadataCount > 0
+                        || report.SkippedUnsupportedCount > 0
                         ? QueueTaskStatus.CompletedWithWarnings
                         : QueueTaskStatus.Completed;
                 }

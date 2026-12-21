@@ -1720,4 +1720,807 @@ public sealed class PocVerificationTests : IDisposable
         Assert.True(viSunsetHits[0].Score > viSunsetHits[1].Score);
         Assert.True(viInvoiceHits[0].Score > viInvoiceHits[1].Score);
     }
+
+    [Fact]
+    public void VaultRepository_QueryMemoriesOnThisDay_ReturnsPastYearsOnlyAndExcludesPrivateAndTrashed()
+    {
+        string vaultDir = Path.Combine(_testRoot, "MemoriesVault");
+        using var session = VaultSession.Open(vaultDir);
+
+        var simulatedToday = new DateTime(2026, 12, 21, 10, 30, 0, DateTimeKind.Local);
+
+        MediaItem MakeItem(string hash, string name, DateTime localTaken, bool isLocked = false, bool isArchived = false, DateTime? trashedUtc = null)
+        {
+            var utc = localTaken.ToUniversalTime();
+            return new MediaItem
+            {
+                Sha256 = hash,
+                OriginalFileName = name,
+                RelativePath = $"media/{localTaken.Year}/Q4/{name}",
+                FileSize = 1024,
+                MediaType = MediaKind.Image,
+                DateTakenUtc = utc,
+                ImportedAtUtc = utc,
+                IsLocked = isLocked,
+                IsArchived = isArchived,
+                TrashedAtUtc = trashedUtc
+            };
+        }
+
+        // 2025 & 2023 on-this-day (should appear, ordered newest year first)
+        session.Repository.InsertMedia(MakeItem("h_2023", "mem_2023.jpg", new DateTime(2023, 12, 21, 9, 0, 0, DateTimeKind.Local)));
+        session.Repository.InsertMedia(MakeItem("h_2025", "mem_2025.jpg", new DateTime(2025, 12, 21, 18, 0, 0, DateTimeKind.Local)));
+
+        // Current year 2026 (should NOT appear)
+        session.Repository.InsertMedia(MakeItem("h_2026", "today_2026.jpg", new DateTime(2026, 12, 21, 8, 0, 0, DateTimeKind.Local)));
+
+        // Different day in past year (should NOT appear)
+        session.Repository.InsertMedia(MakeItem("h_other", "other_day.jpg", new DateTime(2024, 12, 20, 12, 0, 0, DateTimeKind.Local)));
+
+        // Locked, Archived, and Trashed on-this-day (should NEVER leak into Memories)
+        session.Repository.InsertMedia(MakeItem("h_locked", "locked_2024.jpg", new DateTime(2024, 12, 21, 14, 0, 0, DateTimeKind.Local), isLocked: true));
+        session.Repository.InsertMedia(MakeItem("h_arch", "archived_2024.jpg", new DateTime(2024, 12, 21, 15, 0, 0, DateTimeKind.Local), isArchived: true));
+        session.Repository.InsertMedia(MakeItem("h_trash", "trashed_2024.jpg", new DateTime(2024, 12, 21, 16, 0, 0, DateTimeKind.Local), trashedUtc: DateTime.UtcNow));
+
+        var allMemories = session.Repository.QueryMemoriesOnThisDay(localNowOverride: simulatedToday);
+        Assert.Equal(2, allMemories.Count);
+        Assert.Equal("mem_2025.jpg", allMemories[0].OriginalFileName);
+        Assert.Equal("mem_2023.jpg", allMemories[1].OriginalFileName);
+
+        var only2023 = session.Repository.QueryMemoriesOnThisDay(localNowOverride: simulatedToday, filterYear: 2023);
+        Assert.Single(only2023);
+        Assert.Equal("mem_2023.jpg", only2023[0].OriginalFileName);
+    }
+
+    [Fact]
+    public async Task TakeoutInbox_BlocksAutoDeleteAndKeepsStaging_WhenVaultPhysicalFileMissingOrCorrupt()
+    {
+        string vaultDir = Path.Combine(_testRoot, "Audit1_MissingVaultFile");
+        string srcImg = Path.Combine(_testRoot, "audit1_photo.jpg");
+        CreateSampleImage(srcImg, MagickColors.Crimson, MagickFormat.Jpeg);
+
+        using var session = VaultSession.Open(vaultDir);
+        session.Config.AutoDeleteVerifiedTakeoutZip = true;
+        session.Config.ProtectOriginalMediaReadOnly = false;
+
+        var first = await session.ImportService.ImportDroppedPathsAsync(new[] { srcImg });
+        Assert.Equal(1, first.ImportedCount);
+
+        var stored = session.Repository.QueryMedia().Single();
+        string storedFull = session.Paths.ToFullPath(stored.RelativePath);
+        File.Delete(storedFull); // Simulate physical file missing while SQLite row still exists!
+
+        // Put a Takeout ZIP with the same image into takeout_inbox
+        Directory.CreateDirectory(session.TakeoutInboxWatcher.InboxDirectory);
+        string inboxZip = Path.Combine(session.TakeoutInboxWatcher.InboxDirectory, "takeout-audit1.zip");
+        using (var z = ZipFile.Open(inboxZip, ZipArchiveMode.Create))
+        {
+            z.CreateEntryFromFile(srcImg, "Takeout/Google Photos/Photos from 2026/audit1_photo.jpg");
+        }
+
+        int queued = session.TakeoutInboxWatcher.ScanNow(requireTwoCycleStability: false);
+        Assert.Equal(1, queued);
+
+        // Wait for queue to finish
+        for (int i = 0; i < 60 && session.ImportQueue.GetSnapshot().IsBusy; i++)
+            await Task.Delay(100);
+
+        var finishedTask = session.ImportQueue.GetSnapshot().Tasks.Single();
+        Assert.NotNull(finishedTask.Report);
+        Assert.Equal(1, finishedTask.Report!.FailedCount);
+        Assert.True(File.Exists(inboxZip), "ZIP nguồn KHÔNG được phép bị xóa khi tệp vật lý trong kho bị thiếu!");
+        string quarantineDir = Path.Combine(session.Paths.StagingDirectory, "quarantine");
+        Assert.True(Directory.Exists(quarantineDir) && Directory.GetFiles(quarantineDir).Length >= 1,
+            "Bản cứu hộ phải được cất vào staging/quarantine/ để StartupRecoveryService không xóa khi mở lại app!");
+
+        // DATA-005: Chạy StartupRecoveryService vẫn phải giữ nguyên bản cứu hộ trong quarantine!
+        new StartupRecoveryService(session.Paths, session.Repository).RunReconciliation();
+        Assert.True(Directory.GetFiles(quarantineDir).Length >= 1);
+    }
+
+    [Fact]
+    public async Task TakeoutInbox_BlocksAutoDelete_WhenZipContainsMalformedSidecarJson()
+    {
+        string vaultDir = Path.Combine(_testRoot, "Audit2_MalformedJson");
+        string srcImg = Path.Combine(_testRoot, "audit2_photo.jpg");
+        CreateSampleImage(srcImg, MagickColors.Teal, MagickFormat.Jpeg);
+
+        using var session = VaultSession.Open(vaultDir);
+        session.Config.AutoDeleteVerifiedTakeoutZip = true;
+
+        Directory.CreateDirectory(session.TakeoutInboxWatcher.InboxDirectory);
+        string inboxZip = Path.Combine(session.TakeoutInboxWatcher.InboxDirectory, "takeout-audit2.zip");
+        using (var z = ZipFile.Open(inboxZip, ZipArchiveMode.Create))
+        {
+            z.CreateEntryFromFile(srcImg, "Takeout/Google Photos/Photos from 2026/audit2_photo.jpg");
+            var badJson = z.CreateEntry("Takeout/Google Photos/Photos from 2026/audit2_photo.jpg.json");
+            using var sw = new StreamWriter(badJson.Open());
+            await sw.WriteAsync("{ broken json ::: not valid");
+        }
+
+        int queued = session.TakeoutInboxWatcher.ScanNow(requireTwoCycleStability: false);
+        Assert.Equal(1, queued);
+
+        for (int i = 0; i < 60 && session.ImportQueue.GetSnapshot().IsBusy; i++)
+            await Task.Delay(100);
+
+        var finishedTask = session.ImportQueue.GetSnapshot().Tasks.Single();
+        Assert.NotNull(finishedTask.Report);
+        Assert.Equal(1, finishedTask.Report!.ImportedCount);
+        Assert.Equal(1, finishedTask.Report.MalformedMetadataCount);
+        Assert.False(finishedTask.Report.IsFullyVerifiedWithoutErrors);
+        Assert.True(File.Exists(inboxZip), "ZIP có sidecar JSON lỗi cú pháp KHÔNG được phép tự xóa!");
+    }
+
+    [Fact]
+    public async Task TakeoutImport_SameFilenameInTwoFolders_DoesNotApplyFolderAJsonToFolderB()
+    {
+        string vaultDir = Path.Combine(_testRoot, "Audit3_SameFilenameFolders");
+        string imgA = Path.Combine(_testRoot, "audit3_a.jpg");
+        string imgB = Path.Combine(_testRoot, "audit3_b.jpg");
+        CreateSampleImage(imgA, MagickColors.Gold, MagickFormat.Jpeg);
+        CreateSampleImage(imgB, MagickColors.Indigo, MagickFormat.Jpeg);
+
+        string zipPath = Path.Combine(_testRoot, "takeout-audit3.zip");
+        using (var z = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        {
+            z.CreateEntryFromFile(imgA, "Takeout/Google Photos/FolderA/local.jpg");
+            var jsonA = z.CreateEntry("Takeout/Google Photos/FolderA/local.jpg.json");
+            using (var sw = new StreamWriter(jsonA.Open()))
+            {
+                await sw.WriteAsync("""
+                    {
+                      "title": "local.jpg",
+                      "description": "ONLY_FOR_FOLDER_A",
+                      "photoTakenTime": { "timestamp": "1704067200" }
+                    }
+                    """);
+            }
+            // FolderB has a different photo with the same filename 'local.jpg' and NO sidecar JSON
+            z.CreateEntryFromFile(imgB, "Takeout/Google Photos/FolderB/local.jpg");
+        }
+
+        using var session = VaultSession.Open(vaultDir);
+        var report = await session.ImportService.ImportTakeoutZipsAsync(new[] { zipPath });
+
+        Assert.Equal(2, report.ImportedCount);
+        Assert.True(report.AmbiguousMetadataCount >= 1);
+
+        var items = session.Repository.QueryMedia();
+        Assert.Equal(2, items.Count);
+        Assert.Single(items, m => m.Description == "ONLY_FOR_FOLDER_A");
+        Assert.Single(items, m => string.IsNullOrEmpty(m.Description));
+    }
+
+    [Fact]
+    public async Task VaultIntegrity_DetectsCorruptedLivePhotoCompanion_AndExportCopiesBothFiles()
+    {
+        string vaultDir = Path.Combine(_testRoot, "Audit4_5_LivePhoto");
+        string? ffmpeg = new FfmpegLocator(new VaultPaths(vaultDir)).FindFfmpegPath();
+        if (string.IsNullOrEmpty(ffmpeg))
+            return;
+
+        string imgPath = Path.Combine(_testRoot, "IMG_4599.jpg");
+        string movPath = Path.Combine(_testRoot, "IMG_4599.mov");
+        CreateSampleImage(imgPath, MagickColors.SkyBlue, MagickFormat.Jpeg);
+        Assert.True(await TryCreateSampleVideoAsync(ffmpeg, movPath, 2, "dodgerblue"));
+        long originalMovLen = new FileInfo(movPath).Length;
+
+        using var session = VaultSession.Open(vaultDir);
+        session.Config.ProtectOriginalMediaReadOnly = false;
+
+        var report = await session.ImportService.ImportDroppedPathsAsync(new[] { imgPath, movPath });
+        Assert.Equal(2, report.ImportedCount);
+
+        var liveItem = session.Repository.QueryMedia().Single();
+        Assert.Equal(MediaKind.LivePhoto, liveItem.MediaType);
+        Assert.False(string.IsNullOrWhiteSpace(liveItem.LiveVideoRelativePath));
+        Assert.False(string.IsNullOrWhiteSpace(liveItem.LiveVideoSha256));
+        Assert.Equal(originalMovLen, liveItem.LiveVideoFileSize);
+
+        // #5: ExportMediaItem must copy BOTH still image AND companion .mov
+        string exportDir = Path.Combine(_testRoot, "Audit5_Export");
+        string primaryExport = Path.Combine(exportDir, "IMG_4599.jpg");
+        var (exportedPrimary, exportedLive) = session.ExportMediaItem(liveItem, primaryExport, overwrite: true);
+        Assert.True(File.Exists(exportedPrimary));
+        Assert.NotNull(exportedLive);
+        Assert.True(File.Exists(exportedLive!));
+        Assert.Equal(originalMovLen, new FileInfo(exportedLive!).Length);
+
+        // #4: Healthy deep integrity check first
+        var healthyCheck = await session.IntegrityService.RunCheckAsync(verifySha256: true);
+        Assert.True(healthyCheck.IsHealthy);
+
+        // Corrupt ONLY the companion .mov (truncate to 1 byte) -> Deep Integrity MUST catch it!
+        string liveFull = session.Paths.ToFullPath(liveItem.LiveVideoRelativePath!);
+        await File.WriteAllBytesAsync(liveFull, new byte[] { 0xFF });
+
+        var corruptCheck = await session.IntegrityService.RunCheckAsync(verifySha256: true);
+        Assert.False(corruptCheck.IsHealthy);
+        Assert.True(corruptCheck.CorruptedCount >= 1);
+        Assert.Contains(corruptCheck.Issues, i => i.Kind is "live_video_size_mismatch" or "live_video_sha256_mismatch");
+
+        // DATA-003: Export Live Photo MUST NOT overwrite an unrelated .mov file with the same stem!
+        string collideDir = Path.Combine(_testRoot, "AuditData003_Collide");
+        Directory.CreateDirectory(collideDir);
+        string existingUnrelatedMov = Path.Combine(collideDir, "IMG_4599.mov");
+        await File.WriteAllTextAsync(existingUnrelatedMov, "UNRELATED_USER_VIDEO");
+        Assert.Throws<IOException>(() =>
+            session.ExportMediaItem(liveItem, Path.Combine(collideDir, "IMG_4599.jpg"), overwrite: true));
+        Assert.Equal("UNRELATED_USER_VIDEO", await File.ReadAllTextAsync(existingUnrelatedMov));
+    }
+
+    [Fact]
+    public void LockedFolderPrivacy_ExcludesLockedCoverFaceAndLockedSimilarDuplicate()
+    {
+        string vaultDir = Path.Combine(_testRoot, "Audit8_LockedPrivacy");
+        using var session = VaultSession.Open(vaultDir);
+
+        var pubItem = new MediaItem
+        {
+            Sha256 = "pub_sha_8",
+            OriginalFileName = "public.jpg",
+            RelativePath = "media/2026/Q1/public.jpg",
+            FileSize = 1000,
+            MediaType = MediaKind.Image,
+            ImportedAtUtc = DateTime.UtcNow
+        };
+        var lockedItem = new MediaItem
+        {
+            Sha256 = "locked_sha_8",
+            OriginalFileName = "secret.jpg",
+            RelativePath = "media/2026/Q1/secret.jpg",
+            FileSize = 1000,
+            MediaType = MediaKind.Image,
+            ImportedAtUtc = DateTime.UtcNow,
+            IsLocked = false
+        };
+        long pubId = session.Repository.InsertMedia(pubItem);
+        long secId = session.Repository.InsertMedia(lockedItem);
+
+        // 1. People cover face points to secFaceId, then secId is moved to Locked Folder
+        long pubFaceId = session.Repository.InsertMediaFace(new MediaFaceRecord
+        {
+            MediaId = pubId, BboxW = 0.2f, BboxH = 0.2f, Confidence = 0.9f,
+            Embedding = new float[4], AvatarRelativePath = "thumbnails/faces/pub.webp", CreatedAtUtc = DateTime.UtcNow
+        });
+        long secFaceId = session.Repository.InsertMediaFace(new MediaFaceRecord
+        {
+            MediaId = secId, BboxW = 0.4f, BboxH = 0.4f, Confidence = 0.95f,
+            Embedding = new float[4], AvatarRelativePath = "thumbnails/faces/secret.webp", CreatedAtUtc = DateTime.UtcNow
+        });
+        long personId = session.Repository.CreatePerson(null, coverFaceId: secFaceId);
+        session.Repository.AssignFaceToPerson(pubFaceId, personId);
+        session.Repository.AssignFaceToPerson(secFaceId, personId);
+
+        // 2. Similar duplicate pair references secId as secondary
+        session.Repository.InsertDuplicateCandidate(new DuplicateCandidate
+        {
+            ExistingMediaId = pubId,
+            IncomingOriginalName = "secret.jpg",
+            IncomingSourceDisplay = DuplicateManagerService.BuildVaultMediaSourceTag(secId),
+            IncomingSha256 = "locked_sha_8",
+            IncomingFileSize = 1000,
+            StagingRelativePath = "media/2026/Q1/secret.jpg",
+            MatchType = DuplicateMatchType.SimilarPerceptual,
+            SimilarityPercent = 96.0
+        });
+
+        // Move secId into Locked Folder!
+        session.Repository.SetLocked(secId, true);
+
+        // People cover avatar MUST fall back to pub.webp, NEVER secret.webp!
+        var people = session.Repository.GetPeopleGroups();
+        Assert.Single(people);
+        Assert.Equal("thumbnails/faces/pub.webp", people[0].CoverAvatarRelativePath);
+
+        // Duplicate list & count MUST exclude any pair whose secondary item is now Locked!
+        Assert.Empty(session.Repository.GetPendingDuplicates());
+        Assert.Equal(0, session.Repository.GetPendingDuplicateCount());
+    }
+
+    [Fact]
+    public async Task PortableDeployer_BlocksOverwritingForeignAppFolder_AndDetectsMissingExeRepair()
+    {
+        string payloadDir = Path.Combine(_testRoot, "Audit7_Payload");
+        string payloadApp = Path.Combine(payloadDir, "app");
+        Directory.CreateDirectory(payloadApp);
+        await File.WriteAllTextAsync(Path.Combine(payloadApp, "version.json"), """{"version":"0.5.0"}""");
+        await File.WriteAllTextAsync(Path.Combine(payloadApp, "LocalVault.App.exe"), "fake-exe");
+
+        // 1. Foreign directory containing an unrelated app/ folder
+        string foreignTarget = Path.Combine(_testRoot, "Audit7_ForeignDir");
+        string foreignApp = Path.Combine(foreignTarget, "app");
+        Directory.CreateDirectory(foreignApp);
+        string foreignFile = Path.Combine(foreignApp, "important_other_software.dat");
+        await File.WriteAllTextAsync(foreignFile, "DO_NOT_DELETE");
+
+        var deployer = new PortableDeployerService();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            deployer.DeployOrUpgradeAsync(payloadApp, Path.Combine(payloadDir, "LocalVault.exe"), foreignTarget));
+        Assert.True(File.Exists(foreignFile), "Thư mục app/ của phần mềm khác phải còn nguyên vẹn!");
+
+        // 2. Broken LocalVault install (has DB + version.json, but LocalVault.App.exe is missing) -> MUST require Repair!
+        string brokenVault = Path.Combine(_testRoot, "Audit11_BrokenVault");
+        using (var s = VaultSession.Open(brokenVault)) { }
+        string brokenApp = Path.Combine(brokenVault, "app");
+        Directory.CreateDirectory(brokenApp);
+        await File.WriteAllTextAsync(Path.Combine(brokenApp, "version.json"), """{"version":"0.5.0"}""");
+
+        var plan = PortableDeployerService.InspectDeploymentPlan(payloadApp, brokenVault);
+        Assert.Equal(DeployPlanKind.RepairRequired, plan.Kind);
+    }
+
+    [Fact]
+    public void AiOcrCursorPagination_AdvancesPastFirstBatchWithoutLooping()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditPerf001_Cursor");
+        using var session = VaultSession.Open(vaultDir);
+
+        for (int i = 0; i < 12; i++)
+        {
+            session.Repository.InsertMedia(new MediaItem
+            {
+                Sha256 = $"cursor_sha_{i:D4}",
+                OriginalFileName = $"img_{i:D4}.jpg",
+                RelativePath = $"media/2026/Q1/img_{i:D4}.jpg",
+                FileSize = 512,
+                MediaType = MediaKind.Image,
+                ImportedAtUtc = DateTime.UtcNow
+            });
+        }
+
+        // Paginate with limit=5 using afterId cursor across all 3 unscanned queries
+        var seenFaces = new HashSet<long>();
+        long lastId = 0;
+        while (true)
+        {
+            var batch = session.Repository.GetUnscannedMediaForFaces(limit: 5, afterId: lastId);
+            if (batch.Count == 0) break;
+            foreach (var item in batch) Assert.True(seenFaces.Add(item.Id));
+            lastId = batch[^1].Id;
+            if (batch.Count < 5) break;
+        }
+        Assert.Equal(12, seenFaces.Count);
+
+        var seenDocs = new HashSet<long>();
+        lastId = 0;
+        while (true)
+        {
+            var batch = session.Repository.GetUnscannedMediaForDocuments(limit: 5, afterId: lastId);
+            if (batch.Count == 0) break;
+            foreach (var item in batch) Assert.True(seenDocs.Add(item.Id));
+            lastId = batch[^1].Id;
+            if (batch.Count < 5) break;
+        }
+        Assert.Equal(12, seenDocs.Count);
+    }
+
+    [Fact]
+    public async Task TakeoutInbox_BlocksAutoDeleteOnUnsupportedEntry_AndRemembersProcessedZipAcrossRestart()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditData001_Bug001");
+        string srcImg = Path.Combine(_testRoot, "audit_d1.jpg");
+        CreateSampleImage(srcImg, MagickColors.Coral, MagickFormat.Jpeg);
+
+        using (var session1 = VaultSession.Open(vaultDir))
+        {
+            session1.Config.AutoDeleteVerifiedTakeoutZip = true;
+            Directory.CreateDirectory(session1.TakeoutInboxWatcher.InboxDirectory);
+
+            // ZIP with 1 JPG + 1 unsupported .mpg file -> MUST NOT auto-delete ZIP!
+            string mixedZip = Path.Combine(session1.TakeoutInboxWatcher.InboxDirectory, "mixed-unsupported.zip");
+            using (var z = ZipFile.Open(mixedZip, ZipArchiveMode.Create))
+            {
+                z.CreateEntryFromFile(srcImg, "Takeout/Google Photos/Photos from 2026/audit_d1.jpg");
+                var mpg = z.CreateEntry("Takeout/Google Photos/Photos from 2026/old_clip.mpg");
+                using var sw = new StreamWriter(mpg.Open());
+                await sw.WriteAsync("fake-mpg-bytes");
+            }
+
+            Assert.Equal(1, session1.TakeoutInboxWatcher.ScanNow(requireTwoCycleStability: false));
+            for (int i = 0; i < 60 && session1.ImportQueue.GetSnapshot().IsBusy; i++)
+                await Task.Delay(100);
+
+            var task = session1.ImportQueue.GetSnapshot().Tasks.Single();
+            Assert.Equal(QueueTaskStatus.CompletedWithWarnings, task.Status);
+            Assert.Equal(1, task.Report!.SkippedUnsupportedCount);
+            Assert.True(File.Exists(mixedZip), "ZIP có tệp không hỗ trợ bị bỏ qua KHÔNG được phép tự xóa!");
+        }
+
+        // BUG-001: Reopen vault -> unchanged ZIP in takeout_inbox MUST NOT be re-enqueued!
+        using (var session2 = VaultSession.Open(vaultDir))
+        {
+            Assert.Equal(0, session2.TakeoutInboxWatcher.ScanNow(requireTwoCycleStability: false));
+        }
+    }
+
+    [Fact]
+    public async Task TrashCleanup_DoesNotPurgeRestoredItem_AndCleansFtsOcrRow()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditData004_Priv002");
+        string img1 = Path.Combine(_testRoot, "restore_me.jpg");
+        string img2 = Path.Combine(_testRoot, "purge_me_ocr.jpg");
+        CreateSampleImage(img1, MagickColors.ForestGreen, MagickFormat.Jpeg);
+        CreateSampleImage(img2, MagickColors.Navy, MagickFormat.Jpeg);
+
+        using var session = VaultSession.Open(vaultDir);
+        session.Config.ProtectOriginalMediaReadOnly = false;
+        await session.ImportService.ImportDroppedPathsAsync(new[] { img1, img2 });
+
+        var all = session.Repository.QueryMedia();
+        var item1 = all.Single(m => m.OriginalFileName == "restore_me.jpg");
+        var item2 = all.Single(m => m.OriginalFileName == "purge_me_ocr.jpg");
+
+        // Attach OCR text to item2
+        session.Repository.SaveMediaOcrResult(item2.Id, "HOA DON 99999", "hoa don 99999", isDocument: true);
+        Assert.Single(session.Repository.QueryDocuments("all", searchQuery: "99999"));
+
+        // Move both to Trash, snapshot Trash list, then RESTORE item1 before purging snapshot!
+        session.Repository.MoveToTrash(item1.Id);
+        session.Repository.MoveToTrash(item2.Id);
+        var staleSnapshot = session.Repository.QueryMedia(onlyTrashed: true);
+        session.Repository.RestoreFromTrash(item1.Id);
+
+        int purged = await session.TrashCleanup.PurgeItemsPermanentlyAsync(staleSnapshot);
+        Assert.Equal(1, purged);
+
+        // item1 MUST still exist in DB and on disk!
+        Assert.NotNull(session.Repository.GetMediaById(item1.Id));
+        Assert.True(File.Exists(session.Paths.ToFullPath(item1.RelativePath)));
+
+        // item2 AND its FTS5 OCR row MUST be completely gone!
+        Assert.Null(session.Repository.GetMediaById(item2.Id));
+        Assert.Empty(session.Repository.QueryDocuments("all", searchQuery: "99999"));
+    }
+
+    [Fact]
+    public async Task PortableDeployer_RejectsForeignAppWithVersionJson_AndRollsBackOnModelError()
+    {
+        string payloadDir = Path.Combine(_testRoot, "AuditData002_Payload");
+        string payloadApp = Path.Combine(payloadDir, "app");
+        Directory.CreateDirectory(payloadApp);
+        await File.WriteAllTextAsync(Path.Combine(payloadApp, "version.json"), """{"version":"0.5.0"}""");
+        await File.WriteAllTextAsync(Path.Combine(payloadApp, "LocalVault.App.exe"), "new-exe");
+
+        // Foreign app that happens to have its own version.json (no LocalVault.App.exe, no vault.db)
+        string foreignDir = Path.Combine(_testRoot, "AuditData002_ForeignWithVersion");
+        string foreignApp = Path.Combine(foreignDir, "app");
+        Directory.CreateDirectory(foreignApp);
+        await File.WriteAllTextAsync(Path.Combine(foreignApp, "version.json"), """{"version":"0.4.0"}""");
+        string sentinel = Path.Combine(foreignApp, "other_app_sentinel.bin");
+        await File.WriteAllTextAsync(sentinel, "KEEP_ME");
+
+        var deployer = new PortableDeployerService();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            deployer.DeployOrUpgradeAsync(payloadApp, null, foreignDir));
+        Assert.True(File.Exists(sentinel));
+    }
+
+    [Fact]
+    public async Task TakeoutImport_RejectsZeroByteMedia_AndDetectsConflictingDeferredJsons()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditTB02_TB03");
+        string validImg = Path.Combine(_testRoot, "tb02_valid.jpg");
+        CreateSampleImage(validImg, MagickColors.Olive, MagickFormat.Jpeg);
+
+        // TB-02: ZIP containing 0-byte empty.jpg -> FailedCount == 1, IsFullyVerifiedWithoutErrors == false
+        string zip1 = Path.Combine(_testRoot, "tb02_empty.zip");
+        using (var z = ZipFile.Open(zip1, ZipArchiveMode.Create))
+        {
+            z.CreateEntryFromFile(validImg, "Takeout/Google Photos/Photos from 2026/tb02_valid.jpg");
+            z.CreateEntry("Takeout/Google Photos/Photos from 2026/empty.jpg"); // 0 bytes!
+        }
+
+        // TB-03: ZIP 2 has TWO conflicting JSONs for tb02_valid.jpg (different timestamps) -> must NOT apply either!
+        string zip2 = Path.Combine(_testRoot, "tb03_conflict_deferred.zip");
+        using (var z = ZipFile.Open(zip2, ZipArchiveMode.Create))
+        {
+            var j1 = z.CreateEntry("Takeout/Google Photos/A/tb02_valid.jpg.json");
+            using (var sw = new StreamWriter(j1.Open()))
+                await sw.WriteAsync("""{"title":"tb02_valid.jpg","description":"ONE","photoTakenTime":{"timestamp":"1704067200"}}""");
+            var j2 = z.CreateEntry("Takeout/Google Photos/B/tb02_valid.jpg.json");
+            using (var sw = new StreamWriter(j2.Open()))
+                await sw.WriteAsync("""{"title":"tb02_valid.jpg","description":"TWO","photoTakenTime":{"timestamp":"1706745600"}}""");
+        }
+
+        using var session = VaultSession.Open(vaultDir);
+        var r1 = await session.ImportService.ImportTakeoutZipsAsync(new[] { zip1 });
+        Assert.Equal(1, r1.ImportedCount);
+        Assert.Equal(1, r1.FailedCount);
+        Assert.False(r1.IsFullyVerifiedWithoutErrors);
+
+        var r2 = await session.ImportService.ImportTakeoutZipsAsync(new[] { zip2 });
+        Assert.True(r2.AmbiguousMetadataCount >= 1);
+        Assert.False(r2.IsFullyVerifiedWithoutErrors);
+
+        var stored = session.Repository.QueryMedia().Single();
+        Assert.Null(stored.Description);
+    }
+
+    [Fact]
+    public async Task TrashCleanup_AtomicLivePhotoPurge_RollsBackPrimaryWhenCompanionLocked()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditTB04_AtomicPurge");
+        string? ffmpeg = new FfmpegLocator(new VaultPaths(vaultDir)).FindFfmpegPath();
+        if (string.IsNullOrEmpty(ffmpeg))
+            return;
+
+        string imgPath = Path.Combine(_testRoot, "IMG_7704.jpg");
+        string movPath = Path.Combine(_testRoot, "IMG_7704.mov");
+        CreateSampleImage(imgPath, MagickColors.Plum, MagickFormat.Jpeg);
+        Assert.True(await TryCreateSampleVideoAsync(ffmpeg, movPath, 2, "purple"));
+
+        using var session = VaultSession.Open(vaultDir);
+        session.Config.ProtectOriginalMediaReadOnly = false;
+        await session.ImportService.ImportDroppedPathsAsync(new[] { imgPath, movPath });
+
+        var liveItem = session.Repository.QueryMedia().Single();
+        session.Repository.MoveToTrash(liveItem.Id);
+
+        string primaryFull = session.Paths.ToFullPath(liveItem.RelativePath);
+        string liveFull = session.Paths.ToFullPath(liveItem.LiveVideoRelativePath!);
+
+        // Lock ONLY the companion .mov file exclusively while purging -> Purge MUST throw AND restore primary JPG!
+        using (var lockStream = new FileStream(liveFull, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Assert.ThrowsAnyAsync<IOException>(() =>
+                session.TrashCleanup.PurgeItemsPermanentlyAsync(new[] { liveItem }));
+        }
+
+        Assert.True(File.Exists(primaryFull), "Ảnh chính phải được hoàn trả nguyên vẹn khi video đi kèm bị khóa!");
+        Assert.True(File.Exists(liveFull));
+        Assert.NotNull(session.Repository.GetMediaById(liveItem.Id));
+    }
+
+    [Fact]
+    public async Task ImportRollback_DeletesInsertedRowAndFile_WhenAlbumAttachmentFails()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditTB05_AlbumRollback");
+        string imgPath = Path.Combine(_testRoot, "tb05_photo.jpg");
+        CreateSampleImage(imgPath, MagickColors.Tomato, MagickFormat.Jpeg);
+
+        using var session = VaultSession.Open(vaultDir);
+        // Create a LOCKED album named "Holiday", then import a public Takeout ZIP with folder "Holiday" -> GetOrCreateAlbum throws
+        session.Repository.GetOrCreateAlbum("Holiday", isLocked: true);
+
+        string zipPath = Path.Combine(_testRoot, "tb05_holiday.zip");
+        using (var z = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        {
+            z.CreateEntryFromFile(imgPath, "Takeout/Google Photos/Holiday/tb05_photo.jpg");
+        }
+
+        var report = await session.ImportService.ImportTakeoutZipsAsync(new[] { zipPath });
+        Assert.Equal(1, report.FailedCount);
+        Assert.Equal(0, report.ImportedCount);
+        Assert.Empty(session.Repository.QueryMedia());
+    }
+
+    [Fact]
+    public async Task DuplicateResolve_IsIdempotent_AndCarriesOverMetadataAndAlbumsOnReplace()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditTB06_TB10");
+        string imgPath = Path.Combine(_testRoot, "tb06_photo.jpg");
+        CreateSampleImage(imgPath, MagickColors.DarkCyan, MagickFormat.Jpeg);
+
+        using var session = VaultSession.Open(vaultDir);
+        await session.ImportService.ImportDroppedPathsAsync(new[] { imgPath });
+
+        var orig = session.Repository.QueryMedia().Single();
+        session.Repository.SetFavorite(orig.Id, true);
+        session.Repository.UpdateDescription(orig.Id, "Important memory");
+        long albId = session.Repository.GetOrCreateAlbum("Family");
+        session.Repository.AddMediaToAlbum(albId, orig.Id);
+
+        // Re-import -> creates 1 pending exact duplicate
+        await session.ImportService.ImportDroppedPathsAsync(new[] { imgPath });
+        var dup = session.Repository.GetPendingDuplicates().Single();
+
+        // Resolve Replace twice -> MUST be idempotent (only 1 active replacement, carrying over favorite + description + album!)
+        await session.DuplicateManager.ResolveAsync(dup, DuplicateDecisionAction.ReplaceExisting);
+        await session.DuplicateManager.ResolveAsync(dup, DuplicateDecisionAction.ReplaceExisting);
+
+        var active = session.Repository.QueryMedia();
+        Assert.Single(active);
+        Assert.NotEqual(orig.Id, active[0].Id);
+        Assert.True(active[0].IsFavorite);
+        Assert.Equal("Important memory", active[0].Description);
+        Assert.Contains(albId, session.Repository.GetAlbumIdsForMedia(active[0].Id));
+
+        // TB-10: Storage summary duplicate count MUST match GetPendingDuplicateCount()
+        Assert.Equal(session.Repository.GetPendingDuplicateCount(), session.Repository.GetSummaryCounts().PendingDuplicateCount);
+    }
+
+    [Fact]
+    public async Task QueryMedia_YearFilterRespectsLocalTimezone_AndLivePhotoReimportDetectsCompanionDuplicate()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditTB07_TB09");
+        using var session = VaultSession.Open(vaultDir);
+
+        // TB-09: Local 2024-01-01 01:00:00 (which is 2023-12-31 18:00:00Z in UTC+7) MUST match yearFilter: 2024!
+        var localNewYear = new DateTime(2024, 1, 1, 1, 0, 0, DateTimeKind.Local);
+        session.Repository.InsertMedia(new MediaItem
+        {
+            Sha256 = "tz_ny_2024",
+            OriginalFileName = "new_year_2024.jpg",
+            RelativePath = "media/2024/Q1/new_year_2024.jpg",
+            FileSize = 1024,
+            MediaType = MediaKind.Image,
+            DateTakenUtc = localNewYear.ToUniversalTime(),
+            ImportedAtUtc = localNewYear.ToUniversalTime()
+        });
+
+        Assert.Single(session.Repository.QueryMedia(yearFilter: 2024));
+        Assert.Empty(session.Repository.QueryMedia(yearFilter: 2023));
+
+        // TB-07: Re-importing an Apple Live Photo pair must detect BOTH JPG and MOV as duplicates (no 3rd standalone video!)
+        string? ffmpeg = new FfmpegLocator(new VaultPaths(vaultDir)).FindFfmpegPath();
+        if (string.IsNullOrEmpty(ffmpeg))
+            return;
+
+        string imgPath = Path.Combine(_testRoot, "IMG_7707.jpg");
+        string movPath = Path.Combine(_testRoot, "IMG_7707.mov");
+        CreateSampleImage(imgPath, MagickColors.Coral, MagickFormat.Jpeg);
+        Assert.True(await TryCreateSampleVideoAsync(ffmpeg, movPath, 2, "coral"));
+
+        var r1 = await session.ImportService.ImportDroppedPathsAsync(new[] { imgPath, movPath });
+        Assert.Equal(2, r1.ImportedCount);
+
+        var r2 = await session.ImportService.ImportDroppedPathsAsync(new[] { imgPath, movPath });
+        Assert.Equal(0, r2.ImportedCount);
+        Assert.Equal(2, r2.DuplicatePendingCount);
+    }
+
+    [Fact]
+    public async Task ExportMediaItem_VerifiesSha256AndPreservesExistingDestOnLockedCompanion()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditIO02_IO04");
+        string? ffmpeg = new FfmpegLocator(new VaultPaths(vaultDir)).FindFfmpegPath();
+        if (string.IsNullOrEmpty(ffmpeg))
+            return;
+
+        string imgPath = Path.Combine(_testRoot, "IMG_8002.jpg");
+        string movPath = Path.Combine(_testRoot, "IMG_8002.mov");
+        CreateSampleImage(imgPath, MagickColors.SteelBlue, MagickFormat.Jpeg);
+        Assert.True(await TryCreateSampleVideoAsync(ffmpeg, movPath, 2, "steelblue"));
+
+        using var session = VaultSession.Open(vaultDir);
+        session.Config.ProtectOriginalMediaReadOnly = false;
+        await session.ImportService.ImportDroppedPathsAsync(new[] { imgPath, movPath });
+
+        var liveItem = session.Repository.QueryMedia().Single();
+        string liveFull = session.Paths.ToFullPath(liveItem.LiveVideoRelativePath!);
+
+        // IO-02: Existing JPG at destination must remain untouched if companion MOV source is locked!
+        string outDir = Path.Combine(_testRoot, "AuditIO02_Out");
+        Directory.CreateDirectory(outDir);
+        string existingDestJpg = Path.Combine(outDir, "IMG_8002.jpg");
+        await File.WriteAllTextAsync(existingDestJpg, "ORIGINAL_DEST_JPG");
+
+        using (var lockMov = new FileStream(liveFull, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.ThrowsAny<IOException>(() =>
+                session.ExportMediaItem(liveItem, existingDestJpg, overwrite: true));
+        }
+        Assert.Equal("ORIGINAL_DEST_JPG", await File.ReadAllTextAsync(existingDestJpg));
+
+        // IO-04: Corrupt 1 byte in vault primary JPG -> ExportMediaItem MUST refuse to export corrupted file!
+        string primaryFull = session.Paths.ToFullPath(liveItem.RelativePath);
+        byte[] bytes = await File.ReadAllBytesAsync(primaryFull);
+        bytes[0] ^= 0xFF;
+        await File.WriteAllBytesAsync(primaryFull, bytes);
+
+        Assert.ThrowsAny<IOException>(() =>
+            session.ExportMediaItem(liveItem, existingDestJpg, overwrite: true));
+        Assert.Equal("ORIGINAL_DEST_JPG", await File.ReadAllTextAsync(existingDestJpg));
+    }
+
+    [Fact]
+    public async Task CommittedTargetsQuery_UsesIntegerEnumState_AndExifOffsetConvertsExactUtc()
+    {
+        // IO-01: GetCommittedTargetsForJob must match integer ImportItemState.Committed (4), NOT string 'committed'!
+        string vaultDir = Path.Combine(_testRoot, "AuditIO01_IO06");
+        string imgPath = Path.Combine(_testRoot, "io01_photo.jpg");
+        CreateSampleImage(imgPath, MagickColors.DarkGreen, MagickFormat.Jpeg);
+
+        using var session = VaultSession.Open(vaultDir);
+        var rep = await session.ImportService.ImportDroppedPathsAsync(new[] { imgPath });
+        Assert.Equal(1, rep.ImportedCount);
+        Assert.True(rep.JobId > 0);
+
+        var targets = session.Repository.GetCommittedTargetsForJob(rep.JobId);
+        Assert.Single(targets);
+        Assert.False(string.IsNullOrWhiteSpace(targets[0].TargetRelativePath));
+        Assert.False(string.IsNullOrWhiteSpace(targets[0].Sha256));
+
+        // IO-06: EXIF 2020-01-01 00:30 with offset -05:00 MUST equal 2020-01-01 05:30:00Z!
+        var utc = MediaInspector.ConvertExifDateTimeToUtc(new DateTime(2020, 1, 1, 0, 30, 0), "-05:00");
+        Assert.Equal(new DateTime(2020, 1, 1, 5, 30, 0, DateTimeKind.Utc), utc);
+
+        // IO-07: RejectedInvalidCount > 0 makes IsFullyVerifiedWithoutErrors == false
+        var invalidReport = new ImportReport { RejectedInvalidCount = 1 };
+        Assert.False(invalidReport.IsFullyVerifiedWithoutErrors);
+    }
+
+    [Fact]
+    public async Task MediaFormatValidation_RejectsFakeTruncatedAndMismatchedFiles_WhileKeepingValidRaw()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditIO03");
+        string fakeDir = Path.Combine(_testRoot, "AuditIO03_Fake");
+        Directory.CreateDirectory(fakeDir);
+
+        // 15-byte plain text disguised as .jpg and .mp4
+        string fakeJpg = Path.Combine(fakeDir, "fake.jpg");
+        string fakeMp4 = Path.Combine(fakeDir, "fake.mp4");
+        await File.WriteAllTextAsync(fakeJpg, "not a real file");
+        await File.WriteAllTextAsync(fakeMp4, "not a real file");
+
+        // Real JPEG renamed to .mp4
+        string realJpg = Path.Combine(fakeDir, "real.jpg");
+        CreateSampleImage(realJpg, MagickColors.SteelBlue, MagickFormat.Jpeg);
+        string jpgAsMp4 = Path.Combine(fakeDir, "mismatch.mp4");
+        File.Copy(realJpg, jpgAsMp4);
+
+        // Truncated JPEG (missing EOI FF D9)
+        byte[] realJpgBytes = await File.ReadAllBytesAsync(realJpg);
+        string truncatedJpg = Path.Combine(fakeDir, "truncated.jpg");
+        await File.WriteAllBytesAsync(truncatedJpg, realJpgBytes[..(realJpgBytes.Length / 2)]);
+
+        // Minimal valid TIFF-based DNG magic header (should NOT be rejected solely for lacking decoder)
+        string validRawHeader = Path.Combine(fakeDir, "sample.dng");
+        await File.WriteAllBytesAsync(validRawHeader, new byte[] { 0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00 });
+
+        using var session = VaultSession.Open(vaultDir);
+        var rep = await session.ImportService.ImportDroppedPathsAsync(new[] { fakeJpg, fakeMp4, jpgAsMp4, truncatedJpg, validRawHeader });
+
+        Assert.Equal(1, rep.ImportedCount);
+        Assert.Equal(4, rep.FailedCount);
+        Assert.False(rep.IsFullyVerifiedWithoutErrors);
+
+        var imported = session.Repository.QueryMedia().Single();
+        Assert.Equal("sample.dng", imported.OriginalFileName);
+    }
+
+    [Fact]
+    public async Task LivePhotoPairing_DoesNotPairDifferentZipFolders_AndSidecarExportRoundTripsMetadata()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AuditIO05");
+        string? ffmpeg = new FfmpegLocator(new VaultPaths(vaultDir)).FindFfmpegPath();
+        if (string.IsNullOrEmpty(ffmpeg))
+            return;
+
+        string imgPath = Path.Combine(_testRoot, "io05_a.jpg");
+        string movPath = Path.Combine(_testRoot, "io05_a.mov");
+        CreateSampleImage(imgPath, MagickColors.Goldenrod, MagickFormat.Jpeg);
+        Assert.True(await TryCreateSampleVideoAsync(ffmpeg, movPath, 2, "gold"));
+
+        // IO-05 part 1: ZIP with 1/a.jpg and 2/a.mov (different folders, no EXIF timestamps) MUST NOT pair into Live Photo!
+        string zipPath = Path.Combine(_testRoot, "io05_cross_folder.zip");
+        using (var z = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        {
+            z.CreateEntryFromFile(imgPath, "Takeout/Google Photos/1/a.jpg");
+            var j = z.CreateEntry("Takeout/Google Photos/1/a.jpg.json");
+            using (var sw = new StreamWriter(j.Open()))
+                await sw.WriteAsync("""{"title":"a.jpg","description":"Trip note","photoTakenTime":{"timestamp":"1704067200"}}""");
+            z.CreateEntryFromFile(movPath, "Takeout/Google Photos/2/a.mov");
+        }
+
+        using var session = VaultSession.Open(vaultDir);
+        var rep = await session.ImportService.ImportTakeoutZipsAsync(new[] { zipPath });
+        Assert.Equal(2, rep.ImportedCount);
+
+        var items = session.Repository.QueryMedia();
+        Assert.Equal(2, items.Count);
+        Assert.DoesNotContain(items, m => m.MediaType == MediaKind.LivePhoto);
+
+        // IO-05 part 2: exportSidecarJson writes a.jpg.json containing the exact Takeout metadata
+        var imgItem = items.Single(m => m.OriginalFileName == "a.jpg");
+        string exportOut = Path.Combine(_testRoot, "AuditIO05_Export", "a.jpg");
+        session.ExportMediaItem(imgItem, exportOut, overwrite: true, exportSidecarJson: true);
+        Assert.True(File.Exists(exportOut));
+        Assert.True(File.Exists(exportOut + ".json"));
+        string exportedJson = await File.ReadAllTextAsync(exportOut + ".json");
+        Assert.Contains("Trip note", exportedJson);
+        Assert.Contains("1704067200", exportedJson);
+    }
 }

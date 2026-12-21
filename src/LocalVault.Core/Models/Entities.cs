@@ -39,6 +39,8 @@ public sealed class MediaItem
     public string? PerceptualHash { get; set; }
     public string RelativePath { get; set; } = string.Empty;
     public string? LiveVideoRelativePath { get; set; }
+    public string? LiveVideoSha256 { get; set; }
+    public long? LiveVideoFileSize { get; set; }
     public string? LivePairKey { get; set; }
     public string? ThumbnailRelativePath { get; set; }
     public string OriginalFileName { get; set; } = string.Empty;
@@ -158,11 +160,13 @@ public sealed class ImportReport
     public int DeferredMetadataStoredCount { get; set; }
     public int DeferredMetadataMatchedCount { get; set; }
     public int AmbiguousMetadataCount { get; set; }
+    public int MalformedMetadataCount { get; set; }
+    public int SkippedUnsupportedCount { get; set; }
     public int RejectedInvalidCount { get; set; }
     public int FailedCount { get; set; }
     public List<string> Warnings { get; } = new();
     public List<string> Errors { get; } = new();
-    public bool IsFullyVerifiedWithoutErrors => FailedCount == 0;
+    public bool IsFullyVerifiedWithoutErrors => FailedCount == 0 && RejectedInvalidCount == 0 && MalformedMetadataCount == 0 && SkippedUnsupportedCount == 0 && AmbiguousMetadataCount == 0 && Errors.Count == 0;
 }
 
 public sealed class RecoveryReport
