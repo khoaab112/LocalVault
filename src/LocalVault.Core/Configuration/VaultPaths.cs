@@ -18,11 +18,16 @@ public sealed class VaultPaths
     public string QueueStatePath => Path.Combine(DataDirectory, "queue_state.json");
     public string MediaDirectory => Path.Combine(VaultRoot, "media");
     public string ThumbnailsDirectory => Path.Combine(VaultRoot, "thumbnails");
+    public string FaceAvatarsDirectory => Path.Combine(ThumbnailsDirectory, "faces");
     public string StagingDirectory => Path.Combine(VaultRoot, "staging");
     public string StagingDuplicatesDirectory => Path.Combine(StagingDirectory, "duplicates");
     public string StagingTempDirectory => Path.Combine(StagingDirectory, "temp");
     public string BackupsDirectory => Path.Combine(VaultRoot, "backups");
     public string ModelsDirectory => Path.Combine(VaultRoot, "models");
+    public string FaceDetectorModelPath => Path.Combine(ModelsDirectory, "faces", "det_500m.onnx");
+    public string FaceRecognizerModelPath => Path.Combine(ModelsDirectory, "faces", "w600k_mbf.onnx");
+    public string PetDetectorModelPath => Path.Combine(ModelsDirectory, "pets", "yolov8n.onnx");
+    public string GeoDatabasePath => Path.Combine(ModelsDirectory, "geo", "places.tsv.gz");
     public string LogsDirectory => Path.Combine(VaultRoot, "logs");
     public string TakeoutInboxDirectory => Path.Combine(VaultRoot, "takeout_inbox");
 
@@ -64,6 +69,7 @@ public sealed class VaultPaths
         Directory.CreateDirectory(DataDirectory);
         Directory.CreateDirectory(MediaDirectory);
         Directory.CreateDirectory(ThumbnailsDirectory);
+        Directory.CreateDirectory(FaceAvatarsDirectory);
         Directory.CreateDirectory(StagingDuplicatesDirectory);
         Directory.CreateDirectory(StagingTempDirectory);
         Directory.CreateDirectory(BackupsDirectory);

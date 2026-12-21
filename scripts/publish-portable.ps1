@@ -48,6 +48,13 @@ if ($ffmpegCmd -and $ffprobeCmd) {
     Write-Warning "FFmpeg/ffprobe not found in PATH; skipped bundling."
 }
 
+$localModelsDir = Join-Path $RepoRoot "models"
+$payloadModelsDir = Join-Path $PayloadDir "models"
+if (Test-Path $localModelsDir) {
+    Copy-Item -Path $localModelsDir -Destination $payloadModelsDir -Recurse -Force
+    Write-Output "Bundled Local AI models into $payloadModelsDir"
+}
+
 Write-Output "=== [3/4] Compiling lightweight LocalVault.exe Launcher (~8 KB, net48) ==="
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }

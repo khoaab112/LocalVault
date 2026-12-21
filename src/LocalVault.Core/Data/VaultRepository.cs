@@ -1049,4 +1049,591 @@ public sealed class VaultRepository
         int idx = r.GetOrdinal(col);
         return r.IsDBNull(idx) ? null : r.GetInt64(idx);
     }
+
+    // ==================== AI LOCAL: PEOPLE & PETS ====================
+
+    public List<MediaItem> GetUnscannedMediaForFaces(int limit = 500)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT * FROM media_items
+            WHERE ai_faces_scanned = 0 AND trashed_at_utc IS NULL AND is_locked = 0
+            ORDER BY COALESCE(date_taken_utc, imported_at_utc) DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$limit", limit);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
+
+    public List<MediaItem> GetUnscannedMediaForPets(int limit = 500)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT * FROM media_items
+            WHERE ai_pets_scanned = 0 AND trashed_at_utc IS NULL AND is_locked = 0
+            ORDER BY COALESCE(date_taken_utc, imported_at_utc) DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$limit", limit);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
+
+    public (int UnscannedFaces, int UnscannedPets, int TotalActive) GetAiScanPendingCounts()
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT
+                SUM(CASE WHEN ai_faces_scanned = 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN ai_pets_scanned = 0 THEN 1 ELSE 0 END),
+                COUNT(*)
+            FROM media_items
+            WHERE trashed_at_utc IS NULL AND is_locked = 0;
+            """;
+        using var r = cmd.ExecuteReader();
+        if (!r.Read())
+            return (0, 0, 0);
+        int uf = r.IsDBNull(0) ? 0 : r.GetInt32(0);
+        int up = r.IsDBNull(1) ? 0 : r.GetInt32(1);
+        int tot = r.IsDBNull(2) ? 0 : r.GetInt32(2);
+        return (uf, up, tot);
+    }
+
+    public void ResetAiScanFlags(bool resetFaces, bool resetPets)
+    {
+        using var conn = _factory.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+
+        if (resetFaces)
+        {
+            cmd.CommandText = """
+                DELETE FROM media_faces WHERE is_manual_override = 0;
+                UPDATE media_items SET ai_faces_scanned = 0;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        if (resetPets)
+        {
+            cmd.CommandText = """
+                DELETE FROM media_pets WHERE is_dismissed = 0;
+                UPDATE media_items SET ai_pets_scanned = 0;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public void MarkMediaFacesScanned(long mediaId)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE media_items SET ai_faces_scanned = 1 WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", mediaId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void MarkMediaPetsScanned(long mediaId)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE media_items SET ai_pets_scanned = 1 WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", mediaId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public long InsertMediaFace(MediaFaceRecord face)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO media_faces (
+                media_id, person_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                confidence, embedding, avatar_relative_path, is_manual_override, created_at_utc
+            ) VALUES (
+                $mediaId, $personId, $x, $y, $w, $h,
+                $conf, $emb, $avatar, $manual, $created
+            );
+            SELECT last_insert_rowid();
+            """;
+        cmd.Parameters.AddWithValue("$mediaId", face.MediaId);
+        cmd.Parameters.AddWithValue("$personId", (object?)face.PersonId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$x", face.BboxX);
+        cmd.Parameters.AddWithValue("$y", face.BboxY);
+        cmd.Parameters.AddWithValue("$w", face.BboxW);
+        cmd.Parameters.AddWithValue("$h", face.BboxH);
+        cmd.Parameters.AddWithValue("$conf", face.Confidence);
+        cmd.Parameters.AddWithValue("$emb", FloatArrayToBytes(face.Embedding));
+        cmd.Parameters.AddWithValue("$avatar", (object?)face.AvatarRelativePath ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$manual", face.IsManualOverride ? 1 : 0);
+        cmd.Parameters.AddWithValue("$created", DateTime.UtcNow.ToString("O"));
+        return Convert.ToInt64(cmd.ExecuteScalar());
+    }
+
+    public void UpdateFaceAvatarPath(long faceId, string avatarRelativePath)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE media_faces SET avatar_relative_path = $path WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$path", avatarRelativePath);
+        cmd.Parameters.AddWithValue("$id", faceId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public long CreatePerson(string? name = null, long? coverFaceId = null)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO people (name, cover_face_id, is_hidden, created_at_utc)
+            VALUES ($name, $cover, 0, $now);
+            SELECT last_insert_rowid();
+            """;
+        cmd.Parameters.AddWithValue("$name", string.IsNullOrWhiteSpace(name) ? DBNull.Value : name.Trim());
+        cmd.Parameters.AddWithValue("$cover", (object?)coverFaceId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+        return Convert.ToInt64(cmd.ExecuteScalar());
+    }
+
+    public void AssignFaceToPerson(long faceId, long? personId, bool isManual = false)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE media_faces
+            SET person_id = $pid, is_manual_override = CASE WHEN $manual = 1 THEN 1 ELSE is_manual_override END
+            WHERE id = $fid;
+            """;
+        cmd.Parameters.AddWithValue("$pid", (object?)personId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$manual", isManual ? 1 : 0);
+        cmd.Parameters.AddWithValue("$fid", faceId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void RenamePerson(long personId, string? newName)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE people SET name = $name WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$name", string.IsNullOrWhiteSpace(newName) ? DBNull.Value : newName.Trim());
+        cmd.Parameters.AddWithValue("$id", personId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void SetPersonHidden(long personId, bool hidden)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE people SET is_hidden = $h WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$h", hidden ? 1 : 0);
+        cmd.Parameters.AddWithValue("$id", personId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void MergePeople(long sourcePersonId, long targetPersonId)
+    {
+        if (sourcePersonId == targetPersonId)
+            return;
+
+        using var conn = _factory.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE media_faces SET person_id = $target, is_manual_override = 1 WHERE person_id = $source;
+            DELETE FROM people WHERE id = $source;
+            """;
+        cmd.Parameters.AddWithValue("$target", targetPersonId);
+        cmd.Parameters.AddWithValue("$source", sourcePersonId);
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    public void RemoveMediaFromPerson(long personId, long mediaId)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE media_faces
+            SET person_id = NULL, is_manual_override = 1
+            WHERE person_id = $pid AND media_id = $mid;
+            """;
+        cmd.Parameters.AddWithValue("$pid", personId);
+        cmd.Parameters.AddWithValue("$mid", mediaId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public List<MediaFaceRecord> GetAllFacesForClustering()
+    {
+        var list = new List<MediaFaceRecord>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT f.* FROM media_faces f
+            INNER JOIN media_items m ON m.id = f.media_id
+            WHERE m.trashed_at_utc IS NULL AND m.is_locked = 0
+            ORDER BY f.id ASC;
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            byte[] blob = (byte[])r["embedding"];
+            list.Add(new MediaFaceRecord
+            {
+                Id = r.GetInt64(r.GetOrdinal("id")),
+                MediaId = r.GetInt64(r.GetOrdinal("media_id")),
+                PersonId = GetNullableInt64(r, "person_id"),
+                BboxX = Convert.ToSingle(r["bbox_x"]),
+                BboxY = Convert.ToSingle(r["bbox_y"]),
+                BboxW = Convert.ToSingle(r["bbox_w"]),
+                BboxH = Convert.ToSingle(r["bbox_h"]),
+                Confidence = Convert.ToSingle(r["confidence"]),
+                Embedding = BytesToFloatArray(blob),
+                AvatarRelativePath = GetNullableString(r, "avatar_relative_path"),
+                IsManualOverride = r.GetInt32(r.GetOrdinal("is_manual_override")) == 1,
+                CreatedAtUtc = ParseIso(GetNullableString(r, "created_at_utc")) ?? DateTime.UtcNow
+            });
+        }
+        return list;
+    }
+
+    public List<PersonGroup> GetPeopleGroups(bool includeHidden = false)
+    {
+        var list = new List<PersonGroup>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT p.id, p.name, p.cover_face_id, p.is_hidden, p.created_at_utc,
+                   COUNT(DISTINCT m.id) AS media_count,
+                   COUNT(f.id) AS face_count,
+                   COALESCE(
+                       (SELECT cf.avatar_relative_path FROM media_faces cf WHERE cf.id = p.cover_face_id LIMIT 1),
+                       (SELECT f2.avatar_relative_path FROM media_faces f2
+                        INNER JOIN media_items m2 ON m2.id = f2.media_id
+                        WHERE f2.person_id = p.id AND m2.trashed_at_utc IS NULL AND m2.is_locked = 0
+                          AND f2.avatar_relative_path IS NOT NULL
+                        ORDER BY (f2.bbox_w * f2.bbox_h) DESC, f2.confidence DESC
+                        LIMIT 1)
+                   ) AS cover_avatar
+            FROM people p
+            INNER JOIN media_faces f ON f.person_id = p.id
+            INNER JOIN media_items m ON m.id = f.media_id AND m.trashed_at_utc IS NULL AND m.is_locked = 0
+            WHERE {(includeHidden ? "1=1" : "p.is_hidden = 0")}
+            GROUP BY p.id
+            HAVING media_count > 0
+            ORDER BY CASE WHEN p.name IS NOT NULL AND p.name != '' THEN 0 ELSE 1 END, media_count DESC, p.id ASC;
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new PersonGroup
+            {
+                Id = r.GetInt64(0),
+                Name = r.IsDBNull(1) ? null : r.GetString(1),
+                CoverFaceId = r.IsDBNull(2) ? null : r.GetInt64(2),
+                IsHidden = r.GetInt32(3) == 1,
+                CreatedAtUtc = ParseIso(r.IsDBNull(4) ? null : r.GetString(4)) ?? DateTime.UtcNow,
+                MediaCount = r.GetInt32(5),
+                FaceCount = r.GetInt32(6),
+                CoverAvatarRelativePath = r.IsDBNull(7) ? null : r.GetString(7)
+            });
+        }
+        return list;
+    }
+
+    public List<MediaItem> QueryMediaByPerson(long personId, string? searchQuery = null, int limit = 2000)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        string searchSql = string.IsNullOrWhiteSpace(searchQuery)
+            ? string.Empty
+            : " AND (m.original_file_name LIKE $q OR COALESCE(m.description,'') LIKE $q)";
+        cmd.CommandText = $"""
+            SELECT DISTINCT m.* FROM media_items m
+            INNER JOIN media_faces f ON f.media_id = m.id
+            WHERE f.person_id = $pid AND m.trashed_at_utc IS NULL AND m.is_locked = 0{searchSql}
+            ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$pid", personId);
+        cmd.Parameters.AddWithValue("$limit", limit);
+        if (!string.IsNullOrWhiteSpace(searchQuery))
+            cmd.Parameters.AddWithValue("$q", $"%{searchQuery.Trim()}%");
+
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
+
+    public void InsertMediaPets(long mediaId, IReadOnlyList<MediaPetRecord> pets)
+    {
+        using var conn = _factory.OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        // Không ghi đè nếu người dùng đã bấm "Không phải thú cưng" (is_dismissed = 1)
+        using (var checkCmd = conn.CreateCommand())
+        {
+            checkCmd.Transaction = tx;
+            checkCmd.CommandText = "SELECT COUNT(1) FROM media_pets WHERE media_id = $mid AND is_dismissed = 1;";
+            checkCmd.Parameters.AddWithValue("$mid", mediaId);
+            if (Convert.ToInt32(checkCmd.ExecuteScalar()) > 0)
+            {
+                tx.Commit();
+                return;
+            }
+        }
+
+        using (var delCmd = conn.CreateCommand())
+        {
+            delCmd.Transaction = tx;
+            delCmd.CommandText = "DELETE FROM media_pets WHERE media_id = $mid AND is_dismissed = 0;";
+            delCmd.Parameters.AddWithValue("$mid", mediaId);
+            delCmd.ExecuteNonQuery();
+        }
+
+        foreach (var pet in pets)
+        {
+            using var ins = conn.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO media_pets (media_id, pet_kind, confidence, bbox_x, bbox_y, bbox_w, bbox_h, is_dismissed, created_at_utc)
+                VALUES ($mid, $kind, $conf, $x, $y, $w, $h, 0, $now);
+                """;
+            ins.Parameters.AddWithValue("$mid", mediaId);
+            ins.Parameters.AddWithValue("$kind", pet.PetKind);
+            ins.Parameters.AddWithValue("$conf", pet.Confidence);
+            ins.Parameters.AddWithValue("$x", pet.BboxX);
+            ins.Parameters.AddWithValue("$y", pet.BboxY);
+            ins.Parameters.AddWithValue("$w", pet.BboxW);
+            ins.Parameters.AddWithValue("$h", pet.BboxH);
+            ins.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+            ins.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+    }
+
+    public void DismissPetForMedia(long mediaId)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE media_pets SET is_dismissed = 1 WHERE media_id = $mid;";
+        cmd.Parameters.AddWithValue("$mid", mediaId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public List<PetCategorySummary> GetPetCategorySummaries()
+    {
+        var list = new List<PetCategorySummary>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT p.pet_kind,
+                   COUNT(DISTINCT m.id) AS media_count,
+                   (SELECT m2.thumbnail_relative_path FROM media_pets p2
+                    INNER JOIN media_items m2 ON m2.id = p2.media_id
+                    WHERE p2.pet_kind = p.pet_kind AND p2.is_dismissed = 0
+                      AND m2.trashed_at_utc IS NULL AND m2.is_locked = 0
+                      AND m2.thumbnail_relative_path IS NOT NULL
+                    ORDER BY p2.confidence DESC
+                    LIMIT 1) AS cover_thumb
+            FROM media_pets p
+            INNER JOIN media_items m ON m.id = p.media_id
+            WHERE p.is_dismissed = 0 AND m.trashed_at_utc IS NULL AND m.is_locked = 0
+            GROUP BY p.pet_kind
+            ORDER BY media_count DESC;
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new PetCategorySummary
+            {
+                PetKind = r.GetString(0),
+                MediaCount = r.GetInt32(1),
+                CoverThumbnailRelativePath = r.IsDBNull(2) ? null : r.GetString(2)
+            });
+        }
+        return list;
+    }
+
+    public List<MediaItem> QueryMediaByPets(string? petKindFilter = null, string? searchQuery = null, int limit = 2000)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        string kindSql = string.IsNullOrWhiteSpace(petKindFilter) || petKindFilter == "all"
+            ? string.Empty
+            : " AND p.pet_kind = $kind";
+        string searchSql = string.IsNullOrWhiteSpace(searchQuery)
+            ? string.Empty
+            : " AND (m.original_file_name LIKE $q OR COALESCE(m.description,'') LIKE $q)";
+        cmd.CommandText = $"""
+            SELECT DISTINCT m.* FROM media_items m
+            INNER JOIN media_pets p ON p.media_id = m.id
+            WHERE p.is_dismissed = 0 AND m.trashed_at_utc IS NULL AND m.is_locked = 0{kindSql}{searchSql}
+            ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$limit", limit);
+        if (!string.IsNullOrWhiteSpace(petKindFilter) && petKindFilter != "all")
+            cmd.Parameters.AddWithValue("$kind", petKindFilter);
+        if (!string.IsNullOrWhiteSpace(searchQuery))
+            cmd.Parameters.AddWithValue("$q", $"%{searchQuery.Trim()}%");
+
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
+
+    private static byte[] FloatArrayToBytes(float[] values)
+    {
+        byte[] bytes = new byte[values.Length * sizeof(float)];
+        Buffer.BlockCopy(values, 0, bytes, 0, bytes.Length);
+        return bytes;
+    }
+
+    private static float[] BytesToFloatArray(byte[] bytes)
+    {
+        float[] values = new float[bytes.Length / sizeof(float)];
+        Buffer.BlockCopy(bytes, 0, values, 0, bytes.Length);
+        return values;
+    }
+
+    // ==================== OFFLINE PLACES (REVERSE GEOCODING) ====================
+
+    public List<(long MediaId, double Latitude, double Longitude)> GetMediaWithMissingPlaceNames(int limit = 10000)
+    {
+        var list = new List<(long, double, double)>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, latitude, longitude FROM media_items
+            WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+              AND (place_city IS NULL OR TRIM(place_city) = '')
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$limit", limit);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add((r.GetInt64(0), r.GetDouble(1), r.GetDouble(2)));
+        }
+        return list;
+    }
+
+    public List<(long MediaId, double Latitude, double Longitude)> GetAllMediaWithGps(int limit = 50000)
+    {
+        var list = new List<(long, double, double)>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, latitude, longitude FROM media_items
+            WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$limit", limit);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add((r.GetInt64(0), r.GetDouble(1), r.GetDouble(2)));
+        }
+        return list;
+    }
+
+    public void UpdateMediaPlace(long mediaId, string? city, string? country)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE media_items SET place_city = $city, place_country = $country WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$city", string.IsNullOrWhiteSpace(city) ? DBNull.Value : city.Trim());
+        cmd.Parameters.AddWithValue("$country", string.IsNullOrWhiteSpace(country) ? DBNull.Value : country.Trim());
+        cmd.Parameters.AddWithValue("$id", mediaId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public List<PlaceGroup> GetPlaceGroups()
+    {
+        var list = new List<PlaceGroup>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT
+                COALESCE(NULLIF(TRIM(place_city), ''), '__unknown_gps__') AS pkey,
+                COALESCE(NULLIF(TRIM(place_country), ''), '') AS pcountry,
+                COUNT(*) AS cnt,
+                (SELECT m2.thumbnail_relative_path FROM media_items m2
+                 WHERE COALESCE(NULLIF(TRIM(m2.place_city), ''), '__unknown_gps__') = COALESCE(NULLIF(TRIM(m.place_city), ''), '__unknown_gps__')
+                   AND m2.latitude IS NOT NULL AND m2.longitude IS NOT NULL
+                   AND m2.trashed_at_utc IS NULL AND m2.is_locked = 0
+                   AND m2.thumbnail_relative_path IS NOT NULL
+                 ORDER BY COALESCE(m2.date_taken_utc, m2.imported_at_utc) DESC
+                 LIMIT 1) AS cover_thumb
+            FROM media_items m
+            WHERE m.latitude IS NOT NULL AND m.longitude IS NOT NULL
+              AND m.trashed_at_utc IS NULL AND m.is_locked = 0
+            GROUP BY pkey
+            ORDER BY CASE WHEN pkey = '__unknown_gps__' THEN 1 ELSE 0 END, cnt DESC, pkey ASC;
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            string key = r.GetString(0);
+            string country = r.IsDBNull(1) ? string.Empty : r.GetString(1);
+            list.Add(new PlaceGroup
+            {
+                PlaceKey = key,
+                DisplayName = key == "__unknown_gps__" ? "Tọa độ GPS khác" : key,
+                Country = string.IsNullOrWhiteSpace(country) ? null : country,
+                MediaCount = r.GetInt32(2),
+                CoverThumbnailRelativePath = r.IsDBNull(3) ? null : r.GetString(3)
+            });
+        }
+        return list;
+    }
+
+    public List<MediaItem> QueryMediaByPlace(string placeKey, string? searchQuery = null, int limit = 2000)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        string placeClause = placeKey == "__unknown_gps__"
+            ? "(place_city IS NULL OR TRIM(place_city) = '')"
+            : "TRIM(place_city) = $placeKey";
+        string searchSql = string.IsNullOrWhiteSpace(searchQuery)
+            ? string.Empty
+            : " AND (original_file_name LIKE $q OR COALESCE(description,'') LIKE $q)";
+
+        cmd.CommandText = $"""
+            SELECT * FROM media_items
+            WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+              AND trashed_at_utc IS NULL AND is_locked = 0
+              AND {placeClause}{searchSql}
+            ORDER BY COALESCE(date_taken_utc, imported_at_utc) DESC
+            LIMIT $limit;
+            """;
+        if (placeKey != "__unknown_gps__")
+            cmd.Parameters.AddWithValue("$placeKey", placeKey);
+        if (!string.IsNullOrWhiteSpace(searchQuery))
+            cmd.Parameters.AddWithValue("$q", $"%{searchQuery.Trim()}%");
+        cmd.Parameters.AddWithValue("$limit", limit);
+
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
 }

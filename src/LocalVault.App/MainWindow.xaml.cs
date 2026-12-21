@@ -351,6 +351,8 @@ public partial class MainWindow : FluentWindow
         _session.ImportQueue.QueueUpdated += OnImportQueueUpdated;
         _session.ImportQueue.TaskProgressDelta += OnImportTaskProgressDelta;
         _session.ImportQueue.TaskFinished += OnImportTaskFinished;
+        _session.AiScanner.ProgressChanged += OnAiProgressChanged;
+        _session.AiScanner.ScanCompleted += OnAiScanCompleted;
 
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
@@ -410,6 +412,12 @@ public partial class MainWindow : FluentWindow
             {
                 _session.ImportQueue.DismissRecoveredTasks();
             }
+        }
+
+        if (recovered.Count == 0)
+        {
+            // Chủ động quét AI cho các mục mới/chưa quét sau khi mở app ổn định 3 giây (chỉ khi không bận import)
+            ScheduleProactiveAiAutoScan(delayMs: 3000);
         }
 
         await Task.CompletedTask;
@@ -516,6 +524,8 @@ public partial class MainWindow : FluentWindow
         _session.ImportQueue.QueueUpdated -= OnImportQueueUpdated;
         _session.ImportQueue.TaskProgressDelta -= OnImportTaskProgressDelta;
         _session.ImportQueue.TaskFinished -= OnImportTaskFinished;
+        _session.AiScanner.ProgressChanged -= OnAiProgressChanged;
+        _session.AiScanner.ScanCompleted -= OnAiScanCompleted;
         Interlocked.Increment(ref _viewerOpenVersion);
         DisposeVlcOnClosing();
         CleanupTempLivePreview();
@@ -618,6 +628,7 @@ public partial class MainWindow : FluentWindow
         LanguageCombo.SelectedIndex = string.Equals(_session.Config.Language, "en", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
         ProtectReadOnlyCheckBox.IsChecked = _session.Config.ProtectOriginalMediaReadOnly;
         AutoTrashCheckBox.IsChecked = _session.Config.AutoEmptyTrashAfter30Days;
+        AutoScanAiCheckBox.IsChecked = _session.Config.AutoScanAiAfterImport;
 
         // Khôi phục trạng thái Đóng / Mở mục KHÁM PHÁ đã lưu cục bộ trong config/settings.json
         bool exploreExpanded = _session.Config.IsExploreExpanded;
@@ -645,9 +656,9 @@ public partial class MainWindow : FluentWindow
         TxtNavAlbums.Text = Strings.T("Albums", "Albums");
         TxtNavDocuments.Text = Strings.T("Documents", "Documents");
         TxtNavScreenshots.Text = Strings.T("Screenshots", "Screenshots");
-        TxtNavPeople.Text = Strings.T("People", "People");
-        TxtNavPets.Text = Strings.T("Pets", "Pets");
-        TxtNavPlaces.Text = Strings.T("Places", "Places");
+        TxtNavPeople.Text = Strings.T("Người", "People");
+        TxtNavPets.Text = Strings.T("Thú cưng", "Pets");
+        TxtNavPlaces.Text = Strings.T("Địa điểm", "Places");
         TxtNavArchive.Text = Strings.T("Lưu trữ", "Archive");
 
         TxtNavQueue.Text = Strings.T("Hàng đợi", "Queue");
@@ -814,6 +825,9 @@ public partial class MainWindow : FluentWindow
             ClearSelection();
             _currentSection = tag;
             _selectedAlbumId = null;
+            _selectedPersonId = null;
+            _selectedPlaceKey = null;
+            _selectedPetKind = "all";
             RefreshCurrentView();
         }
     }
@@ -835,6 +849,8 @@ public partial class MainWindow : FluentWindow
 
         MediaGridPanel.Visibility = Visibility.Collapsed;
         AlbumsGridPanel.Visibility = Visibility.Collapsed;
+        PeopleOverviewPanel.Visibility = Visibility.Collapsed;
+        PlacesOverviewPanel.Visibility = Visibility.Collapsed;
         DuplicatesPanel.Visibility = Visibility.Collapsed;
         StoragePanel.Visibility = Visibility.Collapsed;
         SettingsPanel.Visibility = Visibility.Collapsed;
@@ -846,12 +862,16 @@ public partial class MainWindow : FluentWindow
 
         bool isAlbumOverview = _currentSection == "albums" && !_selectedAlbumId.HasValue;
         bool isAlbumDetail = _currentSection == "albums" && _selectedAlbumId.HasValue;
+        bool isPersonDetail = _currentSection == "people" && _selectedPersonId.HasValue;
+        bool isPlaceDetail = _currentSection == "places" && !string.IsNullOrEmpty(_selectedPlaceKey);
 
         bool isTimelineView = _currentSection is "library" or "favorites" or "recent"
             or "photos_only" or "videos" or "livephotos"
-            or "documents" or "screenshots" or "people" or "pets" or "places" or "archive"
+            or "documents" or "screenshots" or "pets" or "archive"
             or "locked" or "trash"
-            || isAlbumDetail;
+            || isAlbumDetail
+            || isPersonDetail
+            || isPlaceDetail;
 
         TimelineControlsBar.Visibility = isTimelineView ? Visibility.Visible : Visibility.Collapsed;
         SectionCountBadge.Visibility = _currentSection is "storage" or "settings" ? Visibility.Collapsed : Visibility.Visible;
@@ -859,7 +879,17 @@ public partial class MainWindow : FluentWindow
             SectionBreakdownPanel.Visibility = Visibility.Collapsed;
         LockedNoticeBanner.Visibility = _currentSection == "locked" ? Visibility.Visible : Visibility.Collapsed;
         TrashNoticeBanner.Visibility = Visibility.Collapsed;
-        BtnBackToAlbums.Visibility = isAlbumDetail ? Visibility.Visible : Visibility.Collapsed;
+        AiHeaderControls.Visibility = Visibility.Collapsed;
+        AiPeoplePetsBanner.Visibility = Visibility.Collapsed;
+        PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
+        ChkShowHiddenPeople.Visibility = Visibility.Collapsed;
+        PersonDetailActionsBar.Visibility = Visibility.Collapsed;
+        BtnBackToAlbums.Visibility = (isAlbumDetail || isPersonDetail || isPlaceDetail) ? Visibility.Visible : Visibility.Collapsed;
+        BtnBackToAlbums.ToolTip = isPersonDetail
+            ? Strings.T("Quay lại danh sách Người", "Back to People")
+            : isPlaceDetail
+                ? Strings.T("Quay lại danh sách Địa điểm", "Back to Places")
+                : Strings.T("Quay lại danh sách Album", "Back to Albums");
         BtnAlbumSort.Visibility = Visibility.Collapsed;
         if (!isTimelineView)
             QuickFilterBar.Visibility = Visibility.Collapsed;
@@ -929,6 +959,103 @@ public partial class MainWindow : FluentWindow
                 }
                 break;
 
+            case "people":
+                _peopleGroups = _session.Repository.GetPeopleGroups(includeHidden: _showHiddenPeople);
+                if (_selectedPersonId.HasValue)
+                {
+                    var selectedPerson = _peopleGroups.FirstOrDefault(p => p.Id == _selectedPersonId.Value)
+                        ?? _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
+                    if (selectedPerson is null)
+                    {
+                        _selectedPersonId = null;
+                        RefreshCurrentView();
+                        return;
+                    }
+
+                    SectionTitle.Text = selectedPerson.DisplayName;
+                    PersonDetailActionsBar.Visibility = Visibility.Visible;
+                    BtnPersonHide.Content = selectedPerson.IsHidden ? Strings.T("Hiện lại", "Unhide") : Strings.T("Ẩn", "Hide");
+                    BtnPersonHide.Icon = new SymbolIcon(selectedPerson.IsHidden ? SymbolRegular.Eye20 : SymbolRegular.EyeOff20);
+                    MediaGridPanel.Visibility = Visibility.Visible;
+                    LoadMediaGrid();
+                }
+                else
+                {
+                    SectionTitle.Text = Strings.T("Người", "People");
+                    SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count} người", $"{_peopleGroups.Count} people");
+                    SectionBreakdownPanel.Visibility = Visibility.Collapsed;
+                    AiHeaderControls.Visibility = Visibility.Visible;
+                    ChkShowHiddenPeople.Visibility = Visibility.Visible;
+                    UpdateAiBannerState();
+
+                    if (_peopleGroups.Count == 0)
+                    {
+                        MediaGridPanel.Visibility = Visibility.Visible;
+                        _currentMediaItems = new List<MediaItem>();
+                        ConfigureEmptyStatePanel();
+                        EmptyStatePanel.Visibility = Visibility.Visible;
+                        RebuildTimelineLayout();
+                    }
+                    else
+                    {
+                        PeopleOverviewPanel.Visibility = Visibility.Visible;
+                        BuildPeopleCardsGrid();
+                    }
+                }
+                break;
+
+            case "pets":
+                SectionTitle.Text = Strings.T("Thú cưng", "Pets");
+                AiHeaderControls.Visibility = Visibility.Visible;
+                UpdateAiBannerState();
+                BuildPetFilterChips();
+                MediaGridPanel.Visibility = Visibility.Visible;
+                LoadMediaGrid();
+                break;
+
+            case "places":
+                // Đảm bảo ảnh có GPS vừa nhập hoặc vừa nâng cấp DB địa danh v2 đều được phân giải chính xác trước khi hiển thị
+                _session.Geocoder.EnsureUpToDate(_session.Repository, Path.Combine(_session.Paths.DataDirectory, ".geo_places_v2"));
+                _placeGroups = _session.Repository.GetPlaceGroups();
+
+                if (!string.IsNullOrEmpty(_selectedPlaceKey))
+                {
+                    var selectedPlace = _placeGroups.FirstOrDefault(p => p.PlaceKey == _selectedPlaceKey);
+                    if (selectedPlace is null)
+                    {
+                        _selectedPlaceKey = null;
+                        RefreshCurrentView();
+                        return;
+                    }
+
+                    SectionTitle.Text = string.IsNullOrWhiteSpace(selectedPlace.Country)
+                        ? selectedPlace.DisplayName
+                        : $"{selectedPlace.DisplayName}, {selectedPlace.Country}";
+                    MediaGridPanel.Visibility = Visibility.Visible;
+                    LoadMediaGrid();
+                }
+                else
+                {
+                    SectionTitle.Text = Strings.T("Địa điểm", "Places");
+                    SectionCountLabel.Text = Strings.T($"{_placeGroups.Count} địa điểm", $"{_placeGroups.Count} places");
+                    SectionBreakdownPanel.Visibility = Visibility.Collapsed;
+
+                    if (_placeGroups.Count == 0)
+                    {
+                        MediaGridPanel.Visibility = Visibility.Visible;
+                        _currentMediaItems = new List<MediaItem>();
+                        ConfigureEmptyStatePanel();
+                        EmptyStatePanel.Visibility = Visibility.Visible;
+                        RebuildTimelineLayout();
+                    }
+                    else
+                    {
+                        PlacesOverviewPanel.Visibility = Visibility.Visible;
+                        BuildPlacesCardsGrid();
+                    }
+                }
+                break;
+
             default:
                 SectionTitle.Text = _currentSection switch
                 {
@@ -974,7 +1101,12 @@ public partial class MainWindow : FluentWindow
     private void OnBackToAlbumsClick(object sender, RoutedEventArgs e)
     {
         ClearSelection();
-        _selectedAlbumId = null;
+        if (_currentSection == "people")
+            _selectedPersonId = null;
+        else if (_currentSection == "places")
+            _selectedPlaceKey = null;
+        else
+            _selectedAlbumId = null;
         RefreshCurrentView();
     }
 
@@ -1462,8 +1594,14 @@ public partial class MainWindow : FluentWindow
             "videos" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.Video, limit: 2000),
             "livephotos" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.LivePhoto, limit: 2000),
             "screenshots" => _session.Repository.QueryMedia(searchQuery: query, onlyScreenshotsHeuristic: true, limit: 2000),
-            "places" => _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, limit: 2000),
-            "documents" or "people" or "pets" => new List<MediaItem>(),
+            "places" => !string.IsNullOrEmpty(_selectedPlaceKey)
+                ? _session.Repository.QueryMediaByPlace(_selectedPlaceKey, searchQuery: query, limit: 2000)
+                : _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, limit: 2000),
+            "people" => _selectedPersonId.HasValue
+                ? _session.Repository.QueryMediaByPerson(_selectedPersonId.Value, searchQuery: query, limit: 2000)
+                : new List<MediaItem>(),
+            "pets" => _session.Repository.QueryMediaByPets(_selectedPetKind, searchQuery: query, limit: 2000),
+            "documents" => new List<MediaItem>(),
             "archive" => _session.Repository.QueryMedia(searchQuery: query, onlyArchived: true, limit: 2000),
             "locked" => _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, limit: 2000),
             "trash" => _session.Repository.QueryMedia(searchQuery: query, onlyTrashed: true, limit: 2000),
@@ -1589,10 +1727,15 @@ public partial class MainWindow : FluentWindow
                 badgeIcon = SymbolRegular.Sparkle16;
                 accent = Color.FromRgb(139, 92, 246);
                 title = Strings.T("Chưa có khuôn mặt nào được nhóm", "No people grouped yet");
-                subtitle = Strings.T(
-                    "Nhận diện và gom nhóm ảnh theo từng người thân, bạn bè — xử lý hoàn toàn cục bộ trên máy, không gửi ảnh ra ngoài.",
-                    "Group photos by family and friends locally on your device — zero cloud uploads.");
-                phasePillText = Strings.T("Tự động phân nhóm ở giai đoạn AI Local (100% Offline)", "Auto-grouped in Local AI phase (100% Offline)");
+                subtitle = _session.AiScanner.HasFaceModels
+                    ? Strings.T(
+                        "Bấm \"Quét AI ngay\" để nhận diện và gom nhóm khuôn mặt từ toàn bộ ảnh/video trong kho — xử lý 100% cục bộ bằng ONNX Runtime (DirectML/CPU).",
+                        "Click \"Scan AI now\" to detect and group faces locally via ONNX Runtime (DirectML/CPU).")
+                    : Strings.T(
+                        "Chưa tìm thấy file model AI khuôn mặt trong thư mục models/faces/ (det_500m.onnx & w600k_mbf.onnx).",
+                        "Face AI models not found in models/faces/ (det_500m.onnx & w600k_mbf.onnx).");
+                primaryButtonText = _session.AiScanner.HasFaceModels ? Strings.T("Quét AI ngay", "Scan AI now") : null;
+                primaryButtonIcon = SymbolRegular.Sparkle20;
                 break;
 
             case "pets":
@@ -1600,11 +1743,16 @@ public partial class MainWindow : FluentWindow
                 secondaryIcon = SymbolRegular.Heart24;
                 badgeIcon = SymbolRegular.Sparkle16;
                 accent = Color.FromRgb(245, 158, 11);
-                title = Strings.T("Chưa có ảnh thú cưng nào", "No pets found yet");
-                subtitle = Strings.T(
-                    "Các khoảnh khắc của chó, mèo và thú cưng sẽ được nhận diện tự động bằng mô hình AI chạy cục bộ.",
-                    "Photos and videos of your dogs, cats, and pets will be grouped automatically via local AI.");
-                phasePillText = Strings.T("Tự động nhận diện ở giai đoạn AI Local (100% Offline)", "Auto-detected in Local AI phase (100% Offline)");
+                title = Strings.T("Chưa tìm thấy ảnh thú cưng nào", "No pets found yet");
+                subtitle = _session.AiScanner.HasPetModels
+                    ? Strings.T(
+                        "Bấm \"Quét AI ngay\" để tự động phát hiện chó, mèo, chim và thú cưng trong ảnh/video bằng YOLOv8 Nano — 100% Offline, không gửi ảnh ra ngoài.",
+                        "Click \"Scan AI now\" to detect dogs, cats, birds, and pets locally via YOLOv8 Nano — 100% offline.")
+                    : Strings.T(
+                        "Chưa tìm thấy file model AI thú cưng trong thư mục models/pets/ (yolov8n.onnx).",
+                        "Pet AI model not found in models/pets/ (yolov8n.onnx).");
+                primaryButtonText = _session.AiScanner.HasPetModels ? Strings.T("Quét AI ngay", "Scan AI now") : null;
+                primaryButtonIcon = SymbolRegular.Sparkle20;
                 break;
 
             case "places":
@@ -1641,9 +1789,9 @@ public partial class MainWindow : FluentWindow
                 accent = Color.FromRgb(234, 179, 8);
                 title = Strings.T("Chưa có mục yêu thích nào", "No favorites yet");
                 subtitle = Strings.T(
-                    "Nhấn biểu tượng ngôi sao ☆ khi xem ảnh hoặc video để ghim những khoảnh khắc đẹp nhất vào đây.",
-                    "Click the star icon ☆ while viewing any photo or video to pin your favorite moments here.");
-                hint = Strings.T("Các mục yêu thích luôn sẵn sàng để xem nhanh và lọc riêng.", "Favorites are always ready for quick viewing.");
+                    "Nhấn biểu tượng ngôi sao ☆ khi xem ảnh/video, hoặc kéo thả tệp, thư mục, .zip, .rar trực tiếp vào đây để tự động đánh dấu Yêu thích.",
+                    "Click ☆ while viewing media, or drag & drop files, folders, .zip, or .rar directly here to auto-mark as Favorite.");
+                hint = Strings.T("Tệp kéo thả vào đây vẫn được phân loại Năm/Quý bình thường và tự gắn nhãn Yêu thích (★).", "Items dropped here are organized normally and automatically starred (★).");
                 break;
 
             case "locked":
@@ -1755,6 +1903,7 @@ public partial class MainWindow : FluentWindow
         var options = new List<QueueTargetOption>
         {
             new("library", Strings.T("Thư viện chính (Năm / Quý)", "Main Library (Year / Quarter)"), null),
+            new("favorites", Strings.T("Yêu thích (Tự gắn dấu ★)", "Favorites (Auto-star ★)"), new ImportTargetContext(MarkAsFavorite: true)),
             new("locked", Strings.T("Locked Folder (Ẩn khỏi Thư viện)", "Locked Folder (Hidden from Library)"), new ImportTargetContext(MarkAsLocked: true))
         };
 
@@ -1777,6 +1926,9 @@ public partial class MainWindow : FluentWindow
 
         if (_currentSection == "locked")
             return new ImportTargetContext(MarkAsLocked: true);
+
+        if (_currentSection == "favorites")
+            return new ImportTargetContext(MarkAsFavorite: true);
 
         if (_currentSection == "albums" && _selectedAlbumId.HasValue)
         {
@@ -1801,6 +1953,10 @@ public partial class MainWindow : FluentWindow
             case "albums":
                 OnCreateAlbumClick(sender, e);
                 break;
+            case "people":
+            case "pets":
+                OnAiScanNowClick(sender, e);
+                break;
             case "places":
                 OnImportTakeoutClick(sender, e);
                 break;
@@ -1816,6 +1972,7 @@ public partial class MainWindow : FluentWindow
         string title = ctx switch
         {
             { MarkAsLocked: true } => Strings.T("Chọn ảnh/video để nhập trực tiếp vào Locked Folder", "Select media to import into Locked Folder"),
+            { MarkAsFavorite: true } => Strings.T("Chọn ảnh/video để nhập & đánh dấu Yêu thích (★)", "Select media to import as Favorite (★)"),
             { TargetAlbumName: not null } => Strings.T($"Chọn ảnh/video để nhập & gắn vào album \"{ctx.TargetAlbumName}\"", $"Select media to add to \"{ctx.TargetAlbumName}\""),
             _ => Strings.T("Chọn ảnh / video để nhập vào kho", "Select media files to import")
         };
@@ -2086,6 +2243,23 @@ public partial class MainWindow : FluentWindow
             if (liveCount > 0) parts.Add($"{liveCount} Live");
             if (vidCount > 0) parts.Add(Strings.T($"{vidCount} video", $"{vidCount} videos"));
             SelectionBreakdownText.Text = string.Join(" · ", parts);
+
+            if (_currentSection == "people" && _selectedPersonId.HasValue)
+            {
+                BtnBulkAiDismiss.Content = Strings.T("Gỡ khỏi người", "Remove from person");
+                BtnBulkAiDismiss.ToolTip = Strings.T("Gỡ ảnh nhận nhầm khỏi nhóm người này (không xóa ảnh gốc)", "Unlink misclassified photo(s) from this person");
+                BtnBulkAiDismiss.Visibility = Visibility.Visible;
+            }
+            else if (_currentSection == "pets")
+            {
+                BtnBulkAiDismiss.Content = Strings.T("Không phải thú cưng", "Not a pet");
+                BtnBulkAiDismiss.ToolTip = Strings.T("Ẩn ảnh nhận nhầm khỏi mục Thú cưng (không xóa ảnh gốc)", "Dismiss false positive from Pets");
+                BtnBulkAiDismiss.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                BtnBulkAiDismiss.Visibility = Visibility.Collapsed;
+            }
 
             bool inTrash = _currentSection == "trash";
             BtnBulkTrash.Content = inTrash ? Strings.T("Khôi phục", "Restore") : Strings.T("Xóa", "Delete");
@@ -2988,6 +3162,13 @@ public partial class MainWindow : FluentWindow
 
     private void OnImportQueueUpdated(ImportQueueSnapshot snapshot)
     {
+        // Bảo vệ đầu từ HDD: hễ có đợt import đang chạy thì AI tự tạm nhường đường ngay, nhập xong sẽ tự quét tiếp!
+        if (snapshot.IsBusy && _session.AiScanner.IsRunning)
+        {
+            _aiYieldedToImport = true;
+            _session.AiScanner.CancelScan();
+        }
+
         // Gộp (coalesce) snapshot mới nhất — tối đa chỉ có 1 lệnh UI đang xếp hàng trên Dispatcher, chống nghẽn/lag UI tuyệt đối!
         Interlocked.Exchange(ref _latestPendingQueueSnapshot, snapshot);
         if (Interlocked.CompareExchange(ref _queueUiDispatchScheduled, 1, 0) == 0)
@@ -3090,6 +3271,9 @@ public partial class MainWindow : FluentWindow
             return task.TargetContext?.TargetAlbumId == _selectedAlbumId.Value;
         }
 
+        if (_currentSection == "favorites")
+            return task.TargetContext?.MarkAsFavorite == true;
+
         return _currentSection is "library" or "recent" or "photos_only" or "videos" or "livephotos"
             or "screenshots" or "places" or "storage";
     }
@@ -3135,6 +3319,13 @@ public partial class MainWindow : FluentWindow
                 StatusText.Text = Strings.T(
                     $"Xong '{task.Title}': +{r.ImportedCount} mới, {r.DuplicatePendingCount} trùng chờ duyệt, {r.RejectedInvalidCount} bị loại.{refreshHint}",
                     $"Finished '{task.Title}': +{r.ImportedCount} imported, {r.DuplicatePendingCount} duplicates, {r.RejectedInvalidCount} rejected.{refreshHint}");
+            }
+
+            // Khi hàng đợi nhập đã rảnh hoàn toàn -> chủ động xếp tự quét AI cho các mục mới sau 2.2s
+            if (!_session.ImportQueue.GetSnapshot().IsBusy && ((task.Report?.ImportedCount ?? 0) > 0 || _aiYieldedToImport))
+            {
+                _aiYieldedToImport = false;
+                ScheduleProactiveAiAutoScan(delayMs: 2200);
             }
         });
     }
@@ -3290,6 +3481,15 @@ public partial class MainWindow : FluentWindow
                     "Ảnh & video sẽ được ẩn hoàn toàn khỏi Thư viện chính, Album và Tìm kiếm — chỉ hiển thị trong Locked Folder",
                     "Items will stay hidden from Library, Albums, and Search — visible only inside Locked Folder");
             }
+            else if (ctx is { MarkAsFavorite: true })
+            {
+                DropOverlayTitle.Text = Strings.T(
+                    "Thả vào đây để nhập & tự đánh dấu Yêu thích (★)",
+                    "Drop here to import & mark as Favorite (★)");
+                DropOverlaySubtitle.Text = Strings.T(
+                    "Hỗ trợ Ảnh, Video, Thư mục, .ZIP và .RAR • Phân loại Năm/Quý bình thường và tự gắn Yêu thích",
+                    "Supports Photos, Videos, Folders, .ZIP & .RAR • Organized normally and auto-starred");
+            }
             else if (ctx is { TargetAlbumName: not null and not "" })
             {
                 DropOverlayTitle.Text = Strings.T(
@@ -3382,6 +3582,7 @@ public partial class MainWindow : FluentWindow
 
     private bool IsCurrentScreenDropAllowed() =>
         _currentSection == "library"
+        || _currentSection == "favorites"
         || _currentSection == "locked"
         || _currentSection == "queue"
         || (_currentSection == "albums" && _selectedAlbumId.HasValue);
@@ -5277,6 +5478,15 @@ public partial class MainWindow : FluentWindow
         _session.SaveConfig();
     }
 
+    private void AutoScanAiCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_initializingSettings) return;
+        _session.Config.AutoScanAiAfterImport = AutoScanAiCheckBox.IsChecked == true;
+        _session.SaveConfig();
+        if (_session.Config.AutoScanAiAfterImport)
+            ScheduleProactiveAiAutoScan(delayMs: 1200);
+    }
+
     // --- Helpers ---
 
     private void SetBusy(bool busy, string status)
@@ -5321,5 +5531,662 @@ public partial class MainWindow : FluentWindow
         bmp.EndInit();
         bmp.Freeze();
         return bmp;
+    }
+
+    // ==================== AI LOCAL: PEOPLE & PETS UI ====================
+
+    private long? _selectedPersonId;
+    private string _selectedPetKind = "all";
+    private bool _showHiddenPeople;
+    private List<PersonGroup> _peopleGroups = new();
+    private LocalVault.Core.AI.AiScanProgress? _latestAiProgress;
+    private int _aiUiDispatchScheduled;
+    private DispatcherTimer? _aiAutoScanDebounceTimer;
+    private volatile bool _aiYieldedToImport;
+
+    private void ScheduleProactiveAiAutoScan(int delayMs = 2500)
+    {
+        if (!_session.Config.AutoScanAiAfterImport)
+            return;
+        if (!_session.AiScanner.HasFaceModels && !_session.AiScanner.HasPetModels)
+            return;
+
+        if (_aiAutoScanDebounceTimer is null)
+        {
+            _aiAutoScanDebounceTimer = new DispatcherTimer();
+            _aiAutoScanDebounceTimer.Tick += (_, _) =>
+            {
+                _aiAutoScanDebounceTimer.Stop();
+                TriggerProactiveAiAutoScanIfNeeded();
+            };
+        }
+
+        _aiAutoScanDebounceTimer.Stop();
+        _aiAutoScanDebounceTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(500, delayMs));
+        _aiAutoScanDebounceTimer.Start();
+    }
+
+    private void TriggerProactiveAiAutoScanIfNeeded()
+    {
+        if (!_session.Config.AutoScanAiAfterImport || _session.AiScanner.IsRunning || _session.ImportQueue.GetSnapshot().IsBusy)
+            return;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var (uf, up, _) = _session.Repository.GetAiScanPendingCounts();
+                bool needFaces = _session.AiScanner.HasFaceModels && uf > 0;
+                bool needPets = _session.AiScanner.HasPetModels && up > 0;
+                if (needFaces || needPets)
+                {
+                    _session.AiScanner.TryStartScan(scanFaces: needFaces, scanPets: needPets, rescanAll: false);
+                }
+            }
+            catch { }
+        });
+    }
+
+    private void OnAiProgressChanged(LocalVault.Core.AI.AiScanProgress progress)
+    {
+        Interlocked.Exchange(ref _latestAiProgress, progress);
+        if (Interlocked.CompareExchange(ref _aiUiDispatchScheduled, 1, 0) == 0)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                Interlocked.Exchange(ref _aiUiDispatchScheduled, 0);
+                var latest = Interlocked.Exchange(ref _latestAiProgress, null);
+                if (latest is not null)
+                    ApplyAiProgressToUi(latest);
+            }, DispatcherPriority.Background);
+        }
+    }
+
+    private void OnAiScanCompleted(LocalVault.Core.AI.AiScanProgress result)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            ApplyAiProgressToUi(result);
+            if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
+            {
+                StatusText.Text = Strings.T($"Lỗi quét AI: {result.ErrorMessage}", $"AI scan error: {result.ErrorMessage}");
+            }
+            else if (result.StageName == "Cancelled")
+            {
+                StatusText.Text = Strings.T("Đã dừng quét AI (kết quả đã quét vẫn được lưu).", "AI scan stopped (progress saved).");
+            }
+            else
+            {
+                StatusText.Text = Strings.T(
+                    $"Quét AI hoàn tất ({result.ProviderLabel}): phát hiện {result.FacesFound} khuôn mặt, {result.PetsFound} thú cưng.",
+                    $"AI scan complete ({result.ProviderLabel}): {result.FacesFound} face(s), {result.PetsFound} pet(s).");
+            }
+
+            if (_currentSection is "people" or "pets")
+                RefreshCurrentView();
+        });
+    }
+
+    private void UpdateAiBannerState()
+    {
+        ApplyAiProgressToUi(_session.AiScanner.LatestProgress);
+    }
+
+    private void ApplyAiProgressToUi(LocalVault.Core.AI.AiScanProgress p)
+    {
+        bool isRunning = _session.AiScanner.IsRunning || p.IsRunning;
+
+        if (_currentSection is "people" or "pets")
+        {
+            bool hasModels = _currentSection == "people"
+                ? _session.AiScanner.HasFaceModels
+                : _session.AiScanner.HasPetModels;
+
+            BtnAiScanNow.IsEnabled = hasModels || isRunning;
+            BtnAiScanNow.Content = isRunning
+                ? Strings.T("Dừng quét", "Stop scan")
+                : Strings.T("Quét AI", "Scan AI");
+            BtnAiScanNow.Icon = new SymbolIcon(isRunning ? SymbolRegular.Stop20 : SymbolRegular.Sparkle20);
+            BtnAiScanNow.Appearance = isRunning ? ControlAppearance.Danger : ControlAppearance.Primary;
+            BtnAiRescan.Visibility = (!isRunning && hasModels) ? Visibility.Visible : Visibility.Collapsed;
+
+            if (isRunning)
+            {
+                AiPeoplePetsBanner.Visibility = Visibility.Visible;
+                string stageLabel = p.StageName switch
+                {
+                    "Pets" => Strings.T("Đang nhận diện thú cưng (YOLOv8n)", "Detecting pets (YOLOv8n)"),
+                    "People" => Strings.T("Đang nhận diện khuôn mặt (SCRFD + MobileFaceNet)", "Detecting faces (SCRFD + MobileFaceNet)"),
+                    "Clustering" => Strings.T("Đang gom nhóm khuôn mặt...", "Clustering faces..."),
+                    _ => Strings.T("Đang khởi chạy AI Local...", "Starting Local AI...")
+                };
+                AiBannerTitle.Text = $"{stageLabel} • {p.ProviderLabel}";
+                AiBannerSubtitle.Text = p.Total > 0
+                    ? $"{p.Processed}/{p.Total} ({p.ProgressPercent:F0}%) • {p.CurrentItemName}"
+                    : p.CurrentItemName;
+                AiScanProgressBar.Visibility = Visibility.Visible;
+                AiScanProgressBar.IsIndeterminate = p.StageName == "Clustering" || p.Total <= 0;
+                if (!AiScanProgressBar.IsIndeterminate)
+                    AiScanProgressBar.Value = p.ProgressPercent;
+            }
+            else if (!hasModels)
+            {
+                AiPeoplePetsBanner.Visibility = Visibility.Visible;
+                AiScanProgressBar.Visibility = Visibility.Collapsed;
+                AiBannerTitle.Text = Strings.T("Chưa có file mô hình AI trong thư mục models/", "AI model files missing in models/");
+                AiBannerSubtitle.Text = _currentSection == "people"
+                    ? "Cần models/faces/det_500m.onnx và w600k_mbf.onnx (tổng ~16 MB)."
+                    : "Cần models/pets/yolov8n.onnx (~12 MB).";
+            }
+            else
+            {
+                // Ẩn thanh tiến trình khi rảnh -> giao diện thoáng sạch y hệt Ảnh 1, nút Quét AI vẫn gọn đẹp trên thanh tiêu đề!
+                AiPeoplePetsBanner.Visibility = Visibility.Collapsed;
+                AiScanProgressBar.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        if (isRunning && !_session.ImportQueue.GetSnapshot().IsBusy && !_isTrashPurging)
+        {
+            StatusText.Text = $"[AI {p.StageName} • {p.ProviderLabel}] {p.Processed}/{Math.Max(1, p.Total)} — {p.CurrentItemName}";
+        }
+    }
+
+    private void OnAiScanNowClick(object sender, RoutedEventArgs e)
+    {
+        if (_session.AiScanner.IsRunning)
+        {
+            _session.AiScanner.CancelScan();
+            return;
+        }
+
+        if (!_session.AiScanner.HasFaceModels && !_session.AiScanner.HasPetModels)
+        {
+            MessageBox.Show(
+                Strings.T(
+                    $"Không tìm thấy mô hình AI trong:\n{_session.Paths.ModelsDirectory}\n\nVui lòng kiểm tra các tệp:\n• models\\faces\\det_500m.onnx\n• models\\faces\\w600k_mbf.onnx\n• models\\pets\\yolov8n.onnx",
+                    $"AI models not found in:\n{_session.Paths.ModelsDirectory}"),
+                "AI Local — LocalVault",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
+
+        // Quét cả People + Pets tuần tự (từng model một để tiết kiệm VRAM!)
+        bool started = _session.AiScanner.TryStartScan(scanFaces: true, scanPets: true, rescanAll: false);
+        if (started)
+        {
+            UpdateAiBannerState();
+            StatusText.Text = Strings.T("Đang chạy quét AI Local (People & Pets) ở nền...", "Running Local AI scan (People & Pets) in background...");
+        }
+    }
+
+    private void OnAiRescanClick(object sender, RoutedEventArgs e)
+    {
+        if (_session.AiScanner.IsRunning)
+            return;
+
+        var ask = MessageBox.Show(
+            Strings.T(
+                "Quét lại toàn bộ ảnh/video trong kho cho People & Pets?\n(Các nhóm đã đặt tên thủ công, người đã ẩn và ảnh thú cưng đã loại trừ vẫn được giữ nguyên.)",
+                "Rescan entire library for People & Pets?\n(Manual names, hidden people, and dismissed items are preserved.)"),
+            Strings.T("Quét lại AI — LocalVault", "Rescan AI — LocalVault"),
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+
+        if (ask != MessageBoxResult.Yes)
+            return;
+
+        if (_session.AiScanner.TryStartScan(scanFaces: true, scanPets: true, rescanAll: true))
+        {
+            UpdateAiBannerState();
+            StatusText.Text = Strings.T("Đang quét lại toàn bộ thư viện bằng AI Local...", "Rescanning entire library with Local AI...");
+        }
+    }
+
+    private void OnShowHiddenPeopleChanged(object sender, RoutedEventArgs e)
+    {
+        _showHiddenPeople = ChkShowHiddenPeople.IsChecked == true;
+        if (_currentSection == "people" && !_selectedPersonId.HasValue)
+            RefreshCurrentView();
+    }
+
+    private PersonGroup? _popupContextPerson;
+
+    private void OnPopupPersonRenameClick(object sender, RoutedEventArgs e)
+    {
+        PersonCardMenuPopup.IsOpen = false;
+        if (_popupContextPerson is not null)
+            OnPersonRenameClick(_popupContextPerson);
+    }
+
+    private void OnPopupPersonMergeClick(object sender, RoutedEventArgs e)
+    {
+        PersonCardMenuPopup.IsOpen = false;
+        if (_popupContextPerson is not null)
+            OnPersonMergeClick(_popupContextPerson);
+    }
+
+    private void OnPopupPersonToggleHideClick(object sender, RoutedEventArgs e)
+    {
+        PersonCardMenuPopup.IsOpen = false;
+        if (_popupContextPerson is not null)
+            OnPersonToggleHideClick(_popupContextPerson);
+    }
+
+    private void BuildPeopleCardsGrid()
+    {
+        PeopleCardsWrap.Children.Clear();
+        bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
+
+        foreach (var person in _peopleGroups)
+        {
+            var captured = person;
+
+            // Thẻ trắng bo góc gọn gàng đồng đều (y hệt thiết kế Ảnh 1 -> 7-8 thẻ mỗi hàng!)
+            var cardBorder = new Border
+            {
+                Width = 148,
+                Padding = new Thickness(12, 14, 12, 12),
+                Margin = new Thickness(0, 0, 12, 12),
+                CornerRadius = new CornerRadius(12),
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                Opacity = person.IsHidden ? 0.52 : 1.0
+            };
+            cardBorder.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
+            cardBorder.SetResourceReference(Border.BorderBrushProperty, "ControlElevationBorderBrush");
+
+            var cardRoot = new Grid();
+            var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+
+            // Circular Avatar (106x106 gọn sắc nét)
+            var avatarCircle = new Ellipse
+            {
+                Width = 104,
+                Height = 104,
+                Stroke = new SolidColorBrush(isLight ? Color.FromRgb(226, 232, 240) : Color.FromRgb(51, 65, 85)),
+                StrokeThickness = 1.5,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+
+            var avatarBmp = !string.IsNullOrWhiteSpace(person.CoverAvatarRelativePath)
+                ? LoadCachedThumbnailBitmap(person.CoverAvatarRelativePath)
+                : null;
+
+            avatarCircle.Fill = avatarBmp is not null
+                ? new ImageBrush(avatarBmp) { Stretch = Stretch.UniformToFill }
+                : new SolidColorBrush(Color.FromRgb(226, 232, 240));
+
+            stack.Children.Add(avatarCircle);
+
+            // Name & count centered below avatar
+            string displayLabel = person.IsHidden ? $"{person.DisplayName} (Ẩn)" : person.DisplayName;
+            stack.Children.Add(new TextBlock
+            {
+                Text = displayLabel,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                TextAlignment = TextAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxWidth = 124,
+                Margin = new Thickness(0, 10, 0, 2)
+            });
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = Strings.T($"{person.MediaCount} mục", $"{person.MediaCount} items"),
+                FontSize = 11.5,
+                Opacity = 0.60,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+
+            cardRoot.Children.Add(stack);
+
+            // Nút "..." mở Fluent Popup Menu hiện đại (giống Ảnh 2)
+            var moreBtn = new Wpf.Ui.Controls.Button
+            {
+                Icon = new SymbolIcon(SymbolRegular.MoreHorizontal16),
+                Padding = new Thickness(4),
+                CornerRadius = new CornerRadius(12),
+                Width = 26,
+                Height = 26,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, -4, -4, 0),
+                Opacity = 0.0,
+                ToolTip = Strings.T("Đổi tên / Gộp / Ẩn", "Rename / Merge / Hide")
+            };
+
+            moreBtn.Click += (_, ev) =>
+            {
+                ev.Handled = true;
+                _popupContextPerson = captured;
+                PopupPersonHideText.Text = captured.IsHidden
+                    ? Strings.T("Hiện lại khuôn mặt này", "Unhide person")
+                    : Strings.T("Ẩn khuôn mặt này", "Hide person");
+                PopupPersonHideIcon.Symbol = captured.IsHidden ? SymbolRegular.Eye20 : SymbolRegular.EyeOff20;
+                PersonCardMenuPopup.PlacementTarget = moreBtn;
+                PersonCardMenuPopup.IsOpen = true;
+            };
+            cardRoot.Children.Add(moreBtn);
+            cardBorder.Child = cardRoot;
+
+            cardBorder.MouseEnter += (_, _) =>
+            {
+                cardBorder.BorderBrush = new SolidColorBrush(Color.FromRgb(147, 197, 253));
+                moreBtn.Opacity = 0.95;
+            };
+            cardBorder.MouseLeave += (_, _) =>
+            {
+                cardBorder.SetResourceReference(Border.BorderBrushProperty, "ControlElevationBorderBrush");
+                moreBtn.Opacity = 0.0;
+            };
+            cardBorder.MouseLeftButtonUp += (_, _) =>
+            {
+                if (moreBtn.IsMouseOver)
+                    return;
+                _selectedPersonId = captured.Id;
+                RefreshCurrentView();
+            };
+
+            PeopleCardsWrap.Children.Add(cardBorder);
+        }
+    }
+
+    private void OnCurrentPersonRenameClick(object sender, RoutedEventArgs e)
+    {
+        if (!_selectedPersonId.HasValue) return;
+        var person = _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
+        if (person is not null)
+            OnPersonRenameClick(person);
+    }
+
+    private void OnCurrentPersonMergeClick(object sender, RoutedEventArgs e)
+    {
+        if (!_selectedPersonId.HasValue) return;
+        var person = _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
+        if (person is not null)
+            OnPersonMergeClick(person);
+    }
+
+    private void OnCurrentPersonToggleHideClick(object sender, RoutedEventArgs e)
+    {
+        if (!_selectedPersonId.HasValue) return;
+        var person = _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
+        if (person is not null)
+            OnPersonToggleHideClick(person);
+    }
+
+    private void OnPersonRenameClick(PersonGroup person)
+    {
+        var dlg = new ModernAlbumDialog(
+            title: Strings.T("Đặt tên người", "Name this person"),
+            prompt: Strings.T("Nhập tên để dễ tìm kiếm và quản lý (để trống để quay lại tên mặc định):", "Enter a name for this person:"),
+            confirmButtonText: Strings.T("Lưu tên", "Save"),
+            existingAlbums: Array.Empty<Album>(),
+            initialName: person.Name ?? string.Empty,
+            disallowDuplicate: false)
+        {
+            Owner = this
+        };
+
+        if (dlg.ShowDialog() == true)
+        {
+            _session.Repository.RenamePerson(person.Id, dlg.AlbumName);
+            RefreshCurrentView();
+            StatusText.Text = Strings.T($"Đã cập nhật tên thành \"{dlg.AlbumName}\".", $"Renamed person to \"{dlg.AlbumName}\".");
+        }
+    }
+
+    private void OnPersonToggleHideClick(PersonGroup person)
+    {
+        bool nextHidden = !person.IsHidden;
+        _session.Repository.SetPersonHidden(person.Id, nextHidden);
+        if (nextHidden && _selectedPersonId == person.Id)
+            _selectedPersonId = null;
+        RefreshCurrentView();
+        StatusText.Text = nextHidden
+            ? Strings.T($"Đã ẩn \"{person.DisplayName}\" khỏi danh sách Người.", $"Hidden \"{person.DisplayName}\".")
+            : Strings.T($"Đã hiện lại \"{person.DisplayName}\".", $"Unhidden \"{person.DisplayName}\".");
+    }
+
+    private void OnPersonMergeClick(PersonGroup sourcePerson)
+    {
+        var others = _session.Repository.GetPeopleGroups(includeHidden: true)
+            .Where(p => p.Id != sourcePerson.Id)
+            .ToList();
+
+        if (others.Count == 0)
+        {
+            MessageBox.Show(
+                Strings.T("Chưa có nhóm người nào khác để gộp.", "No other people groups available to merge."),
+                "LocalVault", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        // Hộp thoại Gộp Người hiện đại (đúng mẫu Ảnh 3: tìm kiếm live, radio tròn, avatar, pill số mục & xác nhận gộp)
+        var dlg = new MergePersonDialog(sourcePerson, others, LoadCachedThumbnailBitmap) { Owner = this };
+        if (dlg.ShowDialog() == true && dlg.SelectedTarget is { } chosenTarget)
+        {
+            _session.Repository.MergePeople(sourcePerson.Id, chosenTarget.Id);
+            if (_selectedPersonId == sourcePerson.Id)
+                _selectedPersonId = chosenTarget.Id;
+            RefreshCurrentView();
+            StatusText.Text = Strings.T(
+                $"Đã gộp \"{sourcePerson.DisplayName}\" vào \"{chosenTarget.DisplayName}\".",
+                $"Merged \"{sourcePerson.DisplayName}\" into \"{chosenTarget.DisplayName}\".");
+        }
+    }
+
+    private void BuildPetFilterChips()
+    {
+        PetsFilterChipsPanel.Children.Clear();
+        var summaries = _session.Repository.GetPetCategorySummaries();
+        if (summaries.Count == 0)
+        {
+            PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        PetsFilterChipsPanel.Visibility = Visibility.Visible;
+        int totalAll = _session.Repository.QueryMediaByPets("all", limit: 10000).Count;
+
+        AddPetFilterChip("all", Strings.T($"Tất cả ({totalAll})", $"All ({totalAll})"));
+        foreach (var s in summaries)
+        {
+            string label = s.PetKind switch
+            {
+                "dog" => Strings.T($"Chó ({s.MediaCount})", $"Dogs ({s.MediaCount})"),
+                "cat" => Strings.T($"Mèo ({s.MediaCount})", $"Cats ({s.MediaCount})"),
+                "bird" => Strings.T($"Chim ({s.MediaCount})", $"Birds ({s.MediaCount})"),
+                "horse" => Strings.T($"Ngựa ({s.MediaCount})", $"Horses ({s.MediaCount})"),
+                _ => Strings.T($"Thú khác ({s.MediaCount})", $"Other pets ({s.MediaCount})")
+            };
+            AddPetFilterChip(s.PetKind, label);
+        }
+    }
+
+    private void AddPetFilterChip(string kindKey, string label)
+    {
+        bool isActive = string.Equals(_selectedPetKind, kindKey, StringComparison.OrdinalIgnoreCase);
+        var btn = new Wpf.Ui.Controls.Button
+        {
+            Content = label,
+            Padding = new Thickness(12, 5, 12, 5),
+            CornerRadius = new CornerRadius(14),
+            Margin = new Thickness(0, 0, 7, 4),
+            FontSize = 12,
+            FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+            Appearance = isActive ? ControlAppearance.Primary : ControlAppearance.Secondary
+        };
+        btn.Click += (_, _) =>
+        {
+            _selectedPetKind = kindKey;
+            ClearSelection();
+            BuildPetFilterChips();
+            LoadMediaGrid();
+        };
+        PetsFilterChipsPanel.Children.Add(btn);
+    }
+
+    private void OnBulkAiDismissClick(object sender, RoutedEventArgs e)
+    {
+        var selected = GetSelectedMediaItems();
+        if (selected.Count == 0) return;
+
+        if (_currentSection == "people" && _selectedPersonId.HasValue)
+        {
+            foreach (var item in selected)
+                _session.Repository.RemoveMediaFromPerson(_selectedPersonId.Value, item.Id);
+            ClearSelection();
+            RefreshCurrentView();
+            StatusText.Text = Strings.T(
+                $"Đã gỡ {selected.Count} mục khỏi nhóm người này (ảnh gốc được giữ nguyên).",
+                $"Removed {selected.Count} item(s) from this person.");
+        }
+        else if (_currentSection == "pets")
+        {
+            foreach (var item in selected)
+                _session.Repository.DismissPetForMedia(item.Id);
+            ClearSelection();
+            RefreshCurrentView();
+            StatusText.Text = Strings.T(
+                $"Đã đánh dấu {selected.Count} mục không phải thú cưng (ảnh gốc được giữ nguyên).",
+                $"Dismissed {selected.Count} item(s) from Pets.");
+        }
+    }
+
+    // ==================== OFFLINE PLACES (GOOGLE PHOTOS STYLE GRID) ====================
+
+    private string? _selectedPlaceKey;
+    private List<PlaceGroup> _placeGroups = new();
+
+    private void BuildPlacesCardsGrid()
+    {
+        PlacesCardsWrap.Children.Clear();
+
+        foreach (var place in _placeGroups)
+        {
+            var captured = place;
+
+            // Ô ảnh vuông sát nhau có tên địa danh trắng ở đáy trên nền gradient tối (chuẩn Google Photos Places Ảnh 2!)
+            var tileBorder = new Border
+            {
+                Width = 172,
+                Height = 172,
+                Margin = new Thickness(0, 0, 6, 6),
+                CornerRadius = new CornerRadius(4),
+                ClipToBounds = true,
+                Cursor = Cursors.Hand,
+                Background = new SolidColorBrush(Color.FromRgb(30, 41, 59)),
+                ToolTip = string.IsNullOrWhiteSpace(place.Country)
+                    ? Strings.T($"{place.DisplayName} • {place.MediaCount} mục", $"{place.DisplayName} • {place.MediaCount} items")
+                    : Strings.T($"{place.DisplayName}, {place.Country} • {place.MediaCount} mục", $"{place.DisplayName}, {place.Country} • {place.MediaCount} items")
+            };
+
+            var tileGrid = new Grid();
+
+            // Ảnh bìa full-bleed
+            var coverBmp = !string.IsNullOrWhiteSpace(place.CoverThumbnailRelativePath)
+                ? LoadCachedThumbnailBitmap(place.CoverThumbnailRelativePath)
+                : null;
+
+            if (coverBmp is not null)
+            {
+                var imgScale = new ScaleTransform(1.0, 1.0);
+                var coverImg = new System.Windows.Controls.Image
+                {
+                    Source = coverBmp,
+                    Stretch = Stretch.UniformToFill,
+                    RenderTransformOrigin = new Point(0.5, 0.5),
+                    RenderTransform = imgScale
+                };
+                RenderOptions.SetBitmapScalingMode(coverImg, BitmapScalingMode.HighQuality);
+                tileGrid.Children.Add(coverImg);
+
+                tileBorder.MouseEnter += (_, _) => { imgScale.ScaleX = 1.04; imgScale.ScaleY = 1.04; };
+                tileBorder.MouseLeave += (_, _) => { imgScale.ScaleX = 1.0; imgScale.ScaleY = 1.0; };
+            }
+            else
+            {
+                tileGrid.Children.Add(new SymbolIcon
+                {
+                    Symbol = SymbolRegular.Location24,
+                    FontSize = 36,
+                    Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184)),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+
+            // Lớp phủ gradient tối mượt ở nửa dưới để chữ trắng luôn sắc nét dễ đọc trên mọi nền ảnh
+            var bottomScrim = new Border
+            {
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Height = 68,
+                IsHitTestVisible = false,
+                Background = new LinearGradientBrush(
+                    Color.FromArgb(0, 0, 0, 0),
+                    Color.FromArgb(205, 0, 0, 0),
+                    new Point(0, 0),
+                    new Point(0, 1))
+            };
+            tileGrid.Children.Add(bottomScrim);
+
+            // Badge đếm nhỏ gọn góc trên phải khi hover (tinh tế không làm rối ảnh)
+            var countPill = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 8, 8, 0),
+                Padding = new Thickness(7, 2, 7, 2),
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(165, 0, 0, 0)),
+                IsHitTestVisible = false,
+                Child = new TextBlock
+                {
+                    Text = place.MediaCount.ToString(),
+                    Foreground = Brushes.White,
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold
+                }
+            };
+            tileGrid.Children.Add(countPill);
+
+            // Tên địa danh trắng căn giữa sát đáy (y hệt Google Photos Places!)
+            var labelText = new TextBlock
+            {
+                Text = place.DisplayName,
+                Foreground = Brushes.White,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                TextAlignment = TextAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(8, 0, 8, 9),
+                IsHitTestVisible = false,
+                Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    BlurRadius = 6,
+                    ShadowDepth = 1,
+                    Opacity = 0.75,
+                    Color = Colors.Black
+                }
+            };
+            tileGrid.Children.Add(labelText);
+
+            tileBorder.Child = tileGrid;
+            tileBorder.MouseLeftButtonUp += (_, _) =>
+            {
+                _selectedPlaceKey = captured.PlaceKey;
+                ClearSelection();
+                RefreshCurrentView();
+            };
+
+            PlacesCardsWrap.Children.Add(tileBorder);
+        }
     }
 }

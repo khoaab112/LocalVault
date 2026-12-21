@@ -241,9 +241,17 @@ public sealed class PortableDeployerService
             SqliteConnectionFactory.ClearAllPools();
         }
 
-        // 3. Sao chép mới thư mục app/ một cách an toàn (dùng thư mục tạm app_new rồi swap để giảm rủi ro nửa chừng)
+        // 3. Sao chép mới thư mục app/ một cách an toàn (dùng thư mục tạm app_updating rồi swap để giảm rủi ro nửa chừng)
         var sourceFiles = Directory.GetFiles(payloadAppDirectory, "*", SearchOption.AllDirectories);
-        int totalSteps = sourceFiles.Length + (File.Exists(launcherExePath) ? 1 : 0);
+
+        // Kiểm tra thêm thư mục payload/models/ (AI Local People/Pets + GeoNames v2 Địa điểm offline)
+        string? payloadRoot = Directory.GetParent(payloadAppDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))?.FullName;
+        string? payloadModelsDir = !string.IsNullOrEmpty(payloadRoot) ? Path.Combine(payloadRoot, "models") : null;
+        string[] modelFiles = (!string.IsNullOrEmpty(payloadModelsDir) && Directory.Exists(payloadModelsDir))
+            ? Directory.GetFiles(payloadModelsDir, "*", SearchOption.AllDirectories)
+            : Array.Empty<string>();
+
+        int totalSteps = sourceFiles.Length + modelFiles.Length + (File.Exists(launcherExePath) ? 1 : 0);
         int done = 0;
 
         string stagingAppDir = Path.Combine(targetPaths.VaultRoot, "app_updating");
@@ -280,7 +288,34 @@ public sealed class PortableDeployerService
             try { Directory.Delete(oldAppBackup, recursive: true); } catch { }
         }
 
-        // 4. Chép launcher LocalVault.exe ra thư mục gốc kho
+        // 4. Đồng bộ mô hình AI Local & cơ sở dữ liệu địa danh offline (payload/models -> <VaultRoot>/models)
+        // Không bao giờ xóa model tùy chỉnh người dùng tự thêm vào.
+        if (!string.IsNullOrEmpty(payloadModelsDir) && modelFiles.Length > 0)
+        {
+            foreach (string srcModel in modelFiles)
+            {
+                ct.ThrowIfCancellationRequested();
+                string rel = Path.GetRelativePath(payloadModelsDir, srcModel);
+                string dstModel = Path.Combine(targetPaths.ModelsDirectory, rel);
+                string? dstDir = Path.GetDirectoryName(dstModel);
+                if (!string.IsNullOrEmpty(dstDir))
+                    Directory.CreateDirectory(dstDir);
+
+                bool needCopy = !File.Exists(dstModel)
+                                || new FileInfo(dstModel).Length != new FileInfo(srcModel).Length
+                                || File.GetLastWriteTimeUtc(srcModel) > File.GetLastWriteTimeUtc(dstModel).AddSeconds(2);
+
+                if (needCopy)
+                {
+                    await CopyFileAsync(srcModel, dstModel, ct).ConfigureAwait(false);
+                }
+
+                done++;
+                progress?.Report((done, totalSteps, $"Đang đồng bộ: models/{rel}"));
+            }
+        }
+
+        // 5. Chép launcher LocalVault.exe ra thư mục gốc kho
         if (!string.IsNullOrWhiteSpace(launcherExePath) && File.Exists(launcherExePath))
         {
             string dstLauncher = Path.Combine(targetPaths.VaultRoot, "LocalVault.exe");
@@ -289,7 +324,7 @@ public sealed class PortableDeployerService
             progress?.Report((done, totalSteps, "Đang chép: LocalVault.exe"));
         }
 
-        // 5. Khởi tạo schema & config mặc định nếu là triển khai mới
+        // 6. Khởi tạo schema & config mặc định nếu là triển khai mới
         if (!isUpgrade)
         {
             var factory = new SqliteConnectionFactory(targetPaths.DatabasePath);

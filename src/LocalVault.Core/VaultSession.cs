@@ -1,3 +1,4 @@
+using LocalVault.Core.AI;
 using LocalVault.Core.Configuration;
 using LocalVault.Core.Data;
 using LocalVault.Core.Import;
@@ -19,10 +20,12 @@ public sealed class VaultSession : IDisposable
     public FfmpegLocator FfmpegLocator { get; }
     public MediaInspector MediaInspector { get; }
     public ThumbnailService Thumbnails { get; }
+    public OfflineGeocoderService Geocoder { get; }
     public VaultImportService ImportService { get; }
     public ImportQueueService ImportQueue { get; }
     public DuplicateManagerService DuplicateManager { get; }
     public TrashCleanupService TrashCleanup { get; }
+    public LocalAiScanService AiScanner { get; }
     public RecoveryReport StartupRecoveryReport { get; }
 
     private readonly VaultLock _vaultLock;
@@ -43,10 +46,12 @@ public sealed class VaultSession : IDisposable
         FfmpegLocator = new FfmpegLocator(Paths);
         MediaInspector = new MediaInspector(FfmpegLocator);
         Thumbnails = new ThumbnailService(Paths, FfmpegLocator);
-        ImportService = new VaultImportService(Paths, Config, Repository, MediaInspector, Thumbnails);
+        Geocoder = new OfflineGeocoderService(Paths.GeoDatabasePath);
+        ImportService = new VaultImportService(Paths, Config, Repository, MediaInspector, Thumbnails, Geocoder);
         ImportQueue = new ImportQueueService(ImportService, ConnectionFactory, Paths.QueueStatePath);
         DuplicateManager = new DuplicateManagerService(Paths, Repository, Thumbnails);
         TrashCleanup = new TrashCleanupService(Paths, Repository);
+        AiScanner = new LocalAiScanService(Paths, Repository);
 
         var recovery = new StartupRecoveryService(Paths, Repository);
         StartupRecoveryReport = recovery.RunReconciliation();
@@ -54,6 +59,17 @@ public sealed class VaultSession : IDisposable
         // Tự động nhận diện & ghép cặp Live Photo cho dữ liệu đã nhập từ các phiên bản trước (chạy 1 lần cho mục chưa có live_pair_key)
         var liveBackfill = new LivePhotoBackfillService(Paths, Repository);
         liveBackfill.RunForUnindexedLegacyItems();
+
+        // Tự động phân giải tên địa danh offline (tự nâng cấp lại 1 lần nếu vừa cập nhật places.tsv.gz lên v2)
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                string markerPath = Path.Combine(Paths.DataDirectory, ".geo_places_v2");
+                Geocoder.EnsureUpToDate(Repository, markerPath);
+            }
+            catch { }
+        });
     }
 
     public static VaultSession Open(string vaultRoot)
@@ -137,6 +153,7 @@ public sealed class VaultSession : IDisposable
 
         try
         {
+            AiScanner.Dispose();
             ImportQueue.Dispose();
             ConnectionFactory.CheckpointAndFlush();
             SqliteConnectionFactory.ClearAllPools();

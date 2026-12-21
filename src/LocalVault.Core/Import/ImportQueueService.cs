@@ -20,7 +20,8 @@ public enum QueueTaskStatus
 public sealed record ImportTargetContext(
     long? TargetAlbumId = null,
     string? TargetAlbumName = null,
-    bool MarkAsLocked = false);
+    bool MarkAsLocked = false,
+    bool MarkAsFavorite = false);
 
 public sealed class PersistedQueueItem
 {
@@ -177,6 +178,7 @@ public sealed class ImportQueueService : IDisposable
         string title = targetContext switch
         {
             { MarkAsLocked: true } => $"[Locked] {baseTitle}",
+            { MarkAsFavorite: true } => $"[Yêu thích] {baseTitle}",
             { TargetAlbumName: not null and not "" } => $"[Album: {targetContext.TargetAlbumName}] {baseTitle}",
             _ => baseTitle
         };
@@ -639,7 +641,7 @@ public sealed class ImportQueueService : IDisposable
         string joined = string.Join("|", paths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase));
         string ctxKey = ctx is null
             ? "lib"
-            : $"{ctx.MarkAsLocked}:{ctx.TargetAlbumId}:{ctx.TargetAlbumName}";
+            : $"{ctx.MarkAsLocked}:{ctx.MarkAsFavorite}:{ctx.TargetAlbumId}:{ctx.TargetAlbumName}";
         return $"{ctxKey}::{joined}";
     }
 

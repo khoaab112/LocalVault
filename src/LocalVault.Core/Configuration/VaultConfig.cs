@@ -15,6 +15,7 @@ public sealed class VaultConfig
     public bool IsExploreExpanded { get; set; } = true;
     public bool AutoEmptyTrashAfter30Days { get; set; } = false; // Không tự xóa rác; chỉ nhắc khi mở app nếu người dùng bật
     public bool ProtectOriginalMediaReadOnly { get; set; } = true; // Khóa chỉ đọc (Read-Only) cho tệp gốc trong media/
+    public bool AutoScanAiAfterImport { get; set; } = true; // Chủ động tự quét AI cục bộ (People & Pets) cho ảnh mới khi hàng đợi rảnh
     public int TrashRetentionDays { get; set; } = 30;
     public bool AutoDeleteVerifiedTakeoutZip { get; set; } = false;
     public long MinimumFreeSpaceReserveBytes { get; set; } = 2L * 1024 * 1024 * 1024; // 2 GB mặc định an toàn tối thiểu

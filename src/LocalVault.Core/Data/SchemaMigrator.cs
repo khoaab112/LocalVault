@@ -34,6 +34,11 @@ public static class SchemaMigrator
         {
             ApplyV3(conn);
         }
+
+        if (currentVersion < 4)
+        {
+            ApplyV4(conn);
+        }
     }
 
     private static int GetCurrentVersion(SqliteConnection conn)
@@ -211,6 +216,68 @@ public static class SchemaMigrator
             ALTER TABLE media_items ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0;
             CREATE INDEX IF NOT EXISTS idx_media_locked ON media_items(is_locked);
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (3, datetime('now'));
+            """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyV4(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            ALTER TABLE media_items ADD COLUMN ai_faces_scanned INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE media_items ADD COLUMN ai_pets_scanned INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX IF NOT EXISTS idx_media_ai_faces ON media_items(ai_faces_scanned);
+            CREATE INDEX IF NOT EXISTS idx_media_ai_pets ON media_items(ai_pets_scanned);
+
+            CREATE TABLE IF NOT EXISTS people (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NULL,
+                cover_face_id INTEGER NULL,
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                created_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS media_faces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_id INTEGER NOT NULL,
+                person_id INTEGER NULL,
+                bbox_x REAL NOT NULL,
+                bbox_y REAL NOT NULL,
+                bbox_w REAL NOT NULL,
+                bbox_h REAL NOT NULL,
+                confidence REAL NOT NULL,
+                embedding BLOB NOT NULL,
+                avatar_relative_path TEXT NULL,
+                is_manual_override INTEGER NOT NULL DEFAULT 0,
+                created_at_utc TEXT NOT NULL,
+                FOREIGN KEY (media_id) REFERENCES media_items(id) ON DELETE CASCADE,
+                FOREIGN KEY (person_id) REFERENCES people(id) ON DELETE SET NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_faces_media ON media_faces(media_id);
+            CREATE INDEX IF NOT EXISTS idx_media_faces_person ON media_faces(person_id);
+
+            CREATE TABLE IF NOT EXISTS media_pets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_id INTEGER NOT NULL,
+                pet_kind TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                bbox_x REAL NOT NULL,
+                bbox_y REAL NOT NULL,
+                bbox_w REAL NOT NULL,
+                bbox_h REAL NOT NULL,
+                is_dismissed INTEGER NOT NULL DEFAULT 0,
+                created_at_utc TEXT NOT NULL,
+                FOREIGN KEY (media_id) REFERENCES media_items(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_pets_media ON media_pets(media_id);
+            CREATE INDEX IF NOT EXISTS idx_media_pets_kind ON media_pets(pet_kind);
+
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (4, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
         tx.Commit();

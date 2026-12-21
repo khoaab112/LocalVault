@@ -508,6 +508,13 @@
                                            Padding="8,5" CornerRadius="8" FontSize="12" FontWeight="Medium"
                                            Margin="0,0,5,0" ToolTip="Chuyển vào Locked Folder" Click="OnBulkLockClick" />
 
+                                <ui:Button x:Name="BtnBulkAiDismiss" Content="Gỡ khỏi nhóm"
+                                           Icon="{ui:SymbolIcon DismissCircle20}"
+                                           Background="#FFFBEB" MouseOverBackground="#FEF3C7"
+                                           BorderBrush="#FCD34D" Foreground="#B45309"
+                                           Padding="8,5" CornerRadius="8" FontSize="12" FontWeight="SemiBold"
+                                           Margin="0,0,5,0" Visibility="Collapsed" Click="OnBulkAiDismissClick" />
+
                                 <ui:Button x:Name="BtnBulkTrash" Content="Xóa"
                                            Icon="{ui:SymbolIcon Delete20}"
                                            Background="#FEF2F2" MouseOverBackground="#FEE2E2"
@@ -522,23 +529,40 @@
                 <!-- Section Header + Count Badge + Density Switcher + Quick Filter -->
                 <StackPanel Grid.Row="1" Margin="0,0,0,8">
                     <DockPanel>
-                        <StackPanel x:Name="TimelineControlsBar" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Border CornerRadius="8" Padding="2"
-                                    Background="{DynamicResource ControlFillColorDefaultBrush}"
-                                    BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1"
-                                    Margin="0,0,8,0">
-                                <StackPanel Orientation="Horizontal">
-                                    <ui:Button x:Name="BtnDensityLarge" Icon="{ui:SymbolIcon Square20}" Appearance="Transparent" BorderThickness="0"
-                                               Padding="7,5" ToolTip="Ảnh lớn" Click="OnDensityClick" Tag="large" />
-                                    <ui:Button x:Name="BtnDensityMedium" Icon="{ui:SymbolIcon Grid20}" Appearance="Secondary" BorderThickness="0"
-                                               Padding="7,5" ToolTip="Ảnh vừa (mặc định)" Click="OnDensityClick" Tag="medium" />
-                                    <ui:Button x:Name="BtnDensityCompact" Icon="{ui:SymbolIcon Apps20}" Appearance="Transparent" BorderThickness="0"
-                                               Padding="7,5" ToolTip="Ảnh nhỏ gọn" Click="OnDensityClick" Tag="compact" />
-                                </StackPanel>
-                            </Border>
+                        <!-- Right Header Controls: Compact AI Scan Buttons + Timeline Density -->
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <StackPanel x:Name="AiHeaderControls" Orientation="Horizontal" VerticalAlignment="Center"
+                                        Visibility="Collapsed" Margin="0,0,8,0">
+                                <CheckBox x:Name="ChkShowHiddenPeople" Content="Hiện người ẩn" Visibility="Collapsed"
+                                          VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12"
+                                          Checked="OnShowHiddenPeopleChanged" Unchecked="OnShowHiddenPeopleChanged" />
+                                <ui:Button x:Name="BtnAiRescan" Content="Quét lại" Icon="{ui:SymbolIcon ArrowClockwise16}"
+                                           Padding="10,5" CornerRadius="8" Margin="0,0,6,0"
+                                           ToolTip="Quét lại toàn bộ thư viện (giữ nguyên các chỉnh sửa thủ công)"
+                                           Click="OnAiRescanClick" />
+                                <ui:Button x:Name="BtnAiScanNow" Content="Quét AI" Icon="{ui:SymbolIcon Sparkle20}"
+                                           Appearance="Primary" Padding="12,6" CornerRadius="8"
+                                           Click="OnAiScanNowClick" />
+                            </StackPanel>
 
-                            <ui:Button x:Name="BtnToggleQuickFilter" Icon="{ui:SymbolIcon Filter20}"
-                                       Padding="8,6" CornerRadius="8" ToolTip="Bộ lọc nhanh" Click="OnToggleQuickFilterClick" />
+                            <StackPanel x:Name="TimelineControlsBar" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border CornerRadius="8" Padding="2"
+                                        Background="{DynamicResource ControlFillColorDefaultBrush}"
+                                        BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1"
+                                        Margin="0,0,8,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <ui:Button x:Name="BtnDensityLarge" Icon="{ui:SymbolIcon Square20}" Appearance="Transparent" BorderThickness="0"
+                                                   Padding="7,5" ToolTip="Ảnh lớn" Click="OnDensityClick" Tag="large" />
+                                        <ui:Button x:Name="BtnDensityMedium" Icon="{ui:SymbolIcon Grid20}" Appearance="Secondary" BorderThickness="0"
+                                                   Padding="7,5" ToolTip="Ảnh vừa (mặc định)" Click="OnDensityClick" Tag="medium" />
+                                        <ui:Button x:Name="BtnDensityCompact" Icon="{ui:SymbolIcon Apps20}" Appearance="Transparent" BorderThickness="0"
+                                                   Padding="7,5" ToolTip="Ảnh nhỏ gọn" Click="OnDensityClick" Tag="compact" />
+                                    </StackPanel>
+                                </Border>
+
+                                <ui:Button x:Name="BtnToggleQuickFilter" Icon="{ui:SymbolIcon Filter20}"
+                                           Padding="8,6" CornerRadius="8" ToolTip="Bộ lọc nhanh" Click="OnToggleQuickFilterClick" />
+                            </StackPanel>
                         </StackPanel>
 
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -547,23 +571,37 @@
                                        Margin="0,0,8,0" Visibility="Collapsed"
                                        ToolTip="Quay lại danh sách Album" Click="OnBackToAlbumsClick" />
                             <TextBlock x:Name="SectionTitle" Text="Thư viện" FontSize="22" FontWeight="Bold" VerticalAlignment="Center" />
-                            <Border x:Name="SectionCountBadge" Margin="12,2,0,0" Padding="11,3" CornerRadius="12"
+                            <Border x:Name="SectionCountBadge" Height="26" Margin="12,2,0,0" Padding="12,0" CornerRadius="13"
                                     Background="{DynamicResource ControlFillColorSecondaryBrush}" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <TextBlock x:Name="SectionCountLabel" Text="0 mục" FontSize="12" FontWeight="Medium" Opacity="0.85" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="SectionCountLabel" Text="0 mục" FontSize="12" FontWeight="SemiBold"
+                                               Opacity="0.86" LineHeight="16" LineStackingStrategy="BlockLineHeight"
+                                               VerticalAlignment="Center" Margin="0,0,0,0.5" />
 
                                     <StackPanel x:Name="SectionBreakdownPanel" Orientation="Horizontal" Visibility="Collapsed" VerticalAlignment="Center">
-                                        <TextBlock Text=" · " FontSize="12" Opacity="0.5" VerticalAlignment="Center" Margin="3,0" />
-                                        <ui:SymbolIcon Symbol="Camera20" FontSize="13.5" Opacity="0.72" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="CountPhotosText" Text="0 ảnh" FontSize="12" Opacity="0.82" VerticalAlignment="Center" />
+                                        <Ellipse Width="3" Height="3" Fill="{DynamicResource TextFillColorTertiaryBrush}"
+                                                 VerticalAlignment="Center" Margin="9,0" />
+                                        <ui:SymbolIcon Symbol="Camera20" FontSize="14" Opacity="0.72"
+                                                       Margin="0,1,5,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="CountPhotosText" Text="0 ảnh" FontSize="12" Opacity="0.82"
+                                                   LineHeight="16" LineStackingStrategy="BlockLineHeight"
+                                                   VerticalAlignment="Center" Margin="0,0,0,0.5" />
 
-                                        <TextBlock Text=" · " FontSize="12" Opacity="0.5" VerticalAlignment="Center" Margin="4,0" />
-                                        <ui:SymbolIcon Symbol="Record20" FontSize="13.5" Opacity="0.72" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="CountLiveText" Text="0 Live Photos" FontSize="12" Opacity="0.82" VerticalAlignment="Center" />
+                                        <Ellipse Width="3" Height="3" Fill="{DynamicResource TextFillColorTertiaryBrush}"
+                                                 VerticalAlignment="Center" Margin="9,0" />
+                                        <ui:SymbolIcon Symbol="Record20" FontSize="14" Opacity="0.72"
+                                                       Margin="0,1,5,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="CountLiveText" Text="0 Live Photos" FontSize="12" Opacity="0.82"
+                                                   LineHeight="16" LineStackingStrategy="BlockLineHeight"
+                                                   VerticalAlignment="Center" Margin="0,0,0,0.5" />
 
-                                        <TextBlock Text=" · " FontSize="12" Opacity="0.5" VerticalAlignment="Center" Margin="4,0" />
-                                        <ui:SymbolIcon Symbol="PlayCircle20" FontSize="13.5" Opacity="0.72" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="CountVideosText" Text="0 video" FontSize="12" Opacity="0.82" VerticalAlignment="Center" />
+                                        <Ellipse Width="3" Height="3" Fill="{DynamicResource TextFillColorTertiaryBrush}"
+                                                 VerticalAlignment="Center" Margin="9,0" />
+                                        <ui:SymbolIcon Symbol="PlayCircle20" FontSize="14" Opacity="0.72"
+                                                       Margin="0,1,5,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="CountVideosText" Text="0 video" FontSize="12" Opacity="0.82"
+                                                   LineHeight="16" LineStackingStrategy="BlockLineHeight"
+                                                   VerticalAlignment="Center" Margin="0,0,0,0.5" />
                                     </StackPanel>
                                 </StackPanel>
                             </Border>
@@ -572,6 +610,17 @@
                                        Icon="{ui:SymbolIcon ArrowSort20}"
                                        Padding="11,6" CornerRadius="8" Margin="12,1,0,0"
                                        Visibility="Collapsed" Click="OnAlbumSortToggleClick" />
+
+                            <!-- Contextual Person Detail Actions (Đổi tên / Gộp người / Ẩn) -->
+                            <StackPanel x:Name="PersonDetailActionsBar" Orientation="Horizontal" VerticalAlignment="Center"
+                                        Margin="12,1,0,0" Visibility="Collapsed">
+                                <ui:Button x:Name="BtnPersonRename" Content="Đổi tên" Icon="{ui:SymbolIcon Edit20}"
+                                           Padding="10,5" CornerRadius="8" Margin="0,0,6,0" Click="OnCurrentPersonRenameClick" />
+                                <ui:Button x:Name="BtnPersonMerge" Content="Gộp người..." Icon="{ui:SymbolIcon PeopleTeam20}"
+                                           Padding="10,5" CornerRadius="8" Margin="0,0,6,0" Click="OnCurrentPersonMergeClick" />
+                                <ui:Button x:Name="BtnPersonHide" Content="Ẩn" Icon="{ui:SymbolIcon EyeOff20}"
+                                           Padding="10,5" CornerRadius="8" Click="OnCurrentPersonToggleHideClick" />
+                            </StackPanel>
                         </StackPanel>
                     </DockPanel>
 
@@ -594,6 +643,61 @@
                                        Text="Thư mục riêng tư (Locked Folder) — tạm thời chưa thiết lập mật khẩu khóa. Ảnh/video trong mục này đã được ẩn khỏi Thư viện chính." />
                         </StackPanel>
                     </Border>
+
+                    <!-- Slim AI Progress Strip (chỉ hiện khi đang chạy quét AI hoặc thiếu file model -> màn Người/Pets luôn thoáng đẹp như Ảnh 1!) -->
+                    <Border x:Name="AiPeoplePetsBanner" Visibility="Collapsed" Margin="0,8,0,2" Padding="12,8" CornerRadius="9"
+                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                        <StackPanel>
+                            <DockPanel>
+                                <TextBlock x:Name="AiBannerSubtitle" DockPanel.Dock="Right" FontSize="11.5" Opacity="0.72"
+                                           VerticalAlignment="Center" Margin="12,0,0,0" Text="" />
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ui:SymbolIcon x:Name="AiBannerIcon" Symbol="Sparkle20" FontSize="16" Foreground="#1A73E8"
+                                                   Margin="0,0,8,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="AiBannerTitle" Text="Đang quét AI Local..."
+                                               FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </DockPanel>
+                            <ProgressBar x:Name="AiScanProgressBar" Visibility="Collapsed" Minimum="0" Maximum="100" Value="0"
+                                         Height="4" Margin="0,7,0,0" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Pet Category Filter Chips (gọn gàng ngay dưới tiêu đề Thú cưng) -->
+                    <WrapPanel x:Name="PetsFilterChipsPanel" Visibility="Collapsed" Margin="0,8,0,2" />
+
+                    <!-- Modern Fluent Popup Menu for Person Card (matching Ảnh 2 with left blue hover pill!) -->
+                    <Popup x:Name="PersonCardMenuPopup" Placement="Bottom" VerticalOffset="4"
+                           StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+                        <Border Width="234" Margin="8,4,8,12" Background="#FFFFFFFF"
+                                BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="12" Padding="6">
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="22" ShadowDepth="5" Direction="270" Opacity="0.22" Color="#0F172A" />
+                            </Border.Effect>
+                            <StackPanel>
+                                <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnPopupPersonRenameClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Edit20" FontSize="18" Foreground="#1F2937" Margin="4,0,12,0" />
+                                        <TextBlock Text="Đặt / đổi tên..." FontSize="13.5" Foreground="#111827" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnPopupPersonMergeClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="PeopleTeam20" FontSize="18" Foreground="#1F2937" Margin="4,0,12,0" />
+                                        <TextBlock Text="Gộp với người khác..." FontSize="13.5" Foreground="#111827" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Border Height="1" Background="#E5E7EB" Margin="8,4" />
+                                <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnPopupPersonToggleHideClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon x:Name="PopupPersonHideIcon" Symbol="EyeOff20" FontSize="18" Foreground="#1F2937" Margin="4,0,12,0" />
+                                        <TextBlock x:Name="PopupPersonHideText" Text="Ẩn khuôn mặt này" FontSize="13.5" Foreground="#111827" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+                    </Popup>
 
                     <!-- Trash Safe Policy Banner (NEVER auto-deletes — always requires explicit user confirmation!) -->
                     <Border x:Name="TrashNoticeBanner" Visibility="Collapsed" Margin="0,10,0,2" Padding="12,8" CornerRadius="8"
@@ -622,6 +726,20 @@
                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                               Padding="0,8,4,16">
                     <WrapPanel x:Name="AlbumsCardsWrap" Orientation="Horizontal" />
+                </ScrollViewer>
+
+                <!-- View 1c: Google Photos-style People Circular Avatar Grid -->
+                <ScrollViewer x:Name="PeopleOverviewPanel" Grid.Row="2" Visibility="Collapsed"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              Padding="4,10,8,16">
+                    <WrapPanel x:Name="PeopleCardsWrap" Orientation="Horizontal" />
+                </ScrollViewer>
+
+                <!-- View 1d: Google Photos-style Places Square Tile Grid (matching Ảnh 2) -->
+                <ScrollViewer x:Name="PlacesOverviewPanel" Grid.Row="2" Visibility="Collapsed"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              Padding="0,8,4,16">
+                    <WrapPanel x:Name="PlacesCardsWrap" Orientation="Horizontal" />
                 </ScrollViewer>
 
                 <!-- View 1: Google Photos Virtualized Justified Timeline + Scrubber -->
@@ -1605,8 +1723,13 @@
                                                TextWrapping="Wrap" />
                                 </CheckBox>
                                 <CheckBox x:Name="AutoTrashCheckBox"
-                                          Checked="AutoTrashCheckBox_Changed" Unchecked="AutoTrashCheckBox_Changed" Margin="0,2,0,0">
+                                          Checked="AutoTrashCheckBox_Changed" Unchecked="AutoTrashCheckBox_Changed" Margin="0,2,0,6">
                                     <TextBlock Text="Nhắc nhẹ trên thanh trạng thái khi có tệp trong Thùng rác quá 30 ngày (tuyệt đối không tự xóa vĩnh viễn)"
+                                               TextWrapping="Wrap" />
+                                </CheckBox>
+                                <CheckBox x:Name="AutoScanAiCheckBox"
+                                          Checked="AutoScanAiCheckBox_Changed" Unchecked="AutoScanAiCheckBox_Changed" Margin="0,2,0,0">
+                                    <TextBlock Text="Chủ động tự quét AI Local (People &amp; Pets) cho ảnh/video mới sau khi nhập xong (tự tạm nhường ổ HDD khi có đợt import mới)"
                                                TextWrapping="Wrap" />
                                 </CheckBox>
                             </StackPanel>

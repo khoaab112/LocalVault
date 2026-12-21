@@ -43,19 +43,22 @@ public sealed class VaultImportService
     private readonly VaultRepository _repo;
     private readonly MediaInspector _inspector;
     private readonly ThumbnailService _thumbnails;
+    private readonly OfflineGeocoderService? _geocoder;
 
     public VaultImportService(
         VaultPaths paths,
         VaultConfig config,
         VaultRepository repo,
         MediaInspector inspector,
-        ThumbnailService thumbnails)
+        ThumbnailService thumbnails,
+        OfflineGeocoderService? geocoder = null)
     {
         _paths = paths;
         _config = config;
         _repo = repo;
         _inspector = inspector;
         _thumbnails = thumbnails;
+        _geocoder = geocoder;
     }
 
     public (bool HasEnoughSpace, long FreeBytes, long RequiredBytes) CheckAvailableDiskSpace(long estimatedIncomingBytes)
@@ -1073,6 +1076,12 @@ public sealed class VaultImportService
                 ? MediaKind.LivePhoto
                 : kind.Value;
 
+            double? finalLat = matchedTakeoutJson?.Latitude ?? inspection.Latitude;
+            double? finalLon = matchedTakeoutJson?.Longitude ?? inspection.Longitude;
+            GeoLookupResult? geoPlace = (finalLat.HasValue && finalLon.HasValue)
+                ? _geocoder?.Lookup(finalLat.Value, finalLon.Value)
+                : null;
+
             var mediaItem = new MediaItem
             {
                 Sha256 = sha256,
@@ -1094,13 +1103,15 @@ public sealed class VaultImportService
                 SourceModifiedAtUtc = sourceModifiedUtc,
                 CameraMake = inspection.CameraMake,
                 CameraModel = inspection.CameraModel,
-                Latitude = matchedTakeoutJson?.Latitude ?? inspection.Latitude,
-                Longitude = matchedTakeoutJson?.Longitude ?? inspection.Longitude,
+                Latitude = finalLat,
+                Longitude = finalLon,
+                PlaceCity = geoPlace?.PlaceName,
+                PlaceCountry = geoPlace?.CountryName,
                 Description = matchedTakeoutJson?.Description,
                 RawTakeoutJson = matchedTakeoutJson?.RawJson,
                 TakeoutMatchKey = isFromTakeout ? TakeoutMetadataParser.ComputeMatchKey(originalFileName) : null,
                 WaitingTakeoutMetadata = isFromTakeout && matchedTakeoutJson is null,
-                IsFavorite = matchedTakeoutJson?.IsFavorite ?? false,
+                IsFavorite = (matchedTakeoutJson?.IsFavorite ?? false) || (targetContext?.MarkAsFavorite == true),
                 IsArchived = matchedTakeoutJson?.IsArchived ?? false,
                 IsLocked = targetContext?.MarkAsLocked == true,
                 TrashedAtUtc = (matchedTakeoutJson?.IsTrashed ?? false) ? DateTime.UtcNow : null

@@ -837,4 +837,162 @@ public sealed class PocVerificationTests : IDisposable
         Assert.Contains(result.RejectedReasons, r => r.Contains("notes.txt"));
         Assert.Contains(result.RejectedReasons, r => r.Contains("setup.exe"));
     }
+
+    [Fact]
+    public async Task LocalAi_FaceClusteringAndManualEdits_RenameMergeHideAndPetDismissWorkCorrectly()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AiClusterVault");
+        string srcDir = Path.Combine(_testRoot, "ai_src");
+        CreateSampleImage(Path.Combine(srcDir, "p1.jpg"), MagickColors.Red, MagickFormat.Jpeg, 120, 120);
+        CreateSampleImage(Path.Combine(srcDir, "p2.jpg"), MagickColors.Blue, MagickFormat.Jpeg, 130, 130);
+        CreateSampleImage(Path.Combine(srcDir, "p3.jpg"), MagickColors.Green, MagickFormat.Jpeg, 140, 140);
+
+        using var session = VaultSession.Open(vaultDir);
+        await session.ImportService.ImportFolderAsync(srcDir);
+        var items = session.Repository.QueryMedia();
+        Assert.Equal(3, items.Count);
+
+        // Tạo 2 vector gần giống nhau (Person A) và 1 vector trực giao (Person B)
+        var embA1 = new float[512]; embA1[0] = 0.98f; embA1[1] = 0.19f;
+        var embA2 = new float[512]; embA2[0] = 0.96f; embA2[1] = 0.28f;
+        var embB1 = new float[512]; embB1[10] = 1.0f;
+
+        session.Repository.InsertMediaFace(new MediaFaceRecord { MediaId = items[0].Id, BboxW = 0.3f, BboxH = 0.3f, Confidence = 0.95f, Embedding = LocalVault.Core.AI.ArcFaceRecognizer.L2Normalize(embA1) });
+        session.Repository.InsertMediaFace(new MediaFaceRecord { MediaId = items[1].Id, BboxW = 0.3f, BboxH = 0.3f, Confidence = 0.92f, Embedding = LocalVault.Core.AI.ArcFaceRecognizer.L2Normalize(embA2) });
+        session.Repository.InsertMediaFace(new MediaFaceRecord { MediaId = items[2].Id, BboxW = 0.3f, BboxH = 0.3f, Confidence = 0.90f, Embedding = LocalVault.Core.AI.ArcFaceRecognizer.L2Normalize(embB1) });
+
+        int clustered = session.AiScanner.ClusterUnassignedFaces();
+        Assert.Equal(3, clustered);
+
+        var groups = session.Repository.GetPeopleGroups();
+        Assert.Equal(2, groups.Count);
+        Assert.Equal(2, groups[0].MediaCount);
+        Assert.Equal(1, groups[1].MediaCount);
+
+        // Đổi tên -> Gộp -> Ẩn
+        session.Repository.RenamePerson(groups[0].Id, "Khoa");
+        session.Repository.MergePeople(groups[1].Id, groups[0].Id);
+        var merged = session.Repository.GetPeopleGroups();
+        Assert.Single(merged);
+        Assert.Equal("Khoa", merged[0].Name);
+        Assert.Equal(3, merged[0].MediaCount);
+
+        // Gỡ 1 ảnh khỏi người này
+        session.Repository.RemoveMediaFromPerson(merged[0].Id, items[2].Id);
+        Assert.Equal(2, session.Repository.QueryMediaByPerson(merged[0].Id).Count);
+
+        // Ẩn người
+        session.Repository.SetPersonHidden(merged[0].Id, true);
+        Assert.Empty(session.Repository.GetPeopleGroups(includeHidden: false));
+        Assert.Single(session.Repository.GetPeopleGroups(includeHidden: true));
+
+        // Thú cưng: thêm & loại trừ (không bị ghi đè lại)
+        session.Repository.InsertMediaPets(items[0].Id, new[] { new MediaPetRecord { MediaId = items[0].Id, PetKind = "cat", Confidence = 0.88f } });
+        Assert.Single(session.Repository.QueryMediaByPets("cat"));
+        session.Repository.DismissPetForMedia(items[0].Id);
+        Assert.Empty(session.Repository.QueryMediaByPets("cat"));
+        session.Repository.InsertMediaPets(items[0].Id, new[] { new MediaPetRecord { MediaId = items[0].Id, PetKind = "cat", Confidence = 0.95f } });
+        Assert.Empty(session.Repository.QueryMediaByPets("cat"));
+    }
+
+    [Fact]
+    public void LocalAi_RealOnnxModelsLoadAndRunInferenceWithoutTensorErrors()
+    {
+        string modelsDir = @"D:\coding\LocalVault\models";
+        string detPath = Path.Combine(modelsDir, "faces", "det_500m.onnx");
+        string recPath = Path.Combine(modelsDir, "faces", "w600k_mbf.onnx");
+        string petPath = Path.Combine(modelsDir, "pets", "yolov8n.onnx");
+        if (!File.Exists(detPath) || !File.Exists(recPath) || !File.Exists(petPath))
+            return;
+
+        byte[] dummyRgb = new byte[320 * 240 * 3];
+        using (var det = new LocalVault.Core.AI.ScrfdFaceDetector(detPath, preferGpu: true))
+        {
+            var faces = det.Detect(dummyRgb, 320, 240);
+            Assert.NotNull(faces);
+        }
+
+        using (var rec = new LocalVault.Core.AI.ArcFaceRecognizer(recPath, preferGpu: true))
+        {
+            var emb = rec.ExtractEmbedding(dummyRgb, 320, 240, new LocalVault.Core.AI.DetectedFace { X1 = 50, Y1 = 50, X2 = 150, Y2 = 150 });
+            Assert.Equal(512, emb.Length);
+        }
+
+        using (var pet = new LocalVault.Core.AI.YoloPetDetector(petPath, preferGpu: true))
+        {
+            var pets = pet.Detect(dummyRgb, 320, 240);
+            Assert.NotNull(pets);
+        }
+    }
+
+    [Fact]
+    public async Task OfflineGeocoder_ResolvesVietnamAndWorldPlaces_AndGroupsByPlaceCorrectly()
+    {
+        string geoGz = @"D:\coding\LocalVault\models\geo\places.tsv.gz";
+        if (!File.Exists(geoGz))
+            return;
+
+        var geocoder = new OfflineGeocoderService(geoGz);
+        var hanoi = geocoder.Lookup(21.0285, 105.8542);
+        var hcm = geocoder.Lookup(10.7769, 106.7009);
+        var tokyo = geocoder.Lookup(35.6762, 139.6503);
+        var binhGiang = geocoder.Lookup(20.876582, 106.203117);
+        var thanhThuy = geocoder.Lookup(21.047202, 105.291781);
+        var tuLiem = geocoder.Lookup(21.045890, 105.748570);
+
+        Assert.NotNull(hanoi);
+        Assert.Equal("VN", hanoi!.Value.CountryCode);
+        Assert.Contains("Việt Nam", hanoi.Value.CountryName);
+
+        Assert.NotNull(hcm);
+        Assert.Equal("VN", hcm!.Value.CountryCode);
+
+        Assert.NotNull(tokyo);
+        Assert.Equal("JP", tokyo!.Value.CountryCode);
+
+        // Kiểm chứng không còn trả tên thôn/xóm cũ (Phú Cu, Xuân Trùng, Văn Trì)
+        Assert.NotNull(binhGiang);
+        Assert.NotEqual("Phú Cu", binhGiang!.Value.PlaceName);
+        Assert.Equal("Bình Giang", binhGiang.Value.PlaceName);
+        Assert.Equal("Hải Phòng, Việt Nam", binhGiang.Value.CountryName);
+
+        Assert.NotNull(thanhThuy);
+        Assert.NotEqual("Xuân Trùng", thanhThuy!.Value.PlaceName);
+        Assert.Equal("Thanh Thủy", thanhThuy.Value.PlaceName);
+        Assert.Equal("Phú Thọ, Việt Nam", thanhThuy.Value.CountryName);
+
+        Assert.NotNull(tuLiem);
+        Assert.NotEqual("Văn Trì", tuLiem!.Value.PlaceName);
+        Assert.Equal("Hà Nội, Việt Nam", tuLiem.Value.CountryName);
+
+        // Kiểm tra nhóm địa điểm & truy vấn ảnh theo địa điểm trong DB
+        string vaultDir = Path.Combine(_testRoot, "PlacesVault");
+        string srcDir = Path.Combine(_testRoot, "places_src");
+        CreateSampleImage(Path.Combine(srcDir, "hn1.jpg"), MagickColors.Crimson, MagickFormat.Jpeg, 120, 120);
+        CreateSampleImage(Path.Combine(srcDir, "hn2.jpg"), MagickColors.Navy, MagickFormat.Jpeg, 130, 130);
+
+        using var session = VaultSession.Open(vaultDir);
+        await session.ImportService.ImportFolderAsync(srcDir);
+        var items = session.Repository.QueryMedia();
+
+        // Gán tọa độ GPS & tên địa danh cho 2 ảnh
+        using (var conn = session.ConnectionFactory.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE media_items SET latitude = 21.0285, longitude = 105.8542, place_city = NULL WHERE id IN ($a, $b);";
+            cmd.Parameters.AddWithValue("$a", items[0].Id);
+            cmd.Parameters.AddWithValue("$b", items[1].Id);
+            cmd.ExecuteNonQuery();
+        }
+
+        int backfilled = geocoder.BackfillMissingPlaces(session.Repository);
+        Assert.Equal(2, backfilled);
+
+        var placeGroups = session.Repository.GetPlaceGroups();
+        Assert.Single(placeGroups);
+        Assert.Equal(2, placeGroups[0].MediaCount);
+
+        var placeMedia = session.Repository.QueryMediaByPlace(placeGroups[0].PlaceKey);
+        Assert.Equal(2, placeMedia.Count);
+    }
 }

@@ -184,3 +184,63 @@ public sealed class VaultStorageStats
     public int TrashCount { get; set; }
     public int AlbumCount { get; set; }
 }
+
+public sealed class PersonGroup
+{
+    public long Id { get; set; }
+    public string? Name { get; set; }
+    public long? CoverFaceId { get; set; }
+    public string? CoverAvatarRelativePath { get; set; }
+    public bool IsHidden { get; set; }
+    public int MediaCount { get; set; }
+    public int FaceCount { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+
+    public string DisplayName => string.IsNullOrWhiteSpace(Name) ? $"Người #{Id}" : Name;
+}
+
+public sealed class MediaFaceRecord
+{
+    public long Id { get; set; }
+    public long MediaId { get; set; }
+    public long? PersonId { get; set; }
+    public float BboxX { get; set; }
+    public float BboxY { get; set; }
+    public float BboxW { get; set; }
+    public float BboxH { get; set; }
+    public float Confidence { get; set; }
+    public float[] Embedding { get; set; } = Array.Empty<float>();
+    public string? AvatarRelativePath { get; set; }
+    public bool IsManualOverride { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+}
+
+public sealed class MediaPetRecord
+{
+    public long Id { get; set; }
+    public long MediaId { get; set; }
+    public string PetKind { get; set; } = string.Empty; // "dog", "cat", "bird", "horse", "other"
+    public float Confidence { get; set; }
+    public float BboxX { get; set; }
+    public float BboxY { get; set; }
+    public float BboxW { get; set; }
+    public float BboxH { get; set; }
+    public bool IsDismissed { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+}
+
+public sealed class PetCategorySummary
+{
+    public string PetKind { get; set; } = string.Empty;
+    public int MediaCount { get; set; }
+    public string? CoverThumbnailRelativePath { get; set; }
+}
+
+public sealed class PlaceGroup
+{
+    public string PlaceKey { get; set; } = string.Empty; // place_city hoặc "__unknown_gps__"
+    public string DisplayName { get; set; } = string.Empty;
+    public string? Country { get; set; }
+    public int MediaCount { get; set; }
+    public string? CoverThumbnailRelativePath { get; set; }
+}
