@@ -3,7 +3,7 @@ using LocalVault.Core.Configuration;
 namespace LocalVault.Core.Media;
 
 /// <summary>
-/// Ưu tiên tìm ffmpeg.exe / ffprobe.exe được nhúng Portable trong app/tools/ffmpeg/,
+/// Ưu tiên tìm ffmpeg.exe / ffprobe.exe được nhúng trong app/tools/ffmpeg/,
 /// fallback sang PATH hệ thống khi chạy trong môi trường phát triển.
 /// </summary>
 public sealed class FfmpegLocator

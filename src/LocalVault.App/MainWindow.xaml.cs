@@ -34,20 +34,39 @@ using TextBlock = System.Windows.Controls.TextBlock;
 
 namespace LocalVault.App;
 
-public sealed class DuplicateRowViewModel
+public sealed class DuplicateRowViewModel : INotifyPropertyChanged
 {
+    private static readonly Brush ExactBgBrush = CreateFrozenBrush(220, 252, 231);
+    private static readonly Brush SimilarBgBrush = CreateFrozenBrush(254, 243, 199);
+    private static readonly Brush ExactFgBrush = CreateFrozenBrush(21, 128, 61);
+    private static readonly Brush SimilarFgBrush = CreateFrozenBrush(180, 83, 9);
+
+    private BitmapImage? _thumbnail;
+    private int _thumbRequested;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     public DuplicateCandidate Candidate { get; }
-    public BitmapImage? Thumbnail { get; }
+    public BitmapImage? Thumbnail
+    {
+        get => _thumbnail;
+        set
+        {
+            if (ReferenceEquals(_thumbnail, value))
+                return;
+            _thumbnail = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
+        }
+    }
+
+    public bool TryMarkThumbRequested() => Interlocked.CompareExchange(ref _thumbRequested, 1, 0) == 0;
+
     public string IncomingOriginalName => Candidate.IncomingOriginalName;
     public string MatchBadgeText => Candidate.MatchType == DuplicateMatchType.ExactSha256
         ? "Trùng 100% • SHA-256"
         : $"Tương tự {Candidate.SimilarityPercent:F0}%";
-    public Brush BadgeBackground => Candidate.MatchType == DuplicateMatchType.ExactSha256
-        ? new SolidColorBrush(Color.FromRgb(220, 252, 231))
-        : new SolidColorBrush(Color.FromRgb(254, 243, 199));
-    public Brush BadgeForeground => Candidate.MatchType == DuplicateMatchType.ExactSha256
-        ? new SolidColorBrush(Color.FromRgb(21, 128, 61))
-        : new SolidColorBrush(Color.FromRgb(180, 83, 9));
+    public Brush BadgeBackground => Candidate.MatchType == DuplicateMatchType.ExactSha256 ? ExactBgBrush : SimilarBgBrush;
+    public Brush BadgeForeground => Candidate.MatchType == DuplicateMatchType.ExactSha256 ? ExactFgBrush : SimilarFgBrush;
     public string SizeText { get; }
     public Visibility VideoBadgeVisibility { get; }
     public string DurationText { get; }
@@ -55,12 +74,21 @@ public sealed class DuplicateRowViewModel
     public DuplicateRowViewModel(DuplicateCandidate candidate, BitmapImage? thumbnail)
     {
         Candidate = candidate;
-        Thumbnail = thumbnail;
+        _thumbnail = thumbnail;
+        if (thumbnail is not null)
+            _thumbRequested = 1;
         SizeText = FormatHumanFileSize(candidate.IncomingFileSize);
 
         bool isVideo = candidate.ExistingMedia?.MediaType == MediaKind.Video;
         VideoBadgeVisibility = isVideo ? Visibility.Visible : Visibility.Collapsed;
         DurationText = FormatShortDuration(candidate.ExistingMedia?.DurationMs);
+    }
+
+    private static Brush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
     }
 
     public static string FormatHumanFileSize(long bytes)
@@ -217,12 +245,26 @@ public partial class MainWindow : FluentWindow
     private readonly ObservableCollection<DuplicateRowViewModel> _duplicates = new();
     private List<DuplicateRowViewModel> _allDuplicateRows = new();
     private string _dupSortMode = "size_desc";
+    private string _dupFilterMode = "all"; // "all", "exact", "similar"
+    private bool _isScanningSimilarPhotos;
     private readonly ObservableCollection<Album> _albums = new();
     private readonly ObservableCollection<QueueTaskRowViewModel> _queueRows = new();
     private readonly LruThumbnailCache _thumbCache = new(capacity: 600);
     private readonly SemaphoreSlim _thumbLoadConcurrency = new(2, 2); // 2 luồng đọc tuần tự nhẹ nhàng cho HDD cơ
     private int _mediaLoadVersion;
     private int _timelineGeneration;
+    private int _navVersion;
+    private int _dupPreviewVersion;
+    private int _dupBadgeVersion;
+    private bool _isAnimatingGridRemoval;
+    private bool _initializingFilterFacets;
+    private int? _filterYear;
+    private string? _filterCamera;
+    private string? _filterPlace;
+    private bool _filterFavOnly;
+    private CancellationTokenSource? _integrityCts;
+    private DateTime _lastDriveCardRefreshUtc = DateTime.MinValue;
+    private VaultStorageStats? _cachedStorageStats;
     private string _lastScrubberLabelText = string.Empty;
 
     private List<MediaItem> _currentMediaItems = new();
@@ -238,6 +280,7 @@ public partial class MainWindow : FluentWindow
 
     private string _currentSection = "library";
     private long? _selectedAlbumId;
+    private long? _selectedLockedAlbumId;
     private string _albumSortMode = "newest";
     private MediaItem? _viewingMedia;
     private string? _viewingDirectPathOverride;
@@ -357,6 +400,8 @@ public partial class MainWindow : FluentWindow
         _session.AiScanner.ScanCompleted += OnAiScanCompleted;
         _session.DocumentScanner.ProgressChanged += OnDocOcrProgressChanged;
         _session.DocumentScanner.ScanCompleted += OnDocOcrScanCompleted;
+        _session.SemanticSearch.ProgressChanged += OnSemanticIndexProgressChanged;
+        _session.SemanticSearch.IndexCompleted += OnSemanticIndexCompleted;
         _session.TakeoutInboxWatcher.StatusMessage += OnInboxWatcherStatusMessage;
 
         Loaded += MainWindow_Loaded;
@@ -397,19 +442,27 @@ public partial class MainWindow : FluentWindow
         var recovered = _session.ImportQueue.RecoveredTasks;
         if (recovered.Count > 0)
         {
-            string previewList = string.Join("\n• ", recovered.Take(4).Select(r => r.Title));
+            var bullets = recovered.Take(4)
+                .Select(r => new ModernDialogBullet(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), r.Title))
+                .ToList();
             if (recovered.Count > 4)
-                previewList += $"\n• ... (+{recovered.Count - 4} đợt khác)";
+            {
+                bullets.Add(new ModernDialogBullet(SymbolRegular.MoreVertical20, Color.FromRgb(100, 116, 139),
+                    Strings.T($"... và {recovered.Count - 4} đợt khác", $"... and {recovered.Count - 4} more batch(es)")));
+            }
 
-            var ask = MessageBox.Show(
-                Strings.T(
-                    $"Phát hiện {recovered.Count} đợt nhập chưa hoàn tất từ phiên trước:\n• {previewList}\n\nBạn có muốn xếp lại vào hàng đợi để tiếp tục ngay không?",
-                    $"Found {recovered.Count} unfinished import batch(es) from the previous session:\n• {previewList}\n\nDo you want to resume them now?"),
-                Strings.T("Khôi phục hàng đợi nhập — LocalVault", "Resume Import Queue — LocalVault"),
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Question);
+            bool resume = ModernMessageDialog.ShowConfirm(
+                owner: this,
+                title: Strings.T("Khôi phục hàng đợi nhập — LocalVault", "Resume Import Queue — LocalVault"),
+                headline: Strings.T(
+                    $"Phát hiện {recovered.Count} đợt nhập chưa hoàn tất từ phiên trước. Tiếp tục ngay?",
+                    $"Found {recovered.Count} unfinished import batch(es) from the previous session. Resume now?"),
+                bullets: bullets,
+                kind: ModernDialogKind.Question,
+                confirmText: Strings.T("Tiếp tục nhập", "Resume"),
+                cancelText: Strings.T("Bỏ qua", "Dismiss"));
 
-            if (ask == MessageBoxResult.Yes)
+            if (resume)
             {
                 int resumed = _session.ImportQueue.ResumeRecoveredTasks();
                 StatusText.Text = Strings.T($"Đã khôi phục {resumed} đợt nhập vào hàng đợi.", $"Resumed {resumed} batch(es) into queue.");
@@ -511,16 +564,20 @@ public partial class MainWindow : FluentWindow
         if (qSnap.IsBusy)
         {
             int remaining = qSnap.PendingCount + (qSnap.ActiveTask is not null ? 1 : 0);
-            var confirm = MessageBox.Show(
-                Strings.T(
-                    $"Hàng đợi đang nhập dữ liệu vào ổ cứng (còn {remaining} đợt).\n\nNếu thoát ngay bây giờ, đợt đang chạy sẽ dừng an toàn (không hỏng file) và danh sách chờ được lưu lại để tiếp tục ở lần mở sau.\n\nBạn có chắc chắn muốn đóng LocalVault không?",
-                    $"Import queue is still busy ({remaining} batch(es) remaining).\n\nIf you exit now, unfinished batches will be saved so you can resume next time.\n\nAre you sure you want to close LocalVault?"),
-                Strings.T("Hàng đợi đang chạy — LocalVault", "Import Queue Active — LocalVault"),
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning,
-                MessageBoxResult.No);
+            bool exitConfirmed = ModernMessageDialog.ShowConfirm(
+                owner: this,
+                title: Strings.T("Hàng đợi đang chạy — LocalVault", "Import Queue Active — LocalVault"),
+                headline: Strings.T(
+                    $"Hàng đợi đang nhập dữ liệu (còn {remaining} đợt). Bạn có muốn thoát ngay không?",
+                    $"Import queue is still active ({remaining} batch(es) left). Exit anyway?"),
+                subtitle: Strings.T(
+                    "Nếu thoát bây giờ, đợt đang chạy sẽ dừng an toàn (không hỏng tệp) và danh sách chờ được lưu lại để tiếp tục ở lần mở sau.",
+                    "Unfinished batches will pause safely without corrupting files and can be resumed next time."),
+                kind: ModernDialogKind.Warning,
+                confirmText: Strings.T("Thoát ứng dụng", "Exit"),
+                cancelText: Strings.T("Ở lại", "Stay"));
 
-            if (confirm != MessageBoxResult.Yes)
+            if (!exitConfirmed)
             {
                 e.Cancel = true;
                 return;
@@ -534,6 +591,8 @@ public partial class MainWindow : FluentWindow
         _session.AiScanner.ScanCompleted -= OnAiScanCompleted;
         _session.DocumentScanner.ProgressChanged -= OnDocOcrProgressChanged;
         _session.DocumentScanner.ScanCompleted -= OnDocOcrScanCompleted;
+        _session.SemanticSearch.ProgressChanged -= OnSemanticIndexProgressChanged;
+        _session.SemanticSearch.IndexCompleted -= OnSemanticIndexCompleted;
         _session.TakeoutInboxWatcher.StatusMessage -= OnInboxWatcherStatusMessage;
         _session.TakeoutInboxWatcher.Stop();
         Interlocked.Increment(ref _viewerOpenVersion);
@@ -676,7 +735,9 @@ public partial class MainWindow : FluentWindow
         TxtNavQueue.Text = Strings.T("Hàng đợi", "Queue");
         TxtNavDuplicates.Text = Strings.T("Trùng lặp", "Duplicates");
         TxtNavLocked.Text = Strings.T("Locked Folder", "Locked Folder");
+        TxtNavLockedAlbums.Text = Strings.T("Albums Locked", "Locked Albums");
         TxtNavTrash.Text = Strings.T("Thùng rác", "Trash");
+        TxtNavStorage.Text = Strings.T("Quản lý dung lượng", "Storage Management");
         TxtNavSettings.Text = Strings.T("Cài đặt", "Settings");
 
         BtnTopCreate.Content = Strings.T("Tạo", "Create");
@@ -689,8 +750,8 @@ public partial class MainWindow : FluentWindow
             "Có thể kéo thả nhiều đợt liên tiếp • Tự động kiểm tra định dạng, SHA-256 & xử lý tuần tự bảo vệ HDD",
             "Multiple consecutive drops supported • Auto format & SHA-256 validation, sequential HDD-safe queue");
         SearchBox.PlaceholderText = Strings.T(
-            "Tìm theo tên tệp, năm (2024), thiết bị, mô tả...",
-            "Search by filename, year (2024), camera, description...");
+            "Tìm theo nội dung ảnh (biển, mèo, hóa đơn...), tên tệp, năm...",
+            "Search by photo content (beach, cat, receipt...), filename, year...");
 
         UpdateDuplicateBadge();
         ApplyQueueSnapshot(_session.ImportQueue.GetSnapshot());
@@ -698,32 +759,66 @@ public partial class MainWindow : FluentWindow
 
     private void UpdateDuplicateBadge()
     {
-        int pending = _session.Repository.GetSummaryCounts().PendingDuplicateCount;
-        BadgeDupText.Text = pending.ToString();
-        BadgeDupBorder.Visibility = pending > 0 ? Visibility.Visible : Visibility.Collapsed;
+        int ver = Interlocked.Increment(ref _dupBadgeVersion);
+        _ = Task.Run(() =>
+        {
+            try { return _session.Repository.GetPendingDuplicateCount(); }
+            catch { return -1; }
+        }).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully || t.Result < 0 || ver != _dupBadgeVersion)
+                return;
+
+            int pending = t.Result;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (ver != _dupBadgeVersion)
+                    return;
+                BadgeDupText.Text = pending.ToString();
+                BadgeDupBorder.Visibility = pending > 0 ? Visibility.Visible : Visibility.Collapsed;
+            }, DispatcherPriority.Background);
+        }, TaskScheduler.Default);
     }
 
-    private void UpdateSidebarDriveCard()
+    private void UpdateSidebarDriveCard(bool force = false)
     {
-        try
-        {
-            string? root = Path.GetPathRoot(_session.Paths.VaultRoot);
-            if (!string.IsNullOrEmpty(root))
-            {
-                var d = new DriveInfo(root);
-                if (d.IsReady && d.TotalSize > 0)
-                {
-                    double freeGb = d.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0);
-                    double totalGb = d.TotalSize / (1024.0 * 1024.0 * 1024.0);
-                    double usedPct = Math.Clamp((double)(d.TotalSize - d.AvailableFreeSpace) / d.TotalSize * 100.0, 2.0, 100.0);
+        if (!force && (DateTime.UtcNow - _lastDriveCardRefreshUtc).TotalSeconds < 8)
+            return;
+        _lastDriveCardRefreshUtc = DateTime.UtcNow;
 
-                    VaultDriveFreeLabel.Text = Strings.T($"{freeGb:F1} GB trống / {totalGb:F1} GB", $"{freeGb:F1} GB free / {totalGb:F1} GB");
-                    SidebarDriveUsedCol.Width = new GridLength(usedPct, GridUnitType.Star);
-                    SidebarDriveFreeCol.Width = new GridLength(Math.Max(0.1, 100.0 - usedPct), GridUnitType.Star);
+        string vaultRoot = _session.Paths.VaultRoot;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                string? root = Path.GetPathRoot(vaultRoot);
+                if (!string.IsNullOrEmpty(root))
+                {
+                    var d = new DriveInfo(root);
+                    if (d.IsReady && d.TotalSize > 0)
+                    {
+                        double freeGb = d.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0);
+                        double totalGb = d.TotalSize / (1024.0 * 1024.0 * 1024.0);
+                        double usedPct = Math.Clamp((double)(d.TotalSize - d.AvailableFreeSpace) / d.TotalSize * 100.0, 2.0, 100.0);
+                        return (Ok: true, FreeGb: freeGb, TotalGb: totalGb, UsedPct: usedPct);
+                    }
                 }
             }
-        }
-        catch { }
+            catch { }
+            return (Ok: false, FreeGb: 0.0, TotalGb: 0.0, UsedPct: 0.0);
+        }).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully || !t.Result.Ok)
+                return;
+
+            var r = t.Result;
+            Dispatcher.BeginInvoke(() =>
+            {
+                VaultDriveFreeLabel.Text = Strings.T($"{r.FreeGb:F1} GB trống / {r.TotalGb:F1} GB", $"{r.FreeGb:F1} GB free / {r.TotalGb:F1} GB");
+                SidebarDriveUsedCol.Width = new GridLength(r.UsedPct, GridUnitType.Star);
+                SidebarDriveFreeCol.Width = new GridLength(Math.Max(0.1, 100.0 - r.UsedPct), GridUnitType.Star);
+            }, DispatcherPriority.Background);
+        }, TaskScheduler.Default);
     }
 
     private void UpdateActiveNavHighlight()
@@ -733,12 +828,14 @@ public partial class MainWindow : FluentWindow
             BtnNavLibrary, BtnNavFavorites, BtnNavRecent,
             BtnNavPhotosOnly, BtnNavVideos, BtnNavLivePhotos,
             BtnNavAlbums, BtnNavDocuments, BtnNavScreenshots, BtnNavPeople, BtnNavPets, BtnNavPlaces, BtnNavArchive,
-            BtnNavQueue, BtnNavDuplicates, BtnNavLocked, BtnNavTrash, BtnNavSettings
+            BtnNavQueue, BtnNavDuplicates, BtnNavLocked, BtnNavLockedAlbums, BtnNavTrash, BtnNavStorage, BtnNavSettings
         };
 
         bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
         var activeBg = new SolidColorBrush(isLight ? Color.FromArgb(26, 26, 115, 232) : Color.FromArgb(42, 56, 189, 248));
         var activeFg = new SolidColorBrush(isLight ? Color.FromRgb(26, 115, 232) : Color.FromRgb(125, 211, 252));
+        activeBg.Freeze();
+        activeFg.Freeze();
 
         foreach (var btn in navButtons)
         {
@@ -747,12 +844,15 @@ public partial class MainWindow : FluentWindow
             {
                 btn.Background = activeBg;
                 btn.Foreground = activeFg;
+                btn.BorderBrush = activeFg;
+                btn.FontWeight = FontWeights.SemiBold;
             }
             else
             {
-                // Dùng ClearValue thay vì gán Transparent để không ghi đè hiệu ứng MouseOverBackground của Style!
                 btn.ClearValue(BackgroundProperty);
                 btn.ClearValue(ForegroundProperty);
+                btn.ClearValue(BorderBrushProperty);
+                btn.ClearValue(FontWeightProperty);
             }
         }
 
@@ -762,11 +862,13 @@ public partial class MainWindow : FluentWindow
         {
             BtnToggleExplore.Background = activeBg;
             BtnToggleExplore.Foreground = activeFg;
+            BtnToggleExplore.BorderBrush = activeFg;
         }
         else
         {
             BtnToggleExplore.ClearValue(BackgroundProperty);
             BtnToggleExplore.ClearValue(ForegroundProperty);
+            BtnToggleExplore.ClearValue(BorderBrushProperty);
         }
 
         // Đánh dấu thẻ Vault ở góc dưới trái khi đang mở Quản lý dung lượng
@@ -782,15 +884,17 @@ public partial class MainWindow : FluentWindow
         ExploreDropdownPanel.Visibility = expanding ? Visibility.Visible : Visibility.Collapsed;
         ExploreChevronIcon.Symbol = expanding ? SymbolRegular.ChevronDown20 : SymbolRegular.ChevronRight20;
 
-        // Lưu cờ đóng/mở mục KHÁM PHÁ cục bộ trong kho (config/settings.json)
+        // Lưu cờ đóng/mở mục KHÁM PHÁ ở luồng nền để không chặn thao tác UI
         _session.Config.IsExploreExpanded = expanding;
-        _session.SaveConfig();
+        _ = Task.Run(() => { try { _session.SaveConfig(); } catch { } });
 
         UpdateActiveNavHighlight();
     }
 
     private void SidebarVaultCard_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
+        if (_currentSection == "storage")
+            return;
         _currentSection = "storage";
         RefreshCurrentView();
     }
@@ -816,9 +920,64 @@ public partial class MainWindow : FluentWindow
 
     private void OnToggleQuickFilterClick(object sender, RoutedEventArgs e)
     {
-        QuickFilterBar.Visibility = QuickFilterBar.Visibility == Visibility.Visible
-            ? Visibility.Collapsed
-            : Visibility.Visible;
+        bool opening = QuickFilterBar.Visibility != Visibility.Visible;
+        QuickFilterBar.Visibility = opening ? Visibility.Visible : Visibility.Collapsed;
+        if (opening)
+            RefreshFilterFacetsAsync();
+    }
+
+    private void RefreshFilterFacetsAsync()
+    {
+        bool onlyLocked = _currentSection is "locked" or "locked_albums";
+        _ = Task.Run(() => _session.Repository.GetFilterFacets(onlyLocked)).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully) return;
+            var (years, cameras, places) = t.Result;
+
+            Dispatcher.BeginInvoke(() =>
+            {
+                _initializingFilterFacets = true;
+                try
+                {
+                    FilterYearCombo.Items.Clear();
+                    FilterYearCombo.Items.Add(new ComboBoxItem { Content = Strings.T("Mọi năm", "All years"), Tag = null });
+                    int selYearIdx = 0;
+                    foreach (int y in years)
+                    {
+                        var item = new ComboBoxItem { Content = y.ToString(), Tag = y };
+                        FilterYearCombo.Items.Add(item);
+                        if (_filterYear == y) selYearIdx = FilterYearCombo.Items.Count - 1;
+                    }
+                    FilterYearCombo.SelectedIndex = selYearIdx;
+
+                    FilterCameraCombo.Items.Clear();
+                    FilterCameraCombo.Items.Add(new ComboBoxItem { Content = Strings.T("Mọi thiết bị", "All cameras"), Tag = null });
+                    int selCamIdx = 0;
+                    foreach (string cam in cameras)
+                    {
+                        var item = new ComboBoxItem { Content = cam, Tag = cam };
+                        FilterCameraCombo.Items.Add(item);
+                        if (string.Equals(_filterCamera, cam, StringComparison.OrdinalIgnoreCase)) selCamIdx = FilterCameraCombo.Items.Count - 1;
+                    }
+                    FilterCameraCombo.SelectedIndex = selCamIdx;
+
+                    FilterPlaceCombo.Items.Clear();
+                    FilterPlaceCombo.Items.Add(new ComboBoxItem { Content = Strings.T("Mọi địa điểm", "All places"), Tag = null });
+                    int selPlaceIdx = 0;
+                    foreach (string pl in places)
+                    {
+                        var item = new ComboBoxItem { Content = pl, Tag = pl };
+                        FilterPlaceCombo.Items.Add(item);
+                        if (string.Equals(_filterPlace, pl, StringComparison.OrdinalIgnoreCase)) selPlaceIdx = FilterPlaceCombo.Items.Count - 1;
+                    }
+                    FilterPlaceCombo.SelectedIndex = selPlaceIdx;
+                }
+                finally
+                {
+                    _initializingFilterFacets = false;
+                }
+            }, DispatcherPriority.Background);
+        }, TaskScheduler.Default);
     }
 
     private void OnQuickFilterSelect(object sender, RoutedEventArgs e)
@@ -826,17 +985,84 @@ public partial class MainWindow : FluentWindow
         if (sender is FrameworkElement fe && fe.Tag is string filter)
         {
             _quickFilter = filter;
+            UpdateFilterUiState();
             LoadMediaGrid();
         }
+    }
+
+    private void OnStructuredFilterChanged(object sender, RoutedEventArgs e)
+    {
+        if (_initializingFilterFacets)
+            return;
+
+        _filterYear = (FilterYearCombo.SelectedItem as ComboBoxItem)?.Tag as int?;
+        _filterCamera = (FilterCameraCombo.SelectedItem as ComboBoxItem)?.Tag as string;
+        _filterPlace = (FilterPlaceCombo.SelectedItem as ComboBoxItem)?.Tag as string;
+        _filterFavOnly = ChkFilterFavOnly.IsChecked == true;
+
+        UpdateFilterUiState();
+        LoadMediaGrid();
+    }
+
+    private void OnResetFiltersClick(object sender, RoutedEventArgs e)
+    {
+        _quickFilter = "all";
+        _filterYear = null;
+        _filterCamera = null;
+        _filterPlace = null;
+        _filterFavOnly = false;
+
+        _initializingFilterFacets = true;
+        try
+        {
+            if (FilterYearCombo.Items.Count > 0) FilterYearCombo.SelectedIndex = 0;
+            if (FilterCameraCombo.Items.Count > 0) FilterCameraCombo.SelectedIndex = 0;
+            if (FilterPlaceCombo.Items.Count > 0) FilterPlaceCombo.SelectedIndex = 0;
+            ChkFilterFavOnly.IsChecked = false;
+        }
+        finally
+        {
+            _initializingFilterFacets = false;
+        }
+
+        UpdateFilterUiState();
+        LoadMediaGrid();
+    }
+
+    private void UpdateFilterUiState()
+    {
+        BtnFilterKindAll.Appearance = _quickFilter == "all" ? ControlAppearance.Primary : ControlAppearance.Secondary;
+        BtnFilterKindImage.Appearance = _quickFilter == "image" ? ControlAppearance.Primary : ControlAppearance.Secondary;
+        BtnFilterKindVideo.Appearance = _quickFilter == "video" ? ControlAppearance.Primary : ControlAppearance.Secondary;
+        BtnFilterKindLive.Appearance = _quickFilter == "live" ? ControlAppearance.Primary : ControlAppearance.Secondary;
+
+        int activeCount = 0;
+        if (_quickFilter != "all") activeCount++;
+        if (_filterYear.HasValue) activeCount++;
+        if (!string.IsNullOrWhiteSpace(_filterCamera)) activeCount++;
+        if (!string.IsNullOrWhiteSpace(_filterPlace)) activeCount++;
+        if (_filterFavOnly) activeCount++;
+
+        BtnResetFilters.Visibility = activeCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ActiveFilterBadge.Visibility = activeCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ActiveFilterBadgeText.Text = activeCount.ToString();
     }
 
     private void OnNavClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement fe && fe.Tag is string tag)
         {
+            bool hasSubSelection = _selectedAlbumId.HasValue || _selectedLockedAlbumId.HasValue
+                || _selectedPersonId.HasValue || !string.IsNullOrEmpty(_selectedPlaceKey)
+                || _selectedPetKind != "all";
+
+            if (string.Equals(_currentSection, tag, StringComparison.OrdinalIgnoreCase) && !hasSubSelection)
+                return;
+
             ClearSelection();
             _currentSection = tag;
             _selectedAlbumId = null;
+            _selectedLockedAlbumId = null;
             _selectedPersonId = null;
             _selectedPlaceKey = null;
             _selectedPetKind = "all";
@@ -844,7 +1070,11 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private void OnRefreshClick(object sender, RoutedEventArgs e) => RefreshCurrentView();
+    private void OnRefreshClick(object sender, RoutedEventArgs e)
+    {
+        UpdateSidebarDriveCard(force: true);
+        RefreshCurrentView();
+    }
 
     private void SearchBox_KeyDown(object sender, KeyEventArgs e)
     {
@@ -856,8 +1086,12 @@ public partial class MainWindow : FluentWindow
 
     private void RefreshCurrentView()
     {
+        int navVer = Interlocked.Increment(ref _navVersion);
         _pendingNewMediaCount = 0;
         UpdateRefreshNewBadge();
+
+        // Cập nhật highlight menu & chuyển panel NGAY LẬP TỨC trên UI thread (<1ms) trước khi tải dữ liệu ở luồng nền!
+        UpdateActiveNavHighlight();
 
         MediaGridPanel.Visibility = Visibility.Collapsed;
         AlbumsGridPanel.Visibility = Visibility.Collapsed;
@@ -870,10 +1104,11 @@ public partial class MainWindow : FluentWindow
 
         UpdateDuplicateBadge();
         UpdateSidebarDriveCard();
-        UpdateActiveNavHighlight();
 
-        bool isAlbumOverview = _currentSection == "albums" && !_selectedAlbumId.HasValue;
-        bool isAlbumDetail = _currentSection == "albums" && _selectedAlbumId.HasValue;
+        bool isAlbumOverview = (_currentSection == "albums" && !_selectedAlbumId.HasValue)
+            || (_currentSection == "locked_albums" && !_selectedLockedAlbumId.HasValue);
+        bool isAlbumDetail = (_currentSection == "albums" && _selectedAlbumId.HasValue)
+            || (_currentSection == "locked_albums" && _selectedLockedAlbumId.HasValue);
         bool isPersonDetail = _currentSection == "people" && _selectedPersonId.HasValue;
         bool isPlaceDetail = _currentSection == "places" && !string.IsNullOrEmpty(_selectedPlaceKey);
 
@@ -887,9 +1122,10 @@ public partial class MainWindow : FluentWindow
 
         TimelineControlsBar.Visibility = isTimelineView ? Visibility.Visible : Visibility.Collapsed;
         SectionCountBadge.Visibility = _currentSection is "storage" or "settings" ? Visibility.Collapsed : Visibility.Visible;
+        StoragePathBadge.Visibility = _currentSection == "storage" ? Visibility.Visible : Visibility.Collapsed;
         if (!isTimelineView)
             SectionBreakdownPanel.Visibility = Visibility.Collapsed;
-        LockedNoticeBanner.Visibility = _currentSection == "locked" ? Visibility.Visible : Visibility.Collapsed;
+        LockedNoticeBanner.Visibility = Visibility.Collapsed;
         TrashNoticeBanner.Visibility = Visibility.Collapsed;
         AiHeaderControls.Visibility = Visibility.Collapsed;
         AiPeoplePetsBanner.Visibility = Visibility.Collapsed;
@@ -901,8 +1137,11 @@ public partial class MainWindow : FluentWindow
             ? Strings.T("Quay lại danh sách Người", "Back to People")
             : isPlaceDetail
                 ? Strings.T("Quay lại danh sách Địa điểm", "Back to Places")
-                : Strings.T("Quay lại danh sách Album", "Back to Albums");
+                : _currentSection == "locked_albums"
+                    ? Strings.T("Quay lại danh sách Albums Locked", "Back to Locked Albums")
+                    : Strings.T("Quay lại danh sách Album", "Back to Albums");
         BtnAlbumSort.Visibility = Visibility.Collapsed;
+        BtnAddFromLibrary.Visibility = Visibility.Collapsed;
         if (!isTimelineView)
             QuickFilterBar.Visibility = Visibility.Collapsed;
 
@@ -918,103 +1157,178 @@ public partial class MainWindow : FluentWindow
             case "duplicates":
                 SectionTitle.Text = Strings.T("Trùng lặp chờ xác nhận", "Pending Duplicates");
                 DuplicatesPanel.Visibility = Visibility.Visible;
-                LoadDuplicates();
+                LoadDuplicates(navVer);
                 break;
 
             case "storage":
-                SectionTitle.Text = Strings.T("Quản lý dung lượng Portable", "Storage Management");
+                SectionTitle.Text = Strings.T("Quản lý dung lượng", "Storage Management");
                 StoragePanel.Visibility = Visibility.Visible;
-                LoadStorageStats();
+                LoadStorageStats(navVer);
                 break;
 
             case "settings":
                 SectionTitle.Text = Strings.T("Cài đặt ứng dụng", "Settings");
                 SettingsPanel.Visibility = Visibility.Visible;
                 SectionCountLabel.Text = string.Empty;
+                RefreshSemanticSettingsCardAsync();
                 break;
 
             case "albums":
-                LoadAlbums();
-                if (_selectedAlbumId.HasValue)
-                {
-                    var selectedAlb = _albums.FirstOrDefault(a => a.Id == _selectedAlbumId.Value);
-                    if (selectedAlb is null)
-                    {
-                        _selectedAlbumId = null;
-                        RefreshCurrentView();
-                        return;
-                    }
-                    SectionTitle.Text = selectedAlb.Name;
-                    MediaGridPanel.Visibility = Visibility.Visible;
-                    LoadMediaGrid();
-                }
-                else
-                {
-                    SectionTitle.Text = Strings.T("Album", "Albums");
-                    SectionCountLabel.Text = Strings.T($"{_albums.Count} album", $"{_albums.Count} albums");
-                    SectionBreakdownPanel.Visibility = Visibility.Collapsed;
+            case "locked_albums":
+            {
+                bool isLockedAlbumsView = _currentSection == "locked_albums";
+                long? currentActiveAlbumId = isLockedAlbumsView ? _selectedLockedAlbumId : _selectedAlbumId;
+                string sortMode = _albumSortMode;
 
-                    if (_albums.Count == 0)
-                    {
-                        MediaGridPanel.Visibility = Visibility.Visible;
-                        _currentMediaItems = new List<MediaItem>();
-                        ConfigureEmptyStatePanel();
-                        EmptyStatePanel.Visibility = Visibility.Visible;
-                        RebuildTimelineLayout();
-                    }
-                    else
-                    {
-                        BtnAlbumSort.Visibility = Visibility.Visible;
-                        AlbumsGridPanel.Visibility = Visibility.Visible;
-                        BuildAlbumCardsGrid();
-                    }
+                if (!currentActiveAlbumId.HasValue)
+                {
+                    SectionTitle.Text = isLockedAlbumsView
+                        ? Strings.T("Albums Locked", "Locked Albums")
+                        : Strings.T("Album", "Albums");
+                    SectionBreakdownPanel.Visibility = Visibility.Collapsed;
                 }
+
+                _ = Task.Run(() =>
+                {
+                    var fetched = _session.Repository.GetAlbums(isLocked: isLockedAlbumsView);
+                    IEnumerable<Album> sorted = sortMode switch
+                    {
+                        "name_asc" => fetched.OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase),
+                        "count_desc" => fetched.OrderByDescending(a => a.MediaCount).ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase),
+                        _ => fetched.OrderByDescending(a => a.CreatedAtUtc).ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+                    };
+                    return sorted.ToList();
+                }).ContinueWith(t =>
+                {
+                    if (!t.IsCompletedSuccessfully || navVer != _navVersion)
+                        return;
+
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (navVer != _navVersion)
+                            return;
+
+                        _albums.Clear();
+                        foreach (var alb in t.Result)
+                            _albums.Add(alb);
+
+                        if (currentActiveAlbumId.HasValue)
+                        {
+                            var selectedAlb = _albums.FirstOrDefault(a => a.Id == currentActiveAlbumId.Value);
+                            if (selectedAlb is null)
+                            {
+                                if (isLockedAlbumsView) _selectedLockedAlbumId = null;
+                                else _selectedAlbumId = null;
+                                RefreshCurrentView();
+                                return;
+                            }
+                            SectionTitle.Text = selectedAlb.Name;
+                            BtnAddFromLibrary.Content = Strings.T("Thêm từ thư viện", "Add from Library");
+                            BtnAddFromLibrary.ToolTip = isLockedAlbumsView
+                                ? Strings.T("Chọn ảnh/video từ Thư viện hoặc Locked Folder để ẩn vào album locked này", "Pick items from Library or Locked Folder to hide in this locked album")
+                                : Strings.T("Chọn ảnh/video đang có trong Thư viện để thêm vào album", "Pick existing library media to add to this album");
+                            BtnAddFromLibrary.Visibility = Visibility.Visible;
+                            MediaGridPanel.Visibility = Visibility.Visible;
+                            LoadMediaGrid();
+                        }
+                        else
+                        {
+                            SectionCountLabel.Text = isLockedAlbumsView
+                                ? Strings.T($"{_albums.Count} album locked", $"{_albums.Count} locked albums")
+                                : Strings.T($"{_albums.Count} album", $"{_albums.Count} albums");
+
+                            if (_albums.Count == 0)
+                            {
+                                MediaGridPanel.Visibility = Visibility.Visible;
+                                _currentMediaItems = new List<MediaItem>();
+                                ConfigureEmptyStatePanel();
+                                EmptyStatePanel.Visibility = Visibility.Visible;
+                                RebuildTimelineLayout();
+                            }
+                            else
+                            {
+                                BtnAlbumSort.Visibility = Visibility.Visible;
+                                AlbumsGridPanel.Visibility = Visibility.Visible;
+                                BuildAlbumCardsGrid(navVer);
+                            }
+                        }
+                    });
+                }, TaskScheduler.Default);
                 break;
+            }
 
             case "people":
-                _peopleGroups = _session.Repository.GetPeopleGroups(includeHidden: _showHiddenPeople);
-                if (_selectedPersonId.HasValue)
-                {
-                    var selectedPerson = _peopleGroups.FirstOrDefault(p => p.Id == _selectedPersonId.Value)
-                        ?? _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
-                    if (selectedPerson is null)
-                    {
-                        _selectedPersonId = null;
-                        RefreshCurrentView();
-                        return;
-                    }
-
-                    SectionTitle.Text = selectedPerson.DisplayName;
-                    PersonDetailActionsBar.Visibility = Visibility.Visible;
-                    BtnPersonHide.Content = selectedPerson.IsHidden ? Strings.T("Hiện lại", "Unhide") : Strings.T("Ẩn", "Hide");
-                    BtnPersonHide.Icon = new SymbolIcon(selectedPerson.IsHidden ? SymbolRegular.Eye20 : SymbolRegular.EyeOff20);
-                    MediaGridPanel.Visibility = Visibility.Visible;
-                    LoadMediaGrid();
-                }
-                else
+            {
+                bool includeHidden = _showHiddenPeople;
+                long? selectedPersonId = _selectedPersonId;
+                if (!selectedPersonId.HasValue)
                 {
                     SectionTitle.Text = Strings.T("Người", "People");
-                    SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count} người", $"{_peopleGroups.Count} people");
                     SectionBreakdownPanel.Visibility = Visibility.Collapsed;
                     AiHeaderControls.Visibility = Visibility.Visible;
                     ChkShowHiddenPeople.Visibility = Visibility.Visible;
                     UpdateAiBannerState();
-
-                    if (_peopleGroups.Count == 0)
-                    {
-                        MediaGridPanel.Visibility = Visibility.Visible;
-                        _currentMediaItems = new List<MediaItem>();
-                        ConfigureEmptyStatePanel();
-                        EmptyStatePanel.Visibility = Visibility.Visible;
-                        RebuildTimelineLayout();
-                    }
-                    else
-                    {
-                        PeopleOverviewPanel.Visibility = Visibility.Visible;
-                        BuildPeopleCardsGrid();
-                    }
                 }
+
+                _ = Task.Run(() =>
+                {
+                    var groups = _session.Repository.GetPeopleGroups(includeHidden: includeHidden);
+                    PersonGroup? selected = null;
+                    if (selectedPersonId.HasValue)
+                    {
+                        selected = groups.FirstOrDefault(p => p.Id == selectedPersonId.Value)
+                            ?? _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == selectedPersonId.Value);
+                    }
+                    return (Groups: groups, Selected: selected);
+                }).ContinueWith(t =>
+                {
+                    if (!t.IsCompletedSuccessfully || navVer != _navVersion)
+                        return;
+
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (navVer != _navVersion)
+                            return;
+
+                        _peopleGroups = t.Result.Groups;
+                        if (selectedPersonId.HasValue)
+                        {
+                            var selectedPerson = t.Result.Selected;
+                            if (selectedPerson is null)
+                            {
+                                _selectedPersonId = null;
+                                RefreshCurrentView();
+                                return;
+                            }
+
+                            SectionTitle.Text = selectedPerson.DisplayName;
+                            PersonDetailActionsBar.Visibility = Visibility.Visible;
+                            BtnPersonHide.Content = selectedPerson.IsHidden ? Strings.T("Hiện lại", "Unhide") : Strings.T("Ẩn", "Hide");
+                            BtnPersonHide.Icon = new SymbolIcon(selectedPerson.IsHidden ? SymbolRegular.Eye20 : SymbolRegular.EyeOff20);
+                            MediaGridPanel.Visibility = Visibility.Visible;
+                            LoadMediaGrid();
+                        }
+                        else
+                        {
+                            SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count} người", $"{_peopleGroups.Count} people");
+                            if (_peopleGroups.Count == 0)
+                            {
+                                MediaGridPanel.Visibility = Visibility.Visible;
+                                _currentMediaItems = new List<MediaItem>();
+                                ConfigureEmptyStatePanel();
+                                EmptyStatePanel.Visibility = Visibility.Visible;
+                                RebuildTimelineLayout();
+                            }
+                            else
+                            {
+                                PeopleOverviewPanel.Visibility = Visibility.Visible;
+                                BuildPeopleCardsGrid(navVer);
+                            }
+                        }
+                    });
+                }, TaskScheduler.Default);
                 break;
+            }
 
             case "pets":
                 SectionTitle.Text = Strings.T("Thú cưng", "Pets");
@@ -1035,47 +1349,66 @@ public partial class MainWindow : FluentWindow
                 break;
 
             case "places":
-                // Đảm bảo ảnh có GPS vừa nhập hoặc vừa nâng cấp DB địa danh v2 đều được phân giải chính xác trước khi hiển thị
-                _session.Geocoder.EnsureUpToDate(_session.Repository, Path.Combine(_session.Paths.DataDirectory, ".geo_places_v2"));
-                _placeGroups = _session.Repository.GetPlaceGroups();
-
-                if (!string.IsNullOrEmpty(_selectedPlaceKey))
-                {
-                    var selectedPlace = _placeGroups.FirstOrDefault(p => p.PlaceKey == _selectedPlaceKey);
-                    if (selectedPlace is null)
-                    {
-                        _selectedPlaceKey = null;
-                        RefreshCurrentView();
-                        return;
-                    }
-
-                    SectionTitle.Text = string.IsNullOrWhiteSpace(selectedPlace.Country)
-                        ? selectedPlace.DisplayName
-                        : $"{selectedPlace.DisplayName}, {selectedPlace.Country}";
-                    MediaGridPanel.Visibility = Visibility.Visible;
-                    LoadMediaGrid();
-                }
-                else
+            {
+                string? selectedPlaceKey = _selectedPlaceKey;
+                if (string.IsNullOrEmpty(selectedPlaceKey))
                 {
                     SectionTitle.Text = Strings.T("Địa điểm", "Places");
-                    SectionCountLabel.Text = Strings.T($"{_placeGroups.Count} địa điểm", $"{_placeGroups.Count} places");
                     SectionBreakdownPanel.Visibility = Visibility.Collapsed;
-
-                    if (_placeGroups.Count == 0)
-                    {
-                        MediaGridPanel.Visibility = Visibility.Visible;
-                        _currentMediaItems = new List<MediaItem>();
-                        ConfigureEmptyStatePanel();
-                        EmptyStatePanel.Visibility = Visibility.Visible;
-                        RebuildTimelineLayout();
-                    }
-                    else
-                    {
-                        PlacesOverviewPanel.Visibility = Visibility.Visible;
-                        BuildPlacesCardsGrid();
-                    }
                 }
+
+                _ = Task.Run(() =>
+                {
+                    _session.Geocoder.EnsureUpToDate(_session.Repository, Path.Combine(_session.Paths.DataDirectory, ".geo_places_v2"));
+                    return _session.Repository.GetPlaceGroups();
+                }).ContinueWith(t =>
+                {
+                    if (!t.IsCompletedSuccessfully || navVer != _navVersion)
+                        return;
+
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (navVer != _navVersion)
+                            return;
+
+                        _placeGroups = t.Result;
+                        if (!string.IsNullOrEmpty(selectedPlaceKey))
+                        {
+                            var selectedPlace = _placeGroups.FirstOrDefault(p => p.PlaceKey == selectedPlaceKey);
+                            if (selectedPlace is null)
+                            {
+                                _selectedPlaceKey = null;
+                                RefreshCurrentView();
+                                return;
+                            }
+
+                            SectionTitle.Text = string.IsNullOrWhiteSpace(selectedPlace.Country)
+                                ? selectedPlace.DisplayName
+                                : $"{selectedPlace.DisplayName}, {selectedPlace.Country}";
+                            MediaGridPanel.Visibility = Visibility.Visible;
+                            LoadMediaGrid();
+                        }
+                        else
+                        {
+                            SectionCountLabel.Text = Strings.T($"{_placeGroups.Count} địa điểm", $"{_placeGroups.Count} places");
+                            if (_placeGroups.Count == 0)
+                            {
+                                MediaGridPanel.Visibility = Visibility.Visible;
+                                _currentMediaItems = new List<MediaItem>();
+                                ConfigureEmptyStatePanel();
+                                EmptyStatePanel.Visibility = Visibility.Visible;
+                                RebuildTimelineLayout();
+                            }
+                            else
+                            {
+                                PlacesOverviewPanel.Visibility = Visibility.Visible;
+                                BuildPlacesCardsGrid(navVer);
+                            }
+                        }
+                    });
+                }, TaskScheduler.Default);
                 break;
+            }
 
             default:
                 SectionTitle.Text = _currentSection switch
@@ -1095,6 +1428,12 @@ public partial class MainWindow : FluentWindow
                     "trash" => Strings.T("Thùng rác", "Trash"),
                     _ => Strings.T("Thư viện", "Library")
                 };
+                if (_currentSection == "locked")
+                {
+                    BtnAddFromLibrary.Content = Strings.T("Thêm từ thư viện", "Add from Library");
+                    BtnAddFromLibrary.ToolTip = Strings.T("Chọn ảnh/video đang có trong Thư viện để chuyển vào Locked Folder", "Pick existing library media to move into Locked Folder");
+                    BtnAddFromLibrary.Visibility = Visibility.Visible;
+                }
                 MediaGridPanel.Visibility = Visibility.Visible;
                 LoadMediaGrid();
                 TrashNoticeBanner.Visibility = (_currentSection == "trash" && _currentMediaItems.Count > 0)
@@ -1104,9 +1443,9 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private void LoadAlbums()
+    private void LoadAlbums(bool isLocked = false)
     {
-        var fetched = _session.Repository.GetAlbums();
+        var fetched = _session.Repository.GetAlbums(isLocked: isLocked);
         IEnumerable<Album> sorted = _albumSortMode switch
         {
             "name_asc" => fetched.OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase),
@@ -1126,6 +1465,8 @@ public partial class MainWindow : FluentWindow
             _selectedPersonId = null;
         else if (_currentSection == "places")
             _selectedPlaceKey = null;
+        else if (_currentSection == "locked_albums")
+            _selectedLockedAlbumId = null;
         else
             _selectedAlbumId = null;
         RefreshCurrentView();
@@ -1161,9 +1502,11 @@ public partial class MainWindow : FluentWindow
     private Album? _hoveredDropAlbum;
     private bool _isDraggingOverAlbumsOverview;
 
-    private bool IsAlbumsOverviewScreen => _currentSection == "albums" && !_selectedAlbumId.HasValue;
+    private bool IsAlbumsOverviewScreen =>
+        (_currentSection == "albums" && !_selectedAlbumId.HasValue)
+        || (_currentSection == "locked_albums" && !_selectedLockedAlbumId.HasValue);
 
-    private void BuildAlbumCardsGrid()
+    private void BuildAlbumCardsGrid(int navVer = -1)
     {
         AlbumsCardsWrap.Children.Clear();
         _albumCardVisuals.Clear();
@@ -1206,7 +1549,9 @@ public partial class MainWindow : FluentWindow
         });
         createStack.Children.Add(new TextBlock
         {
-            Text = Strings.T("Tạo album mới", "Create new album"),
+            Text = _currentSection == "locked_albums"
+                ? Strings.T("Tạo album locked", "Create locked album")
+                : Strings.T("Tạo album mới", "Create new album"),
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -1214,7 +1559,9 @@ public partial class MainWindow : FluentWindow
         });
         createStack.Children.Add(new TextBlock
         {
-            Text = Strings.T("Gom ảnh & video theo chủ đề", "Group photos & videos by topic"),
+            Text = _currentSection == "locked_albums"
+                ? Strings.T("Ẩn riêng khỏi Thư viện & Tìm kiếm", "Hidden from Library & Search")
+                : Strings.T("Gom ảnh & video theo chủ đề", "Group photos & videos by topic"),
             FontSize = 12,
             Opacity = 0.62,
             HorizontalAlignment = HorizontalAlignment.Center
@@ -1289,16 +1636,39 @@ public partial class MainWindow : FluentWindow
             };
 
             var coverThumb = !string.IsNullOrWhiteSpace(alb.CoverThumbnailRelativePath)
-                ? LoadCachedThumbnailBitmap(alb.CoverThumbnailRelativePath)
+                ? TryGetCachedThumbnailOnly(alb.CoverThumbnailRelativePath)
                 : null;
 
-            if (coverThumb is not null)
+            if (!string.IsNullOrWhiteSpace(alb.CoverThumbnailRelativePath))
             {
-                coverBorder.Child = new System.Windows.Controls.Image
+                var coverImg = new System.Windows.Controls.Image
                 {
                     Source = coverThumb,
                     Stretch = Stretch.UniformToFill
                 };
+                coverBorder.Child = coverImg;
+
+                if (coverThumb is null)
+                {
+                    string relCover = alb.CoverThumbnailRelativePath;
+                    int expectedNav = navVer >= 0 ? navVer : _navVersion;
+                    _ = Task.Run(() =>
+                    {
+                        var bmp = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(relCover), decodePixelHeight: 260);
+                        if (bmp is not null)
+                            _thumbCache.Set(relCover, bmp);
+                        return bmp;
+                    }).ContinueWith(t =>
+                    {
+                        if (!t.IsCompletedSuccessfully || t.Result is null || expectedNav != _navVersion)
+                            return;
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (expectedNav == _navVersion)
+                                coverImg.Source = t.Result;
+                        }, DispatcherPriority.Background);
+                    }, TaskScheduler.Default);
+                }
             }
             else
             {
@@ -1465,7 +1835,10 @@ public partial class MainWindow : FluentWindow
             {
                 if (moreBtn.IsMouseOver)
                     return;
-                _selectedAlbumId = capturedAlbum.Id;
+                if (_currentSection == "locked_albums")
+                    _selectedLockedAlbumId = capturedAlbum.Id;
+                else
+                    _selectedAlbumId = capturedAlbum.Id;
                 RefreshCurrentView();
             };
 
@@ -1578,26 +1951,48 @@ public partial class MainWindow : FluentWindow
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.Message, "LocalVault", MessageBoxButton.OK, MessageBoxImage.Warning);
+                ModernMessageDialog.ShowError(this, ex.Message);
             }
         }
     }
 
-    private void OnDeleteAlbumClick(Album album)
+    private async void OnDeleteAlbumClick(Album album)
     {
-        var confirm = MessageBox.Show(
-            Strings.T(
-                $"Bạn có chắc muốn xóa album \"{album.Name}\" không?\n\nLưu ý: Chỉ xóa album phân loại, toàn bộ {album.MediaCount} ảnh/video gốc vẫn được giữ an toàn trong Thư viện.",
-                $"Delete album \"{album.Name}\"?\n\nAll {album.MediaCount} original photos/videos will remain safe in your Library."),
-            Strings.T("Xác nhận xóa album — LocalVault", "Confirm delete album — LocalVault"),
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Question);
+        bool confirmed = ModernMessageDialog.ShowConfirm(
+            owner: this,
+            title: Strings.T("Xác nhận xóa album — LocalVault", "Confirm delete album — LocalVault"),
+            headline: Strings.T($"Bạn có chắc muốn xóa album \"{album.Name}\" không?", $"Delete album \"{album.Name}\"?"),
+            subtitle: Strings.T(
+                $"Chỉ xóa album phân loại, toàn bộ {album.MediaCount} ảnh/video gốc vẫn được giữ an toàn trong Thư viện.",
+                $"Only the album grouping is removed; all {album.MediaCount} original photos/videos remain safe in your Library."),
+            kind: ModernDialogKind.Question,
+            confirmText: Strings.T("Xóa album", "Delete album"),
+            cancelText: Strings.T("Hủy", "Cancel"));
 
-        if (confirm == MessageBoxResult.Yes)
+        if (confirmed)
         {
-            _session.Repository.DeleteAlbum(album.Id);
+            var visualEntry = _albumCardVisuals.FirstOrDefault(v => v.Album.Id == album.Id);
+            var deleteTask = Task.Run(() => _session.Repository.DeleteAlbum(album.Id));
+
+            if (visualEntry is not null && AlbumsGridPanel.Visibility == Visibility.Visible)
+            {
+                var card = visualEntry.CardBorder;
+                card.IsHitTestVisible = false;
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                card.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(300)) { EasingFunction = ease });
+                visualEntry.ScaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 0.88, TimeSpan.FromMilliseconds(300)) { EasingFunction = ease });
+                visualEntry.ScaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 0.88, TimeSpan.FromMilliseconds(300)) { EasingFunction = ease });
+                await Task.WhenAll(deleteTask, Task.Delay(305));
+            }
+            else
+            {
+                await deleteTask;
+            }
+
             if (_selectedAlbumId == album.Id)
                 _selectedAlbumId = null;
+            if (_selectedLockedAlbumId == album.Id)
+                _selectedLockedAlbumId = null;
             RefreshCurrentView();
             StatusText.Text = Strings.T($"Đã xóa album \"{album.Name}\" (ảnh gốc được giữ nguyên).", $"Deleted album \"{album.Name}\".");
         }
@@ -1608,11 +2003,16 @@ public partial class MainWindow : FluentWindow
         string section = _currentSection;
         string? query = string.IsNullOrWhiteSpace(SearchBox.Text) ? null : SearchBox.Text.Trim();
         long? albumId = _selectedAlbumId;
+        long? lockedAlbumId = _selectedLockedAlbumId;
         long? personId = _selectedPersonId;
         string? placeKey = _selectedPlaceKey;
         string petKind = _selectedPetKind;
         string docFilterMode = _selectedDocFilter;
         string quickFilter = _quickFilter;
+        int? filterYear = _filterYear;
+        string? filterCamera = _filterCamera;
+        string? filterPlace = _filterPlace;
+        bool filterFavOnly = _filterFavOnly;
         int loadVersion = Interlocked.Increment(ref _mediaLoadVersion);
 
         // Chịu tải tới 100.000+ mục, truy vấn SQLite trên luồng nền (không đơ UI khi đổi tab hay gõ tìm kiếm!)
@@ -1642,8 +2042,52 @@ public partial class MainWindow : FluentWindow
                 "albums" => albumId.HasValue
                     ? _session.Repository.QueryMedia(searchQuery: query, albumId: albumId, limit: maxItems)
                     : new List<MediaItem>(),
+                "locked_albums" => lockedAlbumId.HasValue
+                    ? _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, albumId: lockedAlbumId, limit: maxItems)
+                    : new List<MediaItem>(),
                 _ => _session.Repository.QueryMedia(searchQuery: query, limit: maxItems)
             };
+
+            // Lớp 3 — Tìm kiếm ngữ nghĩa song ngữ Việt–Anh (SigLIP 2) kết hợp mượt với Metadata + OCR!
+            if (!string.IsNullOrWhiteSpace(query)
+                && _session.SemanticSearch.HasModels
+                && !(query.Length == 4 && int.TryParse(query, out _))
+                && section is "library" or "favorites" or "recent" or "photos_only" or "videos" or "livephotos" or "locked")
+            {
+                bool lockedScope = section == "locked";
+                var semanticHits = _session.SemanticSearch.Search(query, onlyLocked: lockedScope, topK: 80, minScore: 0.085f);
+                if (semanticHits.Count > 0)
+                {
+                    var existingIds = new HashSet<long>(items.Select(m => m.Id));
+                    var semanticAdded = new List<MediaItem>();
+
+                    foreach (var hit in semanticHits)
+                    {
+                        if (existingIds.Contains(hit.MediaId))
+                            continue;
+
+                        var m = _session.Repository.GetMediaById(hit.MediaId);
+                        if (m is null || m.TrashedAtUtc.HasValue || m.IsLocked != lockedScope)
+                            continue;
+                        if (!lockedScope && m.IsArchived && section != "favorites")
+                            continue;
+                        if (section == "favorites" && !m.IsFavorite)
+                            continue;
+                        if (section == "photos_only" && m.MediaType != MediaKind.Image)
+                            continue;
+                        if (section == "videos" && m.MediaType != MediaKind.Video)
+                            continue;
+                        if (section == "livephotos" && m.MediaType != MediaKind.LivePhoto)
+                            continue;
+
+                        semanticAdded.Add(m);
+                        existingIds.Add(m.Id);
+                    }
+
+                    if (semanticAdded.Count > 0)
+                        items.AddRange(semanticAdded);
+                }
+            }
 
             if (quickFilter != "all")
             {
@@ -1656,6 +2100,18 @@ public partial class MainWindow : FluentWindow
                     _ => items
                 };
             }
+
+            if (filterFavOnly)
+                items = items.Where(m => m.IsFavorite).ToList();
+
+            if (filterYear.HasValue)
+                items = items.Where(m => (m.DateTakenUtc ?? m.ImportedAtUtc).ToLocalTime().Year == filterYear.Value).ToList();
+
+            if (!string.IsNullOrWhiteSpace(filterCamera))
+                items = items.Where(m => string.Equals(m.CameraModel, filterCamera, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            if (!string.IsNullOrWhiteSpace(filterPlace))
+                items = items.Where(m => string.Equals(m.PlaceCity, filterPlace, StringComparison.OrdinalIgnoreCase)).ToList();
 
             return items;
         }).ContinueWith(t =>
@@ -1853,6 +2309,36 @@ public partial class MainWindow : FluentWindow
                 hint = Strings.T("Tệp kéo thả vào đây vẫn được phân loại Năm/Quý bình thường và tự gắn nhãn Yêu thích (★).", "Items dropped here are organized normally and automatically starred (★).");
                 break;
 
+            case "locked_albums":
+                mainIcon = SymbolRegular.LockClosed24;
+                secondaryIcon = SymbolRegular.Book24;
+                badgeIcon = SymbolRegular.LockClosed16;
+                accent = Color.FromRgb(71, 85, 105);
+                if (!_selectedLockedAlbumId.HasValue)
+                {
+                    title = Strings.T("Chưa có album locked nào", "No locked albums yet");
+                    subtitle = Strings.T(
+                        "Tạo album riêng tư để phân loại ảnh/video bí mật — giao diện giống Album nhưng toàn bộ ảnh đều bị ẩn hoàn toàn khỏi Thư viện chính, Album thường và Tìm kiếm.",
+                        "Create private albums to organize sensitive media — looks like Albums, hidden strictly like Locked Folder.");
+                    primaryButtonText = Strings.T("Tạo album locked", "Create locked album");
+                    primaryButtonIcon = SymbolRegular.Add20;
+                }
+                else
+                {
+                    var selectedLockedAlb = _albums.FirstOrDefault(a => a.Id == _selectedLockedAlbumId);
+                    string albName = selectedLockedAlb?.Name ?? "Album Locked";
+                    title = Strings.T($"Album locked \"{albName}\" chưa có mục nào", $"Locked album \"{albName}\" is empty");
+                    subtitle = Strings.T(
+                        "Chọn ảnh/video có sẵn trong ứng dụng hoặc kéo thả tệp, thư mục, .zip, .rar trực tiếp vào đây — ảnh sẽ chỉ hiển thị trong vùng Locked.",
+                        "Pick existing media or drag & drop files, folders, .zip, or .rar directly here — items remain hidden outside Locked.");
+                    primaryButtonText = Strings.T("Thêm từ thư viện", "Add from Library");
+                    primaryButtonIcon = SymbolRegular.LockClosed20;
+                    hint = Strings.T(
+                        $"Hoặc kéo thả ảnh, video, thư mục, .zip, .rar trực tiếp vào đây để ẩn vào album \"{albName}\".",
+                        $"Or drag & drop media, folders, .zip, or .rar directly here into \"{albName}\".");
+                }
+                break;
+
             case "locked":
                 mainIcon = SymbolRegular.LockClosed24;
                 secondaryIcon = SymbolRegular.Shield24;
@@ -1898,8 +2384,8 @@ public partial class MainWindow : FluentWindow
                     _ => Strings.T("Thư viện chưa có ảnh hoặc video", "Your library is empty")
                 };
                 subtitle = Strings.T(
-                    "Nhập ảnh, video từ thư mục máy tính, điện thoại hoặc gói Google Takeout (.zip) vào kho lưu trữ di động trên ổ cứng.",
-                    "Import photos and videos from your PC, phone, or Google Takeout (.zip) into your portable vault.");
+                    "Nhập ảnh, video từ thư mục máy tính, điện thoại hoặc gói Google Takeout (.zip) vào kho lưu trữ trên ổ cứng.",
+                    "Import photos and videos from your PC, phone, or Google Takeout (.zip) into your vault.");
                 primaryButtonText = Strings.T("Import Thư mục", "Import Folder");
                 primaryButtonIcon = SymbolRegular.FolderOpen20;
                 break;
@@ -1986,6 +2472,15 @@ public partial class MainWindow : FluentWindow
         if (_currentSection == "locked")
             return new ImportTargetContext(MarkAsLocked: true);
 
+        if (_currentSection == "locked_albums" && _selectedLockedAlbumId.HasValue)
+        {
+            var alb = _albums.FirstOrDefault(a => a.Id == _selectedLockedAlbumId.Value);
+            return new ImportTargetContext(
+                TargetAlbumId: _selectedLockedAlbumId.Value,
+                TargetAlbumName: alb?.Name ?? "Album Locked",
+                MarkAsLocked: true);
+        }
+
         if (_currentSection == "favorites")
             return new ImportTargetContext(MarkAsFavorite: true);
 
@@ -2001,15 +2496,31 @@ public partial class MainWindow : FluentWindow
         return null;
     }
 
+    private void OnAddFromLibraryClick(object sender, RoutedEventArgs e)
+    {
+        if (_currentSection == "locked")
+            OpenInAppPickerForLockedFolder();
+        else if (_currentSection == "locked_albums" && _selectedLockedAlbumId.HasValue)
+            OpenInAppPickerForCurrentLockedAlbum();
+        else if (_currentSection == "albums" && _selectedAlbumId.HasValue)
+            OpenInAppPickerForCurrentAlbum();
+    }
+
     private void OnEmptyStatePrimaryClick(object sender, RoutedEventArgs e)
     {
         switch (_currentSection)
         {
             case "albums" when _selectedAlbumId.HasValue:
+                OpenInAppPickerForCurrentAlbum();
+                break;
+            case "locked_albums" when _selectedLockedAlbumId.HasValue:
+                OpenInAppPickerForCurrentLockedAlbum();
+                break;
             case "locked":
-                ImportFilesIntoCurrentContext();
+                OpenInAppPickerForLockedFolder();
                 break;
             case "albums":
+            case "locked_albums":
                 OnCreateAlbumClick(sender, e);
                 break;
             case "people":
@@ -2023,6 +2534,132 @@ public partial class MainWindow : FluentWindow
             default:
                 OnImportFolderClick(sender, e);
                 break;
+        }
+    }
+
+    private void OpenInAppPickerForLockedFolder()
+    {
+        var libraryItems = _session.Repository.QueryMedia(limit: 100_000);
+        if (libraryItems.Count == 0)
+        {
+            StatusText.Text = Strings.T("Thư viện hiện chưa có ảnh/video nào để chuyển vào Locked Folder.", "Library has no media to move into Locked Folder.");
+            return;
+        }
+
+        var dlg = new PickLibraryMediaDialog(
+            title: Strings.T("Thêm ảnh/video vào Locked Folder", "Add media to Locked Folder"),
+            subtitle: Strings.T("Chọn ảnh/video đang có trong Thư viện để ẩn riêng vào Locked Folder (không sao chép file)", "Pick existing library items to move into Locked Folder"),
+            confirmLabelFormat: Strings.T("Chuyển vào Locked ({0})", "Move to Locked ({0})"),
+            iconSymbol: SymbolRegular.LockClosed20,
+            libraryItems: libraryItems,
+            thumbLoader: LoadCachedThumbnailBitmap)
+        {
+            Owner = this
+        };
+
+        if (dlg.ShowDialog() == true && dlg.SelectedMediaIds.Count > 0)
+        {
+            foreach (long id in dlg.SelectedMediaIds)
+                _session.Repository.SetLocked(id, true);
+
+            RefreshCurrentView();
+            StatusText.Text = Strings.T(
+                $"Đã chuyển {dlg.SelectedMediaIds.Count} mục từ Thư viện vào Locked Folder.",
+                $"Moved {dlg.SelectedMediaIds.Count} item(s) to Locked Folder.");
+        }
+    }
+
+    private void OpenInAppPickerForCurrentAlbum()
+    {
+        if (!_selectedAlbumId.HasValue) return;
+        var alb = _albums.FirstOrDefault(a => a.Id == _selectedAlbumId.Value);
+        string albName = alb?.Name ?? "Album";
+
+        var existingInAlbum = _session.Repository.QueryMedia(albumId: _selectedAlbumId.Value, limit: 100_000)
+            .Select(m => m.Id)
+            .ToHashSet();
+        var candidates = _session.Repository.QueryMedia(limit: 100_000)
+            .Where(m => !existingInAlbum.Contains(m.Id))
+            .ToList();
+
+        if (candidates.Count == 0)
+        {
+            StatusText.Text = Strings.T($"Không còn ảnh/video mới nào trong Thư viện để thêm vào \"{albName}\".", $"No remaining items in Library to add to \"{albName}\".");
+            return;
+        }
+
+        var dlg = new PickLibraryMediaDialog(
+            title: Strings.T($"Thêm ảnh/video vào album \"{albName}\"", $"Add media to \"{albName}\""),
+            subtitle: Strings.T("Chọn ảnh/video đang có trong Thư viện để gắn vào album (không tạo bản sao tốn dung lượng)", "Pick existing library items to link into this album"),
+            confirmLabelFormat: Strings.T("Thêm vào album ({0})", "Add to album ({0})"),
+            iconSymbol: SymbolRegular.ImageAdd20,
+            libraryItems: candidates,
+            thumbLoader: LoadCachedThumbnailBitmap)
+        {
+            Owner = this
+        };
+
+        if (dlg.ShowDialog() == true && dlg.SelectedMediaIds.Count > 0)
+        {
+            foreach (long id in dlg.SelectedMediaIds)
+                _session.Repository.AddMediaToAlbum(_selectedAlbumId.Value, id);
+
+            RefreshCurrentView();
+            StatusText.Text = Strings.T(
+                $"Đã thêm {dlg.SelectedMediaIds.Count} mục từ Thư viện vào album \"{albName}\".",
+                $"Added {dlg.SelectedMediaIds.Count} item(s) to \"{albName}\".");
+        }
+    }
+
+    private void OpenInAppPickerForCurrentLockedAlbum()
+    {
+        if (!_selectedLockedAlbumId.HasValue) return;
+        var alb = _albums.FirstOrDefault(a => a.Id == _selectedLockedAlbumId.Value);
+        string albName = alb?.Name ?? "Album Locked";
+
+        var existingInAlbum = _session.Repository.QueryMedia(onlyLocked: true, albumId: _selectedLockedAlbumId.Value, limit: 100_000)
+            .Select(m => m.Id)
+            .ToHashSet();
+
+        // Cho phép chọn cả ảnh đã ở trong Locked Folder lẫn ảnh trong Thư viện chính (tự động ẩn vào Locked)
+        var lockedCandidates = _session.Repository.QueryMedia(onlyLocked: true, limit: 100_000)
+            .Where(m => !existingInAlbum.Contains(m.Id));
+        var publicCandidates = _session.Repository.QueryMedia(limit: 100_000)
+            .Where(m => !existingInAlbum.Contains(m.Id));
+        var candidates = lockedCandidates.Concat(publicCandidates)
+            .GroupBy(m => m.Id)
+            .Select(g => g.First())
+            .ToList();
+
+        if (candidates.Count == 0)
+        {
+            StatusText.Text = Strings.T($"Không còn ảnh/video phù hợp để thêm vào album locked \"{albName}\".", $"No remaining items to add to locked album \"{albName}\".");
+            return;
+        }
+
+        var dlg = new PickLibraryMediaDialog(
+            title: Strings.T($"Thêm ảnh/video vào album locked \"{albName}\"", $"Add media to locked album \"{albName}\""),
+            subtitle: Strings.T("Chọn từ Locked Folder hoặc Thư viện — ảnh được ẩn hoàn toàn khỏi bên ngoài (không sao chép file)", "Pick from Locked Folder or Library — items stay hidden outside Locked"),
+            confirmLabelFormat: Strings.T("Ẩn vào album ({0})", "Hide in album ({0})"),
+            iconSymbol: SymbolRegular.LockClosed20,
+            libraryItems: candidates,
+            thumbLoader: LoadCachedThumbnailBitmap)
+        {
+            Owner = this
+        };
+
+        if (dlg.ShowDialog() == true && dlg.SelectedMediaIds.Count > 0)
+        {
+            foreach (long id in dlg.SelectedMediaIds)
+            {
+                _session.Repository.SetLocked(id, true);
+                _session.Repository.AddMediaToAlbum(_selectedLockedAlbumId.Value, id);
+            }
+
+            RefreshCurrentView();
+            StatusText.Text = Strings.T(
+                $"Đã ẩn và thêm {dlg.SelectedMediaIds.Count} mục vào album locked \"{albName}\".",
+                $"Locked and added {dlg.SelectedMediaIds.Count} item(s) to \"{albName}\".");
         }
     }
 
@@ -2056,12 +2693,19 @@ public partial class MainWindow : FluentWindow
     private void OnCreateAlbumClick(object sender, RoutedEventArgs e)
     {
         TopCreatePopup.IsOpen = false;
+        bool createLocked = _currentSection == "locked_albums";
 
-        var existingAlbums = _session.Repository.GetAlbums();
+        var existingAlbums = _session.Repository.GetAlbums(isLocked: createLocked);
         var dlg = new ModernAlbumDialog(
-            title: Strings.T("Tạo album mới", "Create new album"),
-            prompt: Strings.T("Nhập tên album mới hoặc chọn nhanh gợi ý bên dưới:", "Enter a new album name or pick a suggestion:"),
-            confirmButtonText: Strings.T("Tạo album", "Create"),
+            title: createLocked
+                ? Strings.T("Tạo album locked mới", "Create new locked album")
+                : Strings.T("Tạo album mới", "Create new album"),
+            prompt: createLocked
+                ? Strings.T("Nhập tên album riêng tư (toàn bộ ảnh sẽ ẩn khỏi Thư viện & Tìm kiếm):", "Enter a private album name (all media stays hidden):")
+                : Strings.T("Nhập tên album mới hoặc chọn nhanh gợi ý bên dưới:", "Enter a new album name or pick a suggestion:"),
+            confirmButtonText: createLocked
+                ? Strings.T("Tạo album locked", "Create locked album")
+                : Strings.T("Tạo album", "Create"),
             existingAlbums: existingAlbums,
             disallowDuplicate: true)
         {
@@ -2073,15 +2717,25 @@ public partial class MainWindow : FluentWindow
             try
             {
                 string name = dlg.AlbumName;
-                _session.Repository.CreateAlbumStrict(name);
-                _currentSection = "albums";
-                _selectedAlbumId = null;
+                _session.Repository.CreateAlbumStrict(name, isLocked: createLocked);
+                if (createLocked)
+                {
+                    _currentSection = "locked_albums";
+                    _selectedLockedAlbumId = null;
+                }
+                else
+                {
+                    _currentSection = "albums";
+                    _selectedAlbumId = null;
+                }
                 RefreshCurrentView();
-                StatusText.Text = Strings.T($"Đã tạo album \"{name}\".", $"Created album \"{name}\".");
+                StatusText.Text = createLocked
+                    ? Strings.T($"Đã tạo album locked \"{name}\".", $"Created locked album \"{name}\".")
+                    : Strings.T($"Đã tạo album \"{name}\".", $"Created album \"{name}\".");
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.Message, "LocalVault", MessageBoxButton.OK, MessageBoxImage.Warning);
+                ModernMessageDialog.ShowError(this, ex.Message);
             }
         }
     }
@@ -2122,6 +2776,9 @@ public partial class MainWindow : FluentWindow
 
     private void TimelineTile_Loaded(object sender, RoutedEventArgs e)
     {
+        if (sender is Border tileBorder)
+            ResetTileVisualTransform(tileBorder);
+
         if (sender is not FrameworkElement fe || fe.DataContext is not TimelineTileViewModel tile)
             return;
 
@@ -2191,9 +2848,262 @@ public partial class MainWindow : FluentWindow
 
     private void TimelineTile_Unloaded(object sender, RoutedEventArgs e)
     {
+        if (sender is Border tileBorder)
+            ResetTileVisualTransform(tileBorder);
+
         if (sender is FrameworkElement fe && fe.DataContext is TimelineTileViewModel tile)
         {
             tile.ReleaseThumbnail();
+        }
+    }
+
+    // --- Smooth Viewport-Only Dissolve + FLIP Slide Animation Engine ---
+
+    private static (ScaleTransform Scale, TranslateTransform Translate) EnsureTileTransforms(Border tileBorder)
+    {
+        if (tileBorder.RenderTransform is TransformGroup tg &&
+            tg.Children.Count >= 2 &&
+            tg.Children[0] is ScaleTransform sc &&
+            tg.Children[1] is TranslateTransform tr &&
+            !sc.IsFrozen && !tr.IsFrozen)
+        {
+            return (sc, tr);
+        }
+
+        var scale = new ScaleTransform(1.0, 1.0);
+        var translate = new TranslateTransform(0.0, 0.0);
+        var group = new TransformGroup();
+        group.Children.Add(scale);
+        group.Children.Add(translate);
+        tileBorder.RenderTransformOrigin = new Point(0.5, 0.5);
+        tileBorder.RenderTransform = group;
+        return (scale, translate);
+    }
+
+    private static void ResetTileVisualTransform(Border tileBorder)
+    {
+        tileBorder.BeginAnimation(OpacityProperty, null);
+        tileBorder.Opacity = 1.0;
+        tileBorder.IsHitTestVisible = true;
+
+        if (tileBorder.RenderTransform is TransformGroup tg &&
+            tg.Children.Count >= 2 &&
+            tg.Children[0] is ScaleTransform sc &&
+            tg.Children[1] is TranslateTransform tr &&
+            !sc.IsFrozen && !tr.IsFrozen)
+        {
+            sc.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            sc.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            sc.ScaleX = 1.0;
+            sc.ScaleY = 1.0;
+
+            tr.BeginAnimation(TranslateTransform.XProperty, null);
+            tr.BeginAnimation(TranslateTransform.YProperty, null);
+            tr.X = 0.0;
+            tr.Y = 0.0;
+        }
+    }
+
+    private List<(Border Border, TimelineTileViewModel Tile, Point Position)> CollectViewportTimelineTiles()
+    {
+        var result = new List<(Border, TimelineTileViewModel, Point)>();
+        if (MediaGridPanel.Visibility != Visibility.Visible || TimelineListBox.ActualHeight <= 1)
+            return result;
+
+        double viewportH = TimelineListBox.ActualHeight;
+        const double bufferPx = 60.0;
+
+        void Walk(DependencyObject parent)
+        {
+            int count = VisualTreeHelper.GetChildrenCount(parent);
+            for (int i = 0; i < count; i++)
+            {
+                var child = VisualTreeHelper.GetChild(parent, i);
+                if (child is Border b && b.Name == "TileOuterBorder" && b.DataContext is TimelineTileViewModel tile)
+                {
+                    if (b.IsVisible && b.ActualWidth > 1 && b.ActualHeight > 1)
+                    {
+                        try
+                        {
+                            Point pos = b.TranslatePoint(new Point(0, 0), TimelineListBox);
+                            if (pos.Y + b.ActualHeight >= -bufferPx && pos.Y <= viewportH + bufferPx)
+                            {
+                                result.Add((b, tile, pos));
+                            }
+                        }
+                        catch { }
+                    }
+                    continue; // Không cần duyệt sâu vào trong nội dung của ô ảnh
+                }
+                Walk(child);
+            }
+        }
+
+        Walk(TimelineListBox);
+        return result;
+    }
+
+    private void UpdateTimelineHeaderStatsInPlace()
+    {
+        SectionCountLabel.Text = Strings.T($"{_currentMediaItems.Count:N0} mục", $"{_currentMediaItems.Count:N0} items");
+        bool showBreakdown = _currentSection is not ("photos_only" or "videos" or "livephotos") && _currentMediaItems.Count > 0;
+        SectionBreakdownPanel.Visibility = showBreakdown ? Visibility.Visible : Visibility.Collapsed;
+        if (showBreakdown)
+        {
+            int imgCount = _currentMediaItems.Count(m => m.MediaType == MediaKind.Image);
+            int liveCount = _currentMediaItems.Count(m => m.MediaType == MediaKind.LivePhoto);
+            int vidCount = _currentMediaItems.Count(m => m.MediaType == MediaKind.Video);
+
+            CountPhotosText.Text = Strings.T($"{imgCount:N0} ảnh", $"{imgCount:N0} photos");
+            CountLiveText.Text = $"{liveCount:N0} Live Photos";
+            CountVideosText.Text = Strings.T($"{vidCount:N0} video", $"{vidCount:N0} videos");
+        }
+
+        if (_currentSection == "trash")
+        {
+            TrashNoticeBanner.Visibility = _currentMediaItems.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        ConfigureEmptyStatePanel();
+        EmptyStatePanel.Visibility = _currentMediaItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>
+    /// Hiệu ứng xóa / khóa / lưu trữ / khôi phục / gỡ khỏi nhóm mượt mà không giật cục:
+    /// - Chỉ animate các ô ảnh đang hiển thị trong vùng nhìn (viewport)
+    /// - Pha 1 (~210ms): làm mờ dần & thu nhỏ nhẹ các ô bị gỡ song song với thao tác SQLite ở nền
+    /// - Pha 2 (~260ms): cập nhật lưới tại chỗ (giữ nguyên vị trí cuộn) và trượt mượt (FLIP) các ô còn lại vào vị trí mới
+    /// </summary>
+    private async Task AnimateRemoveFromCurrentTimelineAsync(
+        IReadOnlyList<MediaItem> itemsToRemove,
+        Func<Task> mutationWorkAsync,
+        string completedStatusText,
+        bool refreshDuplicateBadge = false,
+        bool refreshDriveCard = false)
+    {
+        if (itemsToRemove.Count == 0 || _isAnimatingGridRemoval)
+            return;
+
+        _isAnimatingGridRemoval = true;
+        try
+        {
+            var removeIds = new HashSet<long>(itemsToRemove.Select(m => m.Id));
+            var scrollViewer = FindDescendantScrollViewer(TimelineListBox);
+            double savedOffset = scrollViewer?.VerticalOffset ?? 0.0;
+
+            // 1. Chụp vị trí các ô ĐANG HIỂN THỊ trong khung nhìn (bỏ qua hoàn toàn các ảnh nằm ngoài màn hình)
+            var visibleBefore = CollectViewportTimelineTiles();
+            var exitingBorders = new List<Border>();
+            var beforePositions = new Dictionary<long, Point>();
+
+            foreach (var (border, tile, pos) in visibleBefore)
+            {
+                if (removeIds.Contains(tile.Item.Id))
+                    exitingBorders.Add(border);
+                else
+                    beforePositions[tile.Item.Id] = pos;
+            }
+
+            // Bỏ trạng thái chọn ngay để thanh công cụ rút gọn tức thì
+            ClearSelection();
+
+            // 2. Chạy cập nhật DB ở luồng nền SONG SONG với hiệu ứng mờ dần của các ô đang hiển thị
+            Task dbTask = Task.Run(mutationWorkAsync);
+
+            if (exitingBorders.Count > 0)
+            {
+                var fadeEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+                var fadeDur = TimeSpan.FromMilliseconds(340);
+
+                foreach (var b in exitingBorders)
+                {
+                    b.IsHitTestVisible = false;
+                    var (scale, translate) = EnsureTileTransforms(b);
+
+                    b.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, 0.0, fadeDur) { EasingFunction = fadeEase });
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 0.85, fadeDur) { EasingFunction = fadeEase });
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 0.85, fadeDur) { EasingFunction = fadeEase });
+                    translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, 8.0, fadeDur) { EasingFunction = fadeEase });
+                }
+
+                await Task.WhenAll(dbTask, Task.Delay(345));
+            }
+            else
+            {
+                await dbTask;
+            }
+
+            // 3. Cập nhật dữ liệu lưới NGAY TẠI CHỖ (không xóa trắng/nạp lại toàn trang!)
+            _currentMediaItems.RemoveAll(m => removeIds.Contains(m.Id));
+            UpdateTimelineHeaderStatsInPlace();
+
+            // Dọn sạch animation cũ trên mọi ô trước khi xây dựng lại layout (tránh kẹt trên container tái chế)
+            foreach (var (b, _, _) in visibleBefore)
+                ResetTileVisualTransform(b);
+
+            RebuildTimelineLayout();
+
+            if (scrollViewer is not null && savedOffset > 0)
+                scrollViewer.ScrollToVerticalOffset(savedOffset);
+
+            TimelineListBox.UpdateLayout();
+
+            // 4. Pha 2 — FLIP Slide mượt mà chỉ cho các ô đang nằm trước mắt người dùng
+            if (beforePositions.Count > 0 && _currentMediaItems.Count > 0)
+            {
+                var visibleAfter = CollectViewportTimelineTiles();
+                var slideEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+                var slideDur = TimeSpan.FromMilliseconds(420);
+                var enterDur = TimeSpan.FromMilliseconds(360);
+
+                foreach (var (border, tile, afterPos) in visibleAfter)
+                {
+                    ResetTileVisualTransform(border);
+                    var (_, translate) = EnsureTileTransforms(border);
+
+                    if (beforePositions.TryGetValue(tile.Item.Id, out var beforePos))
+                    {
+                        double dx = beforePos.X - afterPos.X;
+                        double dy = beforePos.Y - afterPos.Y;
+
+                        if (Math.Abs(dx) > 1.5 || Math.Abs(dy) > 1.5)
+                        {
+                            // Giữ khoảng trượt tối đa hợp lý để mượt tự nhiên nếu người dùng xóa nguyên nhiều hàng
+                            dx = Math.Clamp(dx, -900, 900);
+                            dy = Math.Clamp(dy, -420, 420);
+
+                            if (Math.Abs(dx) > 1.5)
+                            {
+                                translate.BeginAnimation(TranslateTransform.XProperty,
+                                    new DoubleAnimation(dx, 0.0, slideDur) { EasingFunction = slideEase, FillBehavior = FillBehavior.Stop });
+                            }
+                            if (Math.Abs(dy) > 1.5)
+                            {
+                                translate.BeginAnimation(TranslateTransform.YProperty,
+                                    new DoubleAnimation(dy, 0.0, slideDur) { EasingFunction = slideEase, FillBehavior = FillBehavior.Stop });
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // Ảnh mới trượt từ phía dưới lên lấp chỗ trống -> mờ hiện lên nhẹ nhàng
+                        border.BeginAnimation(OpacityProperty,
+                            new DoubleAnimation(0.0, 1.0, enterDur) { EasingFunction = slideEase, FillBehavior = FillBehavior.Stop });
+                        translate.BeginAnimation(TranslateTransform.YProperty,
+                            new DoubleAnimation(22.0, 0.0, enterDur) { EasingFunction = slideEase, FillBehavior = FillBehavior.Stop });
+                    }
+                }
+            }
+
+            StatusText.Text = completedStatusText;
+            if (refreshDuplicateBadge)
+                UpdateDuplicateBadge();
+            if (refreshDriveCard)
+                UpdateSidebarDriveCard(force: true);
+        }
+        finally
+        {
+            _isAnimatingGridRemoval = false;
         }
     }
 
@@ -2362,17 +3272,32 @@ public partial class MainWindow : FluentWindow
             }
 
             bool inTrash = _currentSection == "trash";
+            bool inLocked = _currentSection is "locked" or "locked_albums";
+
+            // Trong Thùng rác chỉ để lại đúng 3 nút: Tải xuống, Khôi phục, Xóa vĩnh viễn
+            // Trong Locked Folder chỉ để lại đúng 3 nút: Tải xuống, Mở khóa, Xóa
+            BtnBulkAddAlbum.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
+            BtnBulkFav.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
+            BtnBulkArchive.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
+            BtnBulkLock.Visibility = inTrash ? Visibility.Collapsed : Visibility.Visible;
+            BtnBulkDeletePermanent.Visibility = inTrash ? Visibility.Visible : Visibility.Collapsed;
+            if (inTrash || inLocked)
+                BtnBulkAiDismiss.Visibility = Visibility.Collapsed;
+
             BtnBulkTrash.Content = inTrash ? Strings.T("Khôi phục", "Restore") : Strings.T("Xóa", "Delete");
             BtnBulkTrash.Icon = new SymbolIcon(inTrash ? SymbolRegular.ArrowUndo20 : SymbolRegular.Delete20);
             BtnBulkTrash.Foreground = new SolidColorBrush(inTrash ? Color.FromRgb(21, 128, 61) : Color.FromRgb(220, 38, 38));
             BtnBulkTrash.Background = new SolidColorBrush(inTrash ? Color.FromRgb(240, 253, 244) : Color.FromRgb(254, 242, 242));
             BtnBulkTrash.BorderBrush = new SolidColorBrush(inTrash ? Color.FromRgb(187, 247, 208) : Color.FromRgb(254, 202, 202));
+            BtnBulkTrash.ToolTip = inTrash
+                ? Strings.T("Khôi phục các mục đã chọn về Thư viện", "Restore selected items to Library")
+                : Strings.T("Chuyển vào Thùng rác (Delete)", "Move to Trash (Delete)");
 
             BtnBulkArchive.Content = _currentSection == "archive"
                 ? Strings.T("Bỏ lưu trữ", "Unarchive")
                 : Strings.T("Lưu trữ", "Archive");
 
-            BtnBulkLock.Content = _currentSection == "locked"
+            BtnBulkLock.Content = _currentSection is "locked" or "locked_albums"
                 ? Strings.T("Mở khóa", "Unlock")
                 : Strings.T("Khóa", "Lock");
 
@@ -2471,82 +3396,138 @@ public partial class MainWindow : FluentWindow
             ? Strings.T($"Đã tải xuống thành công {copied} tệp gốc vào {targetFolder}.", $"Exported {copied} files to {targetFolder}.")
             : Strings.T($"Đã tải xuống {copied} tệp ({failed} lỗi).", $"Exported {copied} files ({failed} failed).");
 
-        MessageBox.Show(
-            Strings.T(
-                $"Đã tải thành công {copied}/{selected.Count} tệp nguyên bản về:\n{targetFolder}",
-                $"Successfully exported {copied}/{selected.Count} original files to:\n{targetFolder}"),
-            "Tải xuống — LocalVault",
-            MessageBoxButton.OK,
-            failed == 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        ModernMessageDialog.ShowInfo(
+            owner: this,
+            title: Strings.T("Tải xuống — LocalVault", "Export — LocalVault"),
+            headline: Strings.T(
+                $"Đã tải thành công {copied}/{selected.Count} tệp nguyên bản!",
+                $"Successfully exported {copied}/{selected.Count} original file(s)!"),
+            bullets: new[]
+            {
+                new ModernDialogBullet(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), targetFolder)
+            },
+            kind: failed == 0 ? ModernDialogKind.Success : ModernDialogKind.Warning,
+            okText: Strings.T("Đóng", "Close"));
     }
 
-    private void OnBulkFavoriteClick(object sender, RoutedEventArgs e)
+    private async void OnBulkFavoriteClick(object sender, RoutedEventArgs e)
     {
         var selected = GetSelectedMediaItems();
         if (selected.Count == 0) return;
 
         bool targetFav = !selected.All(m => m.IsFavorite);
-        foreach (var item in selected)
-            _session.Repository.SetFavorite(item.Id, targetFav);
-
-        ClearSelection();
-        RefreshCurrentView();
-        StatusText.Text = targetFav
+        string statusMsg = targetFav
             ? Strings.T($"Đã đánh dấu yêu thích {selected.Count} mục.", $"Marked {selected.Count} items as favorite.")
             : Strings.T($"Đã bỏ yêu thích {selected.Count} mục.", $"Removed {selected.Count} items from favorites.");
+
+        // Nếu đang ở tab Yêu thích và bấm bỏ yêu thích -> làm mờ & trượt mượt khỏi danh sách
+        if (_currentSection == "favorites" && !targetFav)
+        {
+            await AnimateRemoveFromCurrentTimelineAsync(
+                selected,
+                () =>
+                {
+                    foreach (var item in selected)
+                        _session.Repository.SetFavorite(item.Id, false);
+                    return Task.CompletedTask;
+                },
+                statusMsg);
+            return;
+        }
+
+        // Ở các màn khác: cập nhật trực tiếp biểu tượng ★ tại chỗ, không giật lưới!
+        var selectedIds = new HashSet<long>(selected.Select(m => m.Id));
+        foreach (var item in selected)
+            item.IsFavorite = targetFav;
+
+        foreach (var row in _timelineRows)
+        {
+            foreach (var tile in row.Tiles)
+            {
+                if (selectedIds.Contains(tile.Item.Id))
+                    tile.NotifyFavoriteChanged();
+            }
+        }
+
+        ClearSelection();
+        StatusText.Text = statusMsg;
+        _ = Task.Run(() =>
+        {
+            foreach (var item in selected)
+                _session.Repository.SetFavorite(item.Id, targetFav);
+        });
     }
 
-    private void OnBulkArchiveClick(object sender, RoutedEventArgs e)
+    private async void OnBulkArchiveClick(object sender, RoutedEventArgs e)
     {
         var selected = GetSelectedMediaItems();
         if (selected.Count == 0) return;
 
         bool targetArchive = _currentSection != "archive";
-        foreach (var item in selected)
-            _session.Repository.SetArchived(item.Id, targetArchive);
-
-        ClearSelection();
-        RefreshCurrentView();
-        StatusText.Text = targetArchive
+        string statusMsg = targetArchive
             ? Strings.T($"Đã lưu trữ {selected.Count} mục.", $"Archived {selected.Count} items.")
             : Strings.T($"Đã bỏ lưu trữ {selected.Count} mục.", $"Unarchived {selected.Count} items.");
+
+        await AnimateRemoveFromCurrentTimelineAsync(
+            selected,
+            () =>
+            {
+                foreach (var item in selected)
+                    _session.Repository.SetArchived(item.Id, targetArchive);
+                return Task.CompletedTask;
+            },
+            statusMsg);
     }
 
-    private void OnBulkLockClick(object sender, RoutedEventArgs e)
+    private async void OnBulkLockClick(object sender, RoutedEventArgs e)
     {
         var selected = GetSelectedMediaItems();
         if (selected.Count == 0) return;
 
-        bool targetLock = _currentSection != "locked";
-        foreach (var item in selected)
-            _session.Repository.SetLocked(item.Id, targetLock);
-
-        ClearSelection();
-        RefreshCurrentView();
-        StatusText.Text = targetLock
+        bool targetLock = _currentSection is not ("locked" or "locked_albums");
+        string statusMsg = targetLock
             ? Strings.T($"Đã chuyển {selected.Count} mục vào Locked Folder.", $"Moved {selected.Count} items to Locked Folder.")
             : Strings.T($"Đã đưa {selected.Count} mục ra khỏi Locked Folder.", $"Removed {selected.Count} items from Locked Folder.");
+
+        await AnimateRemoveFromCurrentTimelineAsync(
+            selected,
+            () =>
+            {
+                foreach (var item in selected)
+                    _session.Repository.SetLocked(item.Id, targetLock);
+                _session.SemanticSearch.InvalidateCache();
+                return Task.CompletedTask;
+            },
+            statusMsg,
+            refreshDuplicateBadge: true);
     }
 
-    private void OnBulkTrashClick(object sender, RoutedEventArgs e)
+    private async void OnBulkTrashClick(object sender, RoutedEventArgs e)
     {
         var selected = GetSelectedMediaItems();
         if (selected.Count == 0) return;
 
         bool restore = _currentSection == "trash";
-        foreach (var item in selected)
-        {
-            if (restore)
-                _session.Repository.RestoreFromTrash(item.Id);
-            else
-                _session.Repository.MoveToTrash(item.Id);
-        }
-
-        ClearSelection();
-        RefreshCurrentView();
-        StatusText.Text = restore
+        string statusMsg = restore
             ? Strings.T($"Đã khôi phục {selected.Count} mục khỏi Thùng rác.", $"Restored {selected.Count} items from Trash.")
             : Strings.T($"Đã chuyển {selected.Count} mục vào Thùng rác.", $"Moved {selected.Count} items to Trash.");
+
+        await AnimateRemoveFromCurrentTimelineAsync(
+            selected,
+            () =>
+            {
+                foreach (var item in selected)
+                {
+                    if (restore)
+                        _session.Repository.RestoreFromTrash(item.Id);
+                    else
+                        _session.Repository.MoveToTrash(item.Id);
+                }
+                _session.SemanticSearch.InvalidateCache();
+                return Task.CompletedTask;
+            },
+            statusMsg,
+            refreshDuplicateBadge: true);
     }
 
     // --- Google Photos Timeline Scrubber (Year Markers + Floating Month/Year Pill) ---
@@ -2802,26 +3783,121 @@ public partial class MainWindow : FluentWindow
         return loaded;
     }
 
-    private void LoadDuplicates()
+    private void LoadDuplicates(int navVer = -1)
     {
-        var pending = _session.Repository.GetPendingDuplicates();
-        _allDuplicateRows = pending
-            .Select(d =>
-            {
-                BitmapImage? thumb = LoadCachedThumbnailBitmap(d.ExistingMedia?.ThumbnailRelativePath);
-                return new DuplicateRowViewModel(d, thumb);
-            })
-            .ToList();
+        int expectedNav = navVer >= 0 ? navVer : _navVersion;
+        _ = Task.Run(() => _session.Repository.GetPendingDuplicates()).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully || expectedNav != _navVersion)
+                return;
 
-        SectionCountLabel.Text = Strings.T($"{pending.Count} cặp chờ xác nhận", $"{pending.Count} pending");
-        DupListTitleText.Text = Strings.T($"Danh sách tệp trùng lặp ({pending.Count})", $"Duplicate files ({pending.Count})");
-        ApplyDuplicateListFilterAndSort();
+            var pending = t.Result;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (expectedNav != _navVersion || _currentSection != "duplicates")
+                    return;
+
+                _allDuplicateRows = pending
+                    .Select(d =>
+                    {
+                        BitmapImage? thumb = TryGetCachedThumbnailOnly(d.ExistingMedia?.ThumbnailRelativePath);
+                        return new DuplicateRowViewModel(d, thumb);
+                    })
+                    .ToList();
+
+                SectionCountLabel.Text = Strings.T($"{pending.Count} cặp chờ xác nhận", $"{pending.Count} pending");
+                DupListTitleText.Text = Strings.T($"Danh sách tệp trùng lặp ({pending.Count})", $"Duplicate files ({pending.Count})");
+                ApplyDuplicateListFilterAndSort();
+            });
+        }, TaskScheduler.Default);
+    }
+
+    private void DupRowCard_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.DataContext is not DuplicateRowViewModel row)
+            return;
+
+        if (!row.TryMarkThumbRequested())
+            return;
+
+        string? relPath = row.Candidate.ExistingMedia?.ThumbnailRelativePath;
+        if (string.IsNullOrWhiteSpace(relPath))
+            return;
+
+        if (_thumbCache.TryGet(relPath, out var cached) && cached is not null)
+        {
+            row.Thumbnail = cached;
+            return;
+        }
+
+        int expectedNav = _navVersion;
+        string fullPath = _session.Paths.ToFullPath(relPath);
+        _ = Task.Run(async () =>
+        {
+            if (expectedNav != _navVersion)
+                return;
+
+            await _thumbLoadConcurrency.WaitAsync();
+            try
+            {
+                if (expectedNav != _navVersion)
+                    return;
+
+                var bmp = LoadThumbnailFromDiskFast(fullPath, decodePixelHeight: 120);
+                if (bmp is not null)
+                {
+                    _thumbCache.Set(relPath, bmp);
+                    if (expectedNav == _navVersion)
+                    {
+                        await Dispatcher.BeginInvoke(() =>
+                        {
+                            if (expectedNav == _navVersion)
+                                row.Thumbnail = bmp;
+                        }, DispatcherPriority.Background);
+                    }
+                }
+            }
+            finally
+            {
+                _thumbLoadConcurrency.Release();
+            }
+        });
     }
 
     private void ApplyDuplicateListFilterAndSort()
     {
+        int totalAll = _allDuplicateRows.Count;
+        int totalExact = _allDuplicateRows.Count(r => r.Candidate.MatchType == DuplicateMatchType.ExactSha256);
+        int totalSimilar = totalAll - totalExact;
+
+        BtnDupFilterAll.Content = Strings.T($"Tất cả ({totalAll})", $"All ({totalAll})");
+        BtnDupFilterExact.Content = Strings.T($"Trùng 100% ({totalExact})", $"Exact 100% ({totalExact})");
+        BtnDupFilterSimilar.Content = Strings.T($"Ảnh tương tự ({totalSimilar})", $"Similar ({totalSimilar})");
+
+        BtnDupFilterAll.Appearance = _dupFilterMode == "all" ? ControlAppearance.Primary : ControlAppearance.Secondary;
+        BtnDupFilterExact.Appearance = _dupFilterMode == "exact" ? ControlAppearance.Primary : ControlAppearance.Secondary;
+        BtnDupFilterSimilar.Appearance = _dupFilterMode == "similar" ? ControlAppearance.Primary : ControlAppearance.Secondary;
+
+        if (totalExact > 0)
+        {
+            BtnDupResolveAllExact.Content = Strings.T(
+                $"Giữ bản gốc (tất cả {totalExact} trùng 100%)",
+                $"Keep originals (all {totalExact} exact)");
+            BtnDupResolveAllExact.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            BtnDupResolveAllExact.Visibility = Visibility.Collapsed;
+        }
+
         string search = DupSearchBox?.Text?.Trim() ?? string.Empty;
         IEnumerable<DuplicateRowViewModel> filtered = _allDuplicateRows;
+
+        if (_dupFilterMode == "exact")
+            filtered = filtered.Where(r => r.Candidate.MatchType == DuplicateMatchType.ExactSha256);
+        else if (_dupFilterMode == "similar")
+            filtered = filtered.Where(r => r.Candidate.MatchType == DuplicateMatchType.SimilarPerceptual);
+
         if (!string.IsNullOrWhiteSpace(search))
         {
             filtered = filtered.Where(r =>
@@ -2852,6 +3928,153 @@ public partial class MainWindow : FluentWindow
         {
             DupOldImage.Source = null;
             DupNewImage.Source = null;
+        }
+    }
+
+    private void OnDupFilterClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.Tag is string mode)
+        {
+            _dupFilterMode = mode;
+            ApplyDuplicateListFilterAndSort();
+        }
+    }
+
+    private async void OnDupScanSimilarClick(object sender, RoutedEventArgs e)
+    {
+        if (_isScanningSimilarPhotos)
+            return;
+
+        _isScanningSimilarPhotos = true;
+        BtnDupScanSimilar.IsEnabled = false;
+        SetBusy(true, Strings.T("Đang quét ảnh tương tự trong thư viện...", "Scanning library for similar photos..."));
+
+        try
+        {
+            var progress = new Progress<SimilarScanProgress>(p =>
+            {
+                MainProgressBar.Maximum = Math.Max(1, p.Total);
+                MainProgressBar.Value = p.Processed;
+                StatusText.Text = $"{p.Phase} ({p.Processed}/{p.Total}) — phát hiện {p.FoundPairs} cặp mới";
+            });
+
+            var result = await _session.DuplicateManager.ScanLibraryForSimilarPhotosAsync(
+                maxHammingDistance: PerceptualHasher.DefaultMaxHammingDistance,
+                progress: progress);
+
+            UpdateDuplicateBadge();
+            if (result.NewPairsFound > 0)
+            {
+                _dupFilterMode = "similar";
+                LoadDuplicates();
+                StatusText.Text = Strings.T(
+                    $"Đã tìm thấy {result.NewPairsFound} cặp ảnh tương tự mới (kiểm tra {result.TotalImagesChecked} ảnh).",
+                    $"Found {result.NewPairsFound} new similar photo pair(s) across {result.TotalImagesChecked} photos.");
+            }
+            else
+            {
+                StatusText.Text = Strings.T(
+                    $"Hoàn tất quét {result.TotalImagesChecked} ảnh — chưa phát hiện cặp ảnh tương tự mới.",
+                    $"Scanned {result.TotalImagesChecked} photos — no new similar pairs found.");
+                ModernMessageDialog.ShowInfo(
+                    owner: this,
+                    title: Strings.T("Quét ảnh tương tự", "Similar Photo Scan"),
+                    headline: Strings.T(
+                        $"Đã quét xong {result.TotalImagesChecked:N0} ảnh trong thư viện",
+                        $"Finished scanning {result.TotalImagesChecked:N0} photos"),
+                    subtitle: Strings.T(
+                        "Không tìm thấy cặp ảnh tương tự mới nào cần xử lý.",
+                        "No new similar photo pairs were found."),
+                    kind: ModernDialogKind.Success,
+                    okText: Strings.T("Đóng", "Close"));
+            }
+        }
+        catch (Exception ex)
+        {
+            ModernMessageDialog.ShowError(this, ex.Message);
+        }
+        finally
+        {
+            _isScanningSimilarPhotos = false;
+            BtnDupScanSimilar.IsEnabled = true;
+            SetBusy(false, StatusText.Text);
+        }
+    }
+
+    private async void OnDupResolveAllExactClick(object sender, RoutedEventArgs e)
+    {
+        var exactCandidates = _allDuplicateRows
+            .Where(r => r.Candidate.MatchType == DuplicateMatchType.ExactSha256)
+            .Select(r => r.Candidate)
+            .ToList();
+
+        if (exactCandidates.Count == 0)
+            return;
+
+        long totalDupBytes = exactCandidates.Sum(c => c.IncomingFileSize);
+        bool confirmed = ModernMessageDialog.ShowConfirm(
+            owner: this,
+            title: Strings.T("Xử lý hàng loạt ảnh trùng 100%", "Bulk Resolve Exact Duplicates"),
+            headline: Strings.T(
+                $"Xác nhận giữ bản gốc cho toàn bộ {exactCandidates.Count:N0} tệp trùng tuyệt đối 100% ({DuplicateRowViewModel.FormatHumanFileSize(totalDupBytes)})?",
+                $"Confirm keeping originals for all {exactCandidates.Count:N0} exact 100% duplicates ({DuplicateRowViewModel.FormatHumanFileSize(totalDupBytes)})?"),
+            bullets: new[]
+            {
+                new ModernDialogBullet(
+                    SymbolRegular.Checkmark16,
+                    Color.FromRgb(22, 163, 74),
+                    Strings.T("Bản ảnh/video gốc đang có trong kho được giữ nguyên vẹn.", "Original photos and videos in your vault stay completely untouched.")),
+                new ModernDialogBullet(
+                    SymbolRegular.FolderOpen20,
+                    Color.FromRgb(71, 85, 105),
+                    Strings.T("Nếu tệp trùng có kèm tên Album mới, ảnh gốc sẽ tự động được gắn thêm vào Album đó.", "If a duplicate carries a new album name, the original is automatically added to that album.")),
+                new ModernDialogBullet(
+                    SymbolRegular.Search20,
+                    Color.FromRgb(71, 85, 105),
+                    Strings.T("Các cặp ảnh tương tự (không trùng 100%) vẫn giữ lại để bạn tự so sánh.", "Similar (non-exact) photo pairs remain pending for your manual comparison."))
+            },
+            kind: ModernDialogKind.Question,
+            confirmText: Strings.T("Xác nhận", "Confirm"),
+            cancelText: Strings.T("Hủy", "Cancel"));
+
+        if (!confirmed)
+            return;
+
+        BtnDupResolveAllExact.IsEnabled = false;
+        SetBusy(true, Strings.T($"Đang xử lý {exactCandidates.Count} tệp trùng 100%...", $"Resolving {exactCandidates.Count} exact duplicates..."));
+
+        try
+        {
+            var progress = new Progress<(int Done, int Total)>(p =>
+            {
+                MainProgressBar.Maximum = Math.Max(1, p.Total);
+                MainProgressBar.Value = p.Done;
+                StatusText.Text = Strings.T(
+                    $"Đang xử lý trùng 100%: {p.Done}/{p.Total}...",
+                    $"Resolving exact duplicates: {p.Done}/{p.Total}...");
+            });
+
+            int resolved = await Task.Run(() => _session.DuplicateManager.ResolveBulkAsync(
+                exactCandidates,
+                DuplicateDecisionAction.KeepExisting,
+                note: "Xác nhận hàng loạt: giữ bản gốc (trùng tuyệt đối 100%)",
+                progress: progress));
+
+            StatusText.Text = Strings.T(
+                $"Đã xử lý xong {resolved:N0} tệp trùng tuyệt đối 100%.",
+                $"Resolved {resolved:N0} exact 100% duplicate(s).");
+
+            LoadDuplicates();
+            UpdateDuplicateBadge();
+        }
+        catch (Exception ex)
+        {
+            ModernMessageDialog.ShowError(this, ex.Message);
+        }
+        finally
+        {
+            BtnDupResolveAllExact.IsEnabled = true;
+            SetBusy(false, StatusText.Text);
         }
     }
 
@@ -2917,8 +4140,12 @@ public partial class MainWindow : FluentWindow
 
         if (string.IsNullOrWhiteSpace(directPath))
         {
-            MessageBox.Show("Không tìm thấy tệp gốc để phát xem trước (tệp nguồn có thể đã bị di chuyển hoặc nằm trong tệp ZIP).",
-                "LocalVault", MessageBoxButton.OK, MessageBoxImage.Information);
+            ModernMessageDialog.ShowInfo(
+                owner: this,
+                title: "LocalVault",
+                headline: Strings.T("Không tìm thấy tệp gốc để phát xem trước", "Original preview file not found"),
+                subtitle: Strings.T("Tệp nguồn có thể đã bị di chuyển hoặc nằm trong tệp nén ZIP.", "The source file may have been moved or is inside a ZIP archive."),
+                kind: ModernDialogKind.Info);
             return;
         }
 
@@ -2960,14 +4187,35 @@ public partial class MainWindow : FluentWindow
         var c = row.Candidate;
         var old = c.ExistingMedia;
         bool isExact = c.MatchType == DuplicateMatchType.ExactSha256;
+        bool isLibraryPair = DuplicateManagerService.TryParseVaultMediaSourceId(c.IncomingSourceDisplay, out _);
 
         DupCompareHeader.Text = isExact
-            ? "So sánh tệp trùng lặp (Trùng tuyệt đối 100% SHA-256)"
-            : $"So sánh tệp trùng lặp (Tương tự {c.SimilarityPercent:F1}%)";
+            ? Strings.T("So sánh tệp trùng lặp (Trùng tuyệt đối 100%)", "Compare duplicates (Exact 100% match)")
+            : Strings.T($"So sánh ảnh tương tự (Giống nhau {c.SimilarityPercent:F1}%)", $"Compare similar photos ({c.SimilarityPercent:F1}% similar)");
+
+        DupOldCardHeader.Text = isLibraryPair
+            ? Strings.T("BẢN 1 (ĐỘ PHÂN GIẢI TỐT HƠN)", "PHOTO 1 (HIGHER QUALITY)")
+            : Strings.T("BẢN HIỆN CÓ TRONG KHO", "EXISTING IN VAULT");
+
+        DupNewCardHeader.Text = isLibraryPair
+            ? Strings.T("BẢN 2 (ẢNH TƯƠNG TỰ TRONG KHO)", "PHOTO 2 (SIMILAR IN VAULT)")
+            : Strings.T("BẢN MỚI NHẬP VÀO", "INCOMING FILE");
+
+        DupNewBadgeText.Text = isLibraryPair
+            ? Strings.T("Ảnh tương tự", "Similar photo")
+            : Strings.T("Bản mới nhập", "Incoming");
+
+        BtnDupKeepExisting.Content = isLibraryPair
+            ? Strings.T("Giữ bản 1 (bản 2 vào Thùng rác)", "Keep Photo 1 (trash Photo 2)")
+            : Strings.T("Giữ bản hiện có", "Keep existing");
+
+        BtnDupReplace.Content = isLibraryPair
+            ? Strings.T("Giữ bản 2 (bản 1 vào Thùng rác)", "Keep Photo 2 (trash Photo 1)")
+            : Strings.T("Thay thế bản cũ (cũ vào Thùng rác)", "Replace existing (old to Trash)");
 
         DupHintText.Text = isExact
-            ? "Gợi ý: Trùng tuyệt đối 100% SHA-256. Bạn nên giữ bản hiện có để tránh trùng lặp."
-            : "Gợi ý: Hai tệp có nội dung tương tự nhau. Hãy so sánh độ phân giải & dung lượng trước khi chọn.";
+            ? Strings.T("Gợi ý: Trùng tuyệt đối 100%. Bạn nên giữ bản hiện có để tránh trùng lặp.", "Tip: 100% identical copy. Keeping the existing original is recommended.")
+            : Strings.T("Gợi ý: Hai ảnh rất giống nhau. Hãy so sánh độ phân giải & dung lượng trước khi chọn.", "Tip: These two photos look very similar. Compare resolution and size before deciding.");
 
         bool isVideo = old?.MediaType == MediaKind.Video;
         Visibility vidVis = isVideo ? Visibility.Visible : Visibility.Collapsed;
@@ -2983,8 +4231,8 @@ public partial class MainWindow : FluentWindow
 
         if (old is not null)
         {
-            var oldThumb = LoadThumbnailBitmap(old.ThumbnailRelativePath);
-            DupOldImage.Source = oldThumb;
+            var cachedOld = TryGetCachedThumbnailOnly(old.ThumbnailRelativePath);
+            DupOldImage.Source = cachedOld;
             DupOldNameVal.Text = old.OriginalFileName;
             DupOldPathVal.Text = old.RelativePath;
             DupOldPathVal.ToolTip = old.RelativePath;
@@ -2992,15 +4240,47 @@ public partial class MainWindow : FluentWindow
             DupOldTakenVal.Text = (old.DateTakenUtc ?? old.ImportedAtUtc).ToLocalTime().ToString("dd/MM/yyyy HH:mm");
             DupOldImportedVal.Text = old.ImportedAtUtc.ToLocalTime().ToString("dd/MM/yyyy HH:mm");
 
-            // Với trùng tuyệt đối 100%, ảnh mới giống hệt ảnh cũ nên hiển thị từ thumbnail gốc
-            DupNewImage.Source = !string.IsNullOrWhiteSpace(c.StagingRelativePath)
-                ? LoadBitmapFromFile(_session.Paths.ToFullPath(c.StagingRelativePath))
-                : oldThumb;
+            DupNewImage.Source = string.IsNullOrWhiteSpace(c.StagingRelativePath) ? cachedOld : null;
+
+            int previewVer = Interlocked.Increment(ref _dupPreviewVersion);
+            string? oldRel = old.ThumbnailRelativePath;
+            string? stagingRel = c.StagingRelativePath;
+            _ = Task.Run(() =>
+            {
+                BitmapImage? loadedOld = cachedOld;
+                if (loadedOld is null && !string.IsNullOrWhiteSpace(oldRel))
+                {
+                    loadedOld = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(oldRel), decodePixelHeight: 420);
+                    if (loadedOld is not null)
+                        _thumbCache.Set(oldRel, loadedOld);
+                }
+
+                BitmapImage? loadedNew = !string.IsNullOrWhiteSpace(stagingRel)
+                    ? LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(stagingRel), decodePixelHeight: 420)
+                    : loadedOld;
+
+                return (OldImg: loadedOld, NewImg: loadedNew ?? loadedOld);
+            }).ContinueWith(t =>
+            {
+                if (!t.IsCompletedSuccessfully || previewVer != _dupPreviewVersion)
+                    return;
+
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (previewVer != _dupPreviewVersion)
+                        return;
+                    DupOldImage.Source = t.Result.OldImg;
+                    DupNewImage.Source = t.Result.NewImg;
+                }, DispatcherPriority.Background);
+            }, TaskScheduler.Default);
         }
 
+        string readableNewSource = isLibraryPair
+            ? (c.StagingRelativePath ?? c.IncomingSourceDisplay)
+            : c.IncomingSourceDisplay;
         DupNewNameVal.Text = c.IncomingOriginalName;
-        DupNewSourceVal.Text = c.IncomingSourceDisplay;
-        DupNewSourceVal.ToolTip = c.IncomingSourceDisplay;
+        DupNewSourceVal.Text = readableNewSource;
+        DupNewSourceVal.ToolTip = readableNewSource;
         DupNewSizeVal.Text = $"{DuplicateRowViewModel.FormatHumanFileSize(c.IncomingFileSize)}{FormatResolutionTag(c.IncomingWidth, c.IncomingHeight)}";
         DupNewTakenVal.Text = c.IncomingDateTakenUtc?.ToLocalTime().ToString("dd/MM/yyyy HH:mm") ?? "Chưa rõ";
         DupNewAlbumVal.Text = string.IsNullOrWhiteSpace(c.IncomingAlbumName) ? "(Không)" : c.IncomingAlbumName;
@@ -3029,31 +4309,269 @@ public partial class MainWindow : FluentWindow
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.Message, "LocalVault", MessageBoxButton.OK, MessageBoxImage.Error);
+            ModernMessageDialog.ShowError(this, ex.Message);
         }
     }
 
-    private void LoadStorageStats()
+    private void LoadStorageStats(int navVer = -1)
     {
-        var s = _session.GetStorageStats();
-        double totalGb = s.DriveTotalBytes / (1024.0 * 1024.0 * 1024.0);
-        double freeGb = s.DriveFreeBytes / (1024.0 * 1024.0 * 1024.0);
-        double mediaMb = s.MediaBytes / (1024.0 * 1024.0);
-        double thumbMb = s.ThumbnailBytes / (1024.0 * 1024.0);
-        double stagingMb = s.StagingBytes / (1024.0 * 1024.0);
-        double dbMb = s.DatabaseBytes / (1024.0 * 1024.0);
+        if (_cachedStorageStats is not null)
+            RenderStorageStats(_cachedStorageStats);
 
-        StorageSummaryText.Text =
-            $"• Thư mục kho hiện tại: {_session.Paths.VaultRoot}\n" +
-            $"• Dung lượng ổ đĩa: Còn trống {freeGb:F2} GB / Tổng {totalGb:F2} GB\n" +
-            $"• Tổng media đang quản lý: {s.TotalActiveMediaCount} tệp ({s.ImageCount} ảnh, {s.VideoCount} video)\n" +
-            $"• Dung lượng kho media/: {mediaMb:F2} MB\n" +
-            $"• Dung lượng thumbnails/ (WebP): {thumbMb:F2} MB\n" +
-            $"• Dung lượng staging/: {stagingMb:F2} MB\n" +
-            $"• Database SQLite (data/vault.db): {dbMb:F2} MB\n" +
-            $"• Album: {s.AlbumCount} • Ảnh trùng chờ duyệt: {s.PendingDuplicateCount} • Thùng rác: {s.TrashCount}";
+        int expectedNav = navVer >= 0 ? navVer : _navVersion;
+        _ = Task.Run(() => _session.GetStorageStats()).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully)
+                return;
+
+            var fresh = t.Result;
+            _cachedStorageStats = fresh;
+
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (expectedNav == _navVersion && _currentSection == "storage")
+                    RenderStorageStats(fresh);
+            }, DispatcherPriority.Background);
+        }, TaskScheduler.Default);
+    }
+
+    private void RenderStorageStats(VaultStorageStats s)
+    {
+        bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
+
+        const double gbDiv = 1024.0 * 1024.0 * 1024.0;
+        double totalDrive = Math.Max(1.0, s.DriveTotalBytes);
+        long usedBytes = Math.Max(0, s.DriveTotalBytes - s.DriveFreeBytes);
+
+        double totalGb = s.DriveTotalBytes / gbDiv;
+        double freeGb = s.DriveFreeBytes / gbDiv;
+        double usedGb = usedBytes / gbDiv;
+
+        double freePct = s.DriveTotalBytes > 0 ? Math.Clamp(s.DriveFreeBytes * 100.0 / totalDrive, 0.0, 100.0) : 0.0;
+        double usedPct = s.DriveTotalBytes > 0 ? Math.Clamp(usedBytes * 100.0 / totalDrive, 0.0, 100.0) : 0.0;
+
+        double videoPct = s.VideoBytes * 100.0 / totalDrive;
+        double photoPct = s.PhotoBytes * 100.0 / totalDrive;
+        double livePct = s.LivePhotoBytes * 100.0 / totalDrive;
+        double appPct = s.AppBytes * 100.0 / totalDrive;
+        double otherPct = s.OtherDriveBytes * 100.0 / totalDrive;
+        bool showOther = s.OtherDriveBytes >= 10L * 1024 * 1024; // Hiện mục "Khác" khi >= 10 MB
+
+        string driveRoot = string.IsNullOrWhiteSpace(s.DriveRoot)
+            ? (Path.GetPathRoot(_session.Paths.VaultRoot) ?? string.Empty)
+            : s.DriveRoot;
+
+        StoragePathBadgeText.Text = _session.Paths.VaultRoot;
+        StoragePathBadgeText.ToolTip = _session.Paths.VaultRoot;
+
+        // Top Card Texts
+        StorageDriveHeaderText.Text = string.IsNullOrWhiteSpace(driveRoot)
+            ? Strings.T("Dung lượng ổ đĩa", "Drive storage")
+            : Strings.T($"Ổ đĩa {driveRoot}", $"Drive {driveRoot}");
+
+        StorageDriveCapacityHeadline.Text = Strings.T(
+            $"Còn trống {freeGb:F2} GB / {totalGb:F2} GB",
+            $"Free {freeGb:F2} GB / {totalGb:F2} GB");
+        StorageDriveFreePercentText.Text = Strings.T(
+            $"Đã dùng {usedPct:F1}% • Còn trống {freePct:F1}%",
+            $"Used {usedPct:F1}% • Free {freePct:F1}%");
+
+        // Segmented Horizontal Bar (tỷ lệ thực + chiều rộng tối thiểu dễ nhìn cho nhóm nhỏ > 0)
+        double videoW = s.VideoBytes > 0 ? Math.Max(videoPct, 2.5) : 0.0;
+        double photoW = s.PhotoBytes > 0 ? Math.Max(photoPct, 2.5) : 0.0;
+        double liveW = s.LivePhotoBytes > 0 ? Math.Max(livePct, 2.0) : 0.0;
+        double appW = s.AppBytes > 0 ? Math.Max(appPct, 2.5) : 0.0;
+        double otherW = showOther ? Math.Max(otherPct, 1.8) : 0.0;
+        double freeW = s.DriveFreeBytes > 0 ? Math.Max(freePct, 6.0) : 0.0;
+
+        if (videoW + photoW + liveW + appW + otherW + freeW <= 0.0)
+            freeW = 100.0;
+
+        StorageBarVideoCol.Width = videoW > 0 ? new GridLength(videoW, GridUnitType.Star) : new GridLength(0);
+        StorageBarPhotoCol.Width = photoW > 0 ? new GridLength(photoW, GridUnitType.Star) : new GridLength(0);
+        StorageBarLiveCol.Width = liveW > 0 ? new GridLength(liveW, GridUnitType.Star) : new GridLength(0);
+        StorageBarAppCol.Width = appW > 0 ? new GridLength(appW, GridUnitType.Star) : new GridLength(0);
+        StorageBarOtherCol.Width = otherW > 0 ? new GridLength(otherW, GridUnitType.Star) : new GridLength(0);
+        StorageBarFreeCol.Width = freeW > 0 ? new GridLength(freeW, GridUnitType.Star) : new GridLength(0);
+
+        string videoPctStr = FormatStoragePercent(s.VideoBytes, videoPct);
+        string photoPctStr = FormatStoragePercent(s.PhotoBytes, photoPct);
+        string livePctStr = FormatStoragePercent(s.LivePhotoBytes, livePct);
+        string appPctStr = FormatStoragePercent(s.AppBytes, appPct);
+        string otherPctStr = FormatStoragePercent(s.OtherDriveBytes, otherPct);
+        string freePctStr = $"{freePct:F1}%";
+
+        var segments = new (Border Border, double Weight, string Tooltip)[]
+        {
+            (StorageBarVideoSegment, videoW, $"Video: {FormatStorageHuman(s.VideoBytes)} ({videoPctStr})"),
+            (StorageBarPhotoSegment, photoW, $"{Strings.T("Ảnh", "Photos")}: {FormatStorageHuman(s.PhotoBytes)} ({photoPctStr})"),
+            (StorageBarLiveSegment, liveW, $"{Strings.T("Ảnh động (Live)", "Live Photos")}: {FormatStorageHuman(s.LivePhotoBytes)} ({livePctStr})"),
+            (StorageBarAppSegment, appW, $"{Strings.T("Ứng dụng", "App")}: {FormatStorageHuman(s.AppBytes)} ({appPctStr})"),
+            (StorageBarOtherSegment, otherW, $"{Strings.T("Khác", "Other")}: {FormatStorageHuman(s.OtherDriveBytes)} ({otherPctStr})"),
+            (StorageBarFreeSegment, freeW, $"{Strings.T("Còn trống", "Free")}: {freeGb:F2} GB ({freePctStr})")
+        };
+
+        var visibleSegments = segments.Where(x => x.Weight > 0).ToList();
+        foreach (var seg in segments)
+        {
+            seg.Border.Visibility = seg.Weight > 0 ? Visibility.Visible : Visibility.Collapsed;
+            seg.Border.ToolTip = seg.Tooltip;
+        }
+
+        for (int i = 0; i < visibleSegments.Count; i++)
+        {
+            bool isFirst = i == 0;
+            bool isLast = i == visibleSegments.Count - 1;
+            double leftR = isFirst ? 7 : 2;
+            double rightR = isLast ? 7 : 2;
+            visibleSegments[i].Border.CornerRadius = new CornerRadius(leftR, rightR, rightR, leftR);
+            visibleSegments[i].Border.Margin = isLast ? new Thickness(0) : new Thickness(0, 0, 3, 0);
+        }
+
+        // Theme-aware Free track color
+        StorageBarFreeSegment.Background = new SolidColorBrush(isLight ? Color.FromRgb(229, 231, 235) : Color.FromRgb(51, 65, 85));
+        StorageLegendFreeDot.Fill = new SolidColorBrush(isLight ? Color.FromRgb(209, 213, 219) : Color.FromRgb(100, 116, 139));
+
+        // Breakdown Legend with clear Size + %
+        StorageLegendVideoTitle.Text = "Video";
+        StorageLegendVideoSub.Text = $"{FormatStorageHuman(s.VideoBytes)} ({videoPctStr})";
+
+        StorageLegendPhotoTitle.Text = Strings.T("Ảnh", "Photos");
+        StorageLegendPhotoSub.Text = $"{FormatStorageHuman(s.PhotoBytes)} ({photoPctStr})";
+
+        StorageLegendLiveTitle.Text = Strings.T("Ảnh động (Live)", "Live Photos");
+        StorageLegendLiveSub.Text = $"{FormatStorageHuman(s.LivePhotoBytes)} ({livePctStr})";
+
+        StorageLegendAppTitle.Text = Strings.T("Ứng dụng", "App");
+        StorageLegendAppSub.Text = $"{FormatStorageHuman(s.AppBytes)} ({appPctStr})";
+
+        StorageLegendOtherItem.Visibility = showOther ? Visibility.Visible : Visibility.Collapsed;
+        StorageLegendOtherTitle.Text = Strings.T("Khác", "Other");
+        StorageLegendOtherSub.Text = $"{FormatStorageHuman(s.OtherDriveBytes)} ({otherPctStr})";
+
+        StorageLegendFreeTitle.Text = Strings.T("Còn trống", "Free");
+        StorageLegendFreeSub.Text = $"{freeGb:F2} GB ({freePctStr})";
+
+        // Card 1: Drive Info
+        StorageCardOverviewTitle.Text = Strings.T("Thông tin ổ đĩa", "Drive info");
+        StorageLblVaultRoot.Text = Strings.T("Vị trí lưu:", "Location:");
+        StorageValVaultRoot.Text = _session.Paths.VaultRoot;
+        StorageValVaultRoot.ToolTip = _session.Paths.VaultRoot;
+
+        StorageLblDriveType.Text = Strings.T("Ổ đĩa:", "Drive:");
+        string driveTypeLabel = s.DriveType switch
+        {
+            DriveType.Removable => Strings.T("Ổ di động", "Removable"),
+            DriveType.Fixed => Strings.T("Ổ cứng", "Disk"),
+            DriveType.Network => Strings.T("Ổ mạng", "Network"),
+            _ => Strings.T("Ổ đĩa", "Drive")
+        };
+        string formatPart = string.IsNullOrWhiteSpace(s.DriveFormat) ? driveTypeLabel : $"{driveTypeLabel} • {s.DriveFormat}";
+        StorageValDriveType.Text = string.IsNullOrWhiteSpace(driveRoot) ? formatPart : $"{driveRoot} ({formatPart})";
+
+        StorageLblDriveCapacity.Text = Strings.T("Đã sử dụng:", "Used:");
+        StorageValDriveCapacity.Text = $"{usedGb:F2} GB / {totalGb:F2} GB ({usedPct:F1}%)";
+
+        StorageLblHealth.Text = Strings.T("Tình trạng:", "Status:");
+        if (!s.IsDriveReady)
+        {
+            StorageValHealth.Text = Strings.T("Không kết nối được", "Unavailable");
+            StorageValHealth.Foreground = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+        }
+        else if (freePct < 5.0)
+        {
+            StorageValHealth.Text = Strings.T($"Sắp đầy (còn {freePct:F1}%)", $"Almost full ({freePct:F1}% free)");
+            StorageValHealth.Foreground = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+        }
+        else if (freePct < 10.0)
+        {
+            StorageValHealth.Text = Strings.T($"Còn ít chỗ ({freePct:F1}%)", $"Low space ({freePct:F1}% free)");
+            StorageValHealth.Foreground = new SolidColorBrush(Color.FromRgb(217, 119, 6));
+        }
+        else
+        {
+            StorageValHealth.Text = Strings.T("Bình thường", "Normal");
+            StorageValHealth.ClearValue(TextBlock.ForegroundProperty);
+        }
+
+        // Card 2: Usage Breakdown by Type
+        StorageCardFoldersTitle.Text = Strings.T("Chi tiết dung lượng", "Storage breakdown");
+        StorageLblVideoSize.Text = "Video:";
+        StorageValVideoSize.Text = $"{FormatStorageHuman(s.VideoBytes)} ({videoPctStr})";
+
+        StorageLblPhotoSize.Text = Strings.T("Ảnh:", "Photos:");
+        StorageValPhotoSize.Text = $"{FormatStorageHuman(s.PhotoBytes)} ({photoPctStr})";
+
+        StorageLblLiveSize.Text = Strings.T("Ảnh động (Live):", "Live Photos:");
+        StorageValLiveSize.Text = $"{FormatStorageHuman(s.LivePhotoBytes)} ({livePctStr})";
+
+        StorageLblAppSize.Text = Strings.T("Ứng dụng & hệ thống:", "App & system:");
+        StorageValAppSize.Text = $"{FormatStorageHuman(s.AppBytes)} ({appPctStr})";
+        StorageValAppSize.ToolTip = Strings.T(
+            $"Bao gồm ứng dụng, mô hình AI, ảnh xem trước ({FormatStorageHuman(s.ThumbnailBytes)}), tệp tạm ({FormatStorageHuman(s.StagingBytes)}) và dữ liệu ({FormatStorageHuman(s.DatabaseBytes)})",
+            $"Includes app, AI models, previews ({FormatStorageHuman(s.ThumbnailBytes)}), temp ({FormatStorageHuman(s.StagingBytes)}) and index ({FormatStorageHuman(s.DatabaseBytes)})");
+
+        // Card 3: Library Summary
+        StorageCardStatsTitle.Text = Strings.T("Thư viện", "Library");
+        StorageLblTotalMedia.Text = Strings.T("Tổng số mục:", "Total items:");
+        StorageValTotalMedia.Text = s.LivePhotoCount > 0
+            ? Strings.T(
+                $"{s.TotalActiveMediaCount} mục ({s.ImageCount} ảnh, {s.VideoCount} video, {s.LivePhotoCount} Live)",
+                $"{s.TotalActiveMediaCount} items ({s.ImageCount} photos, {s.VideoCount} videos, {s.LivePhotoCount} Live)")
+            : Strings.T(
+                $"{s.TotalActiveMediaCount} mục ({s.ImageCount} ảnh, {s.VideoCount} video)",
+                $"{s.TotalActiveMediaCount} items ({s.ImageCount} photos, {s.VideoCount} videos)");
+
+        StorageLblAlbums.Text = "Album:";
+        StorageValAlbums.Text = Strings.T($"{s.AlbumCount} album", $"{s.AlbumCount}");
+
+        StorageLblDuplicates.Text = Strings.T("Ảnh trùng chờ duyệt:", "Pending duplicates:");
+        StorageValDuplicates.Text = s.PendingDuplicateCount > 0
+            ? Strings.T(
+                $"{s.PendingDuplicateCount} mục ({s.PendingDuplicateGroupCount} cặp)",
+                $"{s.PendingDuplicateCount} items ({s.PendingDuplicateGroupCount} pairs)")
+            : Strings.T("Không có", "None");
+
+        StorageLblTrash.Text = Strings.T("Thùng rác:", "Trash:");
+        StorageValTrash.Text = s.TrashCount > 0
+            ? Strings.T(
+                $"{s.TrashCount} mục ({FormatStorageHuman(s.TrashBytes)})",
+                $"{s.TrashCount} items ({FormatStorageHuman(s.TrashBytes)})")
+            : Strings.T("Trống", "Empty");
+
+        // Bottom Card: Compact Plain-Language Utilities
+        StorageCardToolsTitle.Text = Strings.T("Tiện ích", "Utilities");
+        BtnBackupNow.Content = Strings.T("Sao lưu dữ liệu", "Backup data");
+        BtnBackupExternal.Content = Strings.T("Sao lưu sang ổ khác...", "Backup to another drive...");
+        BtnStorageOpenDuplicates.Content = Strings.T(
+            $"Xem ảnh trùng ({s.PendingDuplicateCount})",
+            $"Duplicates ({s.PendingDuplicateCount})");
+        BtnIntegrityCheck.Content = _integrityCts is not null
+            ? Strings.T("Dừng kiểm tra", "Stop check")
+            : Strings.T("Kiểm tra toàn vẹn", "Verify integrity");
+        BtnVacuumDatabase.Content = Strings.T("Tối ưu dữ liệu", "Optimize data");
 
         SectionCountLabel.Text = string.Empty;
+    }
+
+    private static string FormatStorageHuman(long bytes)
+    {
+        if (bytes >= 1024L * 1024L * 1024L)
+            return $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB";
+        if (bytes >= 1024L * 1024L)
+            return $"{bytes / (1024.0 * 1024.0):F1} MB";
+        if (bytes >= 1024L)
+            return $"{bytes / 1024.0:F0} KB";
+        return "0 MB";
+    }
+
+    private static string FormatStoragePercent(long bytes, double pct)
+    {
+        if (bytes <= 0)
+            return "0%";
+        if (pct < 0.1)
+            return "<0.1%";
+        return $"{pct:F1}%";
     }
 
     // --- Import & Queue Handlers (Cho phép xếp hàng nhiều đợt liên tiếp, 1 luồng HDD an toàn) ---
@@ -3089,6 +4607,26 @@ public partial class MainWindow : FluentWindow
             ? Path.GetFileName(dialog.FileNames[0])
             : $"Google Takeout ({dialog.FileNames.Length} gói ZIP)";
         _session.ImportQueue.EnqueuePaths(dialog.FileNames, label, targetContext: BuildCurrentImportTargetContext());
+    }
+
+    private void OnOpenDriveScannerClick(object sender, RoutedEventArgs e)
+    {
+        TopCreatePopup.IsOpen = false;
+        var dlg = new DriveScannerDialog(_session) { Owner = this };
+        if (dlg.ShowDialog() != true || dlg.SelectedFilePaths.Count == 0)
+            return;
+
+        var baseCtx = BuildCurrentImportTargetContext();
+        var ctx = baseCtx is not null
+            ? baseCtx with { MoveSourceOnSameVolume = dlg.MoveSourceOnSameVolume }
+            : (dlg.MoveSourceOnSameVolume ? new ImportTargetContext(MoveSourceOnSameVolume: true) : null);
+
+        _session.ImportQueue.EnqueuePaths(dlg.SelectedFilePaths, dlg.SelectedBatchTitle, targetContext: ctx);
+        _currentSection = "queue";
+        RefreshCurrentView();
+        StatusText.Text = Strings.T(
+            $"Đã đưa '{dlg.SelectedBatchTitle}' ({dlg.SelectedFilePaths.Count:N0} tệp) vào hàng đợi.",
+            $"Queued '{dlg.SelectedBatchTitle}' ({dlg.SelectedFilePaths.Count:N0} files).");
     }
 
     private void OnOpenQueueClick(object sender, RoutedEventArgs e)
@@ -3198,7 +4736,12 @@ public partial class MainWindow : FluentWindow
                 ShowQueueValidationWarning(title, detail);
                 if (_currentSection != "queue")
                 {
-                    MessageBox.Show($"{title}\n\n{detail}", "Kiểm duyệt tệp — LocalVault", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    ModernMessageDialog.ShowInfo(
+                        owner: this,
+                        title: Strings.T("Kiểm duyệt tệp — LocalVault", "File Validation — LocalVault"),
+                        headline: title,
+                        subtitle: detail,
+                        kind: ModernDialogKind.Warning);
                 }
                 return;
             }
@@ -3259,12 +4802,13 @@ public partial class MainWindow : FluentWindow
 
     private void OnImportQueueUpdated(ImportQueueSnapshot snapshot)
     {
-        // Bảo vệ đầu từ HDD: hễ có đợt import đang chạy thì AI & OCR tự tạm nhường đường ngay, nhập xong sẽ tự quét tiếp!
-        if (snapshot.IsBusy && (_session.AiScanner.IsRunning || _session.DocumentScanner.IsRunning))
+        // Bảo vệ đầu từ HDD: hễ có đợt import đang chạy thì AI, OCR & Semantic tự tạm nhường đường ngay, nhập xong sẽ tự quét tiếp!
+        if (snapshot.IsBusy && (_session.AiScanner.IsRunning || _session.DocumentScanner.IsRunning || _session.SemanticSearch.IsIndexing))
         {
             _aiYieldedToImport = true;
             _session.AiScanner.CancelScan();
             _session.DocumentScanner.CancelScan();
+            _session.SemanticSearch.CancelIndex();
         }
 
         // Gộp (coalesce) snapshot mới nhất — tối đa chỉ có 1 lệnh UI đang xếp hàng trên Dispatcher, chống nghẽn/lag UI tuyệt đối!
@@ -3360,7 +4904,7 @@ public partial class MainWindow : FluentWindow
     {
         bool isLockedTask = task.TargetContext?.MarkAsLocked == true;
         if (isLockedTask)
-            return _currentSection is "locked" or "storage";
+            return _currentSection is "locked" or "locked_albums" or "storage";
 
         if (_currentSection == "albums")
         {
@@ -3660,7 +5204,8 @@ public partial class MainWindow : FluentWindow
                 return;
 
             e.Handled = true;
-            var albumCtx = new ImportTargetContext(targetAlbum.Id, targetAlbum.Name, MarkAsLocked: false);
+            bool dropToLocked = _currentSection == "locked_albums";
+            var albumCtx = new ImportTargetContext(targetAlbum.Id, targetAlbum.Name, MarkAsLocked: dropToLocked);
             EnqueueWithPreValidation(albumDroppedPaths, albumCtx);
             return;
         }
@@ -3683,7 +5228,8 @@ public partial class MainWindow : FluentWindow
         || _currentSection == "favorites"
         || _currentSection == "locked"
         || _currentSection == "queue"
-        || (_currentSection == "albums" && _selectedAlbumId.HasValue);
+        || (_currentSection == "albums" && _selectedAlbumId.HasValue)
+        || (_currentSection == "locked_albums" && _selectedLockedAlbumId.HasValue);
 
     private bool CanAcceptFileDrop(DragEventArgs e)
     {
@@ -4257,7 +5803,7 @@ public partial class MainWindow : FluentWindow
         string srcFull = _session.Paths.ToFullPath(_viewingMedia.RelativePath);
         if (!File.Exists(srcFull))
         {
-            MessageBox.Show("Không tìm thấy tệp gốc trong kho.", "LocalVault", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ModernMessageDialog.ShowError(this, Strings.T("Không tìm thấy tệp gốc trong kho.", "Original file not found in vault."));
             return;
         }
 
@@ -4274,11 +5820,16 @@ public partial class MainWindow : FluentWindow
             {
                 File.Copy(srcFull, dlg.FileName, overwrite: true);
                 StatusText.Text = $"Đã tải về: {dlg.FileName}";
-                MessageBox.Show($"Đã lưu bản gốc thành công tại:\n{dlg.FileName}", "Tải về — LocalVault", MessageBoxButton.OK, MessageBoxImage.Information);
+                ModernMessageDialog.ShowInfo(
+                    owner: this,
+                    title: Strings.T("Tải về — LocalVault", "Download — LocalVault"),
+                    headline: Strings.T("Đã lưu bản gốc thành công!", "Original file saved!"),
+                    bullets: new[] { new ModernDialogBullet(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), dlg.FileName) },
+                    kind: ModernDialogKind.Success);
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Không thể lưu tệp:\n{ex.Message}", "LocalVault", MessageBoxButton.OK, MessageBoxImage.Error);
+                ModernMessageDialog.ShowError(this, $"Không thể lưu tệp: {ex.Message}");
             }
         }
     }
@@ -5447,17 +6998,225 @@ public partial class MainWindow : FluentWindow
         try
         {
             string backupPath = _session.CreateManualBackup();
-            MessageBox.Show($"Đã sao lưu database thành công tại:\n{backupPath}\n\nLưu ý: Sao lưu trên cùng ổ HDD chỉ phòng lỗi database, hãy sao lưu thêm sang ổ đĩa thứ 2 định kỳ.",
-                "LocalVault Backup", MessageBoxButton.OK, MessageBoxImage.Information);
+            ModernMessageDialog.ShowInfo(
+                owner: this,
+                title: Strings.T("Sao lưu dữ liệu", "Backup Data"),
+                headline: Strings.T("Đã sao lưu dữ liệu thành công!", "Database backup completed!"),
+                bullets: new[]
+                {
+                    new ModernDialogBullet(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), backupPath),
+                    new ModernDialogBullet(SymbolRegular.ShieldError20, Color.FromRgb(217, 119, 6),
+                        Strings.T("Lưu ý: Sao lưu trên cùng ổ đĩa chỉ phòng lỗi dữ liệu, hãy sao lưu thêm sang ổ đĩa thứ 2 định kỳ.",
+                            "Note: Same-drive backup only guards against DB errors; back up to a second drive periodically."))
+                },
+                kind: ModernDialogKind.Success,
+                okText: Strings.T("Đóng", "Close"));
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.Message, "LocalVault", MessageBoxButton.OK, MessageBoxImage.Error);
+            ModernMessageDialog.ShowError(this, ex.Message);
         }
     }
 
-    private async void OnManualCheckTrashClick(object sender, RoutedEventArgs e) =>
-        await CheckAndPurgeExpiredTrashAsync(showWhenEmpty: true);
+    private void OnBackupExternalClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog
+        {
+            Title = Strings.T("Chọn thư mục trên ổ đĩa thứ 2 để lưu bản sao lưu LocalVault", "Select folder on a second drive for backup")
+        };
+        if (dlg.ShowDialog() != true)
+            return;
+
+        try
+        {
+            string backupPath = _session.ExportBackupToFolder(dlg.FolderName);
+            bool sameDrive = _session.DriveScanner.IsSameVolumeAsVault(dlg.FolderName);
+            var bullets = new List<ModernDialogBullet>
+            {
+                new(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), backupPath)
+            };
+            if (sameDrive)
+            {
+                bullets.Add(new(SymbolRegular.ShieldError20, Color.FromRgb(217, 119, 6),
+                    Strings.T("Thư mục vừa chọn nằm cùng ổ đĩa với kho. Nên sao lưu thêm sang 1 ổ cứng hoặc máy tính khác để phòng hỏng ổ.",
+                        "Selected folder is on the same drive as the vault. Consider backing up to a different physical drive.")));
+            }
+
+            ModernMessageDialog.ShowInfo(
+                owner: this,
+                title: Strings.T("Sao lưu sang ổ khác", "External Backup"),
+                headline: Strings.T("Đã xuất bản sao lưu thành công!", "External backup completed!"),
+                bullets: bullets,
+                kind: ModernDialogKind.Success,
+                okText: Strings.T("Đóng", "Close"));
+        }
+        catch (Exception ex)
+        {
+            ModernMessageDialog.ShowError(this, ex.Message);
+        }
+    }
+
+    private async void OnIntegrityCheckClick(object sender, RoutedEventArgs e)
+    {
+        if (_integrityCts is not null)
+        {
+            _integrityCts.Cancel();
+            return;
+        }
+
+        bool confirmed = ModernMessageDialog.ShowConfirm(
+            owner: this,
+            title: Strings.T("Kiểm tra toàn vẹn dữ liệu — LocalVault", "Data Integrity Check — LocalVault"),
+            headline: Strings.T(
+                "Bắt đầu kiểm tra toàn vẹn (SHA-256) cho toàn bộ ảnh & video trong kho?",
+                "Start deep SHA-256 integrity verification for all media in your vault?"),
+            bullets: new[]
+            {
+                new ModernDialogBullet(SymbolRegular.Checkmark16, Color.FromRgb(22, 163, 74),
+                    Strings.T("Đối chiếu từng tệp vật lý với mã SHA-256 gốc để phát hiện tệp mất tích hoặc hỏng dữ liệu (bit-rot).",
+                        "Verifies every file on disk against its stored SHA-256 checksum to detect missing or corrupted files.")),
+                new ModernDialogBullet(SymbolRegular.HardDrive20, Color.FromRgb(71, 85, 105),
+                    Strings.T("Đọc tuần tự 1 luồng nhẹ nhàng bảo vệ ổ cứng; có thể bấm 'Dừng kiểm tra' bất kỳ lúc nào.",
+                        "Reads sequentially on a single thread to stay gentle on HDDs; you can stop anytime."))
+            },
+            kind: ModernDialogKind.Question,
+            confirmText: Strings.T("Bắt đầu kiểm tra", "Start check"),
+            cancelText: Strings.T("Hủy", "Cancel"));
+
+        if (!confirmed)
+            return;
+
+        _integrityCts = new CancellationTokenSource();
+        BtnIntegrityCheck.Content = Strings.T("Dừng kiểm tra", "Stop check");
+        SetBusy(true, Strings.T("Đang kiểm tra toàn vẹn dữ liệu (SHA-256)...", "Running integrity check (SHA-256)..."));
+
+        try
+        {
+            var progress = new Progress<IntegrityCheckProgress>(p =>
+            {
+                MainProgressBar.Maximum = Math.Max(1, p.Total);
+                MainProgressBar.Value = p.Processed;
+                StatusText.Text = Strings.T(
+                    $"Kiểm tra toàn vẹn ({p.Processed:N0}/{p.Total:N0}) • Lỗi: {p.IssueCount} — {p.CurrentFileName}",
+                    $"Verifying integrity ({p.Processed:N0}/{p.Total:N0}) • Issues: {p.IssueCount} — {p.CurrentFileName}");
+            });
+
+            var report = await Task.Run(() => _session.IntegrityService.RunCheckAsync(
+                verifySha256: true,
+                progress: progress,
+                ct: _integrityCts.Token));
+
+            string durText = $"{report.Duration.TotalSeconds:F1}s";
+            var bullets = new List<ModernDialogBullet>
+            {
+                new(SymbolRegular.Checkmark16, Color.FromRgb(22, 163, 74),
+                    Strings.T($"Đạt toàn vẹn: {report.HealthyCount:N0} / {report.TotalChecked:N0} tệp ({durText})",
+                        $"Healthy: {report.HealthyCount:N0} / {report.TotalChecked:N0} files ({durText})"))
+            };
+
+            if (report.Issues.Count > 0)
+            {
+                bullets.Add(new(SymbolRegular.ShieldError20, Color.FromRgb(220, 38, 38),
+                    Strings.T($"Phát hiện {report.Issues.Count} vấn đề ({report.MissingCount} tệp thiếu, {report.CorruptedCount} tệp hỏng/sai mã băm).",
+                        $"Found {report.Issues.Count} issue(s) ({report.MissingCount} missing, {report.CorruptedCount} corrupted).")));
+            }
+            if (!string.IsNullOrWhiteSpace(report.LogFilePath))
+            {
+                bullets.Add(new(SymbolRegular.Document20, Color.FromRgb(71, 85, 105),
+                    Strings.T($"Báo cáo chi tiết: {report.LogFilePath}", $"Detailed report: {report.LogFilePath}")));
+            }
+
+            StatusText.Text = report.IsHealthy
+                ? Strings.T($"Kiểm tra toàn vẹn hoàn tất: 100% an toàn ({report.HealthyCount:N0} tệp).", $"Integrity OK: {report.HealthyCount:N0} files verified.")
+                : Strings.T($"Kiểm tra toàn vẹn phát hiện {report.Issues.Count} vấn đề.", $"Integrity check found {report.Issues.Count} issue(s).");
+
+            ModernMessageDialog.ShowInfo(
+                owner: this,
+                title: Strings.T("Kết quả kiểm tra toàn vẹn", "Integrity Check Result"),
+                headline: report.WasCancelled
+                    ? Strings.T("Đã dừng kiểm tra giữa chừng", "Integrity check stopped")
+                    : report.IsHealthy
+                        ? Strings.T("Toàn bộ tệp trong kho đều nguyên vẹn 100%!", "All files in your vault are 100% intact!")
+                        : Strings.T($"Phát hiện {report.Issues.Count} tệp có dấu hiệu thiếu hoặc hỏng!", $"Found {report.Issues.Count} missing or corrupted file(s)!"),
+                bullets: bullets,
+                kind: report.IsHealthy ? ModernDialogKind.Success : ModernDialogKind.Warning,
+                okText: Strings.T("Đóng", "Close"));
+        }
+        catch (Exception ex)
+        {
+            ModernMessageDialog.ShowError(this, ex.Message);
+        }
+        finally
+        {
+            _integrityCts?.Dispose();
+            _integrityCts = null;
+            BtnIntegrityCheck.Content = Strings.T("Kiểm tra toàn vẹn", "Verify integrity");
+            SetBusy(false, StatusText.Text);
+        }
+    }
+
+    private void OnStorageOpenDuplicatesClick(object sender, RoutedEventArgs e)
+    {
+        _currentSection = "duplicates";
+        RefreshCurrentView();
+    }
+
+    private async void OnVacuumDatabaseClick(object sender, RoutedEventArgs e)
+    {
+        if (_session.ImportQueue.GetSnapshot().ActiveTask is not null)
+        {
+            ModernMessageDialog.ShowInfo(
+                owner: this,
+                title: Strings.T("Tối ưu dữ liệu — LocalVault", "Optimize Data — LocalVault"),
+                headline: Strings.T("Hàng đợi nhập dữ liệu đang chạy", "Import queue is currently running"),
+                subtitle: Strings.T(
+                    "Vui lòng chờ hoàn tất hoặc tạm dừng hàng đợi trước khi tối ưu dữ liệu.",
+                    "Please wait or pause the import queue before optimizing data."),
+                kind: ModernDialogKind.Info);
+            return;
+        }
+
+        BtnVacuumDatabase.IsEnabled = false;
+        SetBusy(true, Strings.T("Đang tối ưu dữ liệu...", "Optimizing data..."));
+        try
+        {
+            var (beforeBytes, afterBytes) = await Task.Run(() => _session.OptimizeDatabase());
+            long savedBytes = Math.Max(0, beforeBytes - afterBytes);
+            string beforeStr = FormatStorageHuman(beforeBytes);
+            string afterStr = FormatStorageHuman(afterBytes);
+            string savedStr = FormatStorageHuman(savedBytes);
+
+            StatusText.Text = Strings.T(
+                $"Đã tối ưu dữ liệu: {beforeStr} → {afterStr} (giải phóng {savedStr}).",
+                $"Data optimized: {beforeStr} → {afterStr} (reclaimed {savedStr}).");
+
+            LoadStorageStats();
+            UpdateSidebarDriveCard(force: true);
+
+            ModernMessageDialog.ShowInfo(
+                owner: this,
+                title: Strings.T("Tối ưu dữ liệu", "Optimize Data"),
+                headline: Strings.T("Tối ưu dữ liệu hoàn tất!", "Data optimization complete!"),
+                bullets: new[]
+                {
+                    new ModernDialogBullet(SymbolRegular.Checkmark16, Color.FromRgb(22, 163, 74),
+                        Strings.T($"Dung lượng dữ liệu: {beforeStr} → {afterStr}", $"Data size: {beforeStr} → {afterStr}")),
+                    new ModernDialogBullet(SymbolRegular.Sparkle20, Color.FromRgb(37, 99, 235),
+                        Strings.T($"Đã giải phóng: {savedStr}", $"Reclaimed: {savedStr}"))
+                },
+                kind: ModernDialogKind.Success,
+                okText: Strings.T("Đóng", "Close"));
+        }
+        catch (Exception ex)
+        {
+            ModernMessageDialog.ShowError(this, ex.Message);
+        }
+        finally
+        {
+            BtnVacuumDatabase.IsEnabled = true;
+            SetBusy(false, StatusText.Text);
+        }
+    }
 
     private async Task CheckAndPurgeExpiredTrashAsync(bool showWhenEmpty)
     {
@@ -5465,18 +7224,23 @@ public partial class MainWindow : FluentWindow
         if (expiredCount == 0)
         {
             if (showWhenEmpty)
-                MessageBox.Show("Không có tệp media rác nào quá hạn 30 ngày.", "LocalVault", MessageBoxButton.OK, MessageBoxImage.Information);
+                ModernMessageDialog.ShowInfo(this, "LocalVault", Strings.T("Không có tệp rác nào quá hạn 30 ngày.", "No trashed items older than 30 days."), kind: ModernDialogKind.Info);
             return;
         }
 
-        var confirm = MessageBox.Show(
-            $"Phát hiện {expiredCount} tệp trong Thùng rác đã quá {_session.Config.TrashRetentionDays} ngày.\n" +
-            "Nhấn OK để tiến hành xóa vĩnh viễn cả tệp vật lý và bản ghi database (có thanh tiến trình).",
-            "Dọn dẹp Thùng rác quá hạn — LocalVault",
-            MessageBoxButton.OKCancel,
-            MessageBoxImage.Warning);
+        bool confirmed = ModernMessageDialog.ShowConfirm(
+            owner: this,
+            title: Strings.T("Dọn dẹp Thùng rác quá hạn — LocalVault", "Purge Expired Trash — LocalVault"),
+            headline: Strings.T(
+                $"Xóa vĩnh viễn {expiredCount} tệp trong Thùng rác đã quá {_session.Config.TrashRetentionDays} ngày?",
+                $"Permanently delete {expiredCount} trashed item(s) older than {_session.Config.TrashRetentionDays} days?"),
+            subtitle: Strings.T("Tệp gốc trong ổ cứng và bản ghi cơ sở dữ liệu sẽ bị xóa hoàn toàn.", "Files on disk and database records will be permanently removed."),
+            warningFootnote: Strings.T("Hành động này không thể hoàn tác.", "This action cannot be undone."),
+            kind: ModernDialogKind.Danger,
+            confirmText: Strings.T("Xóa vĩnh viễn", "Delete permanently"),
+            cancelText: Strings.T("Hủy", "Cancel"));
 
-        if (confirm != MessageBoxResult.OK)
+        if (!confirmed)
             return;
 
         SetBusy(true, $"Đang dọn {expiredCount} tệp media rác quá 30 ngày...");
@@ -5511,6 +7275,8 @@ public partial class MainWindow : FluentWindow
         ApplicationThemeManager.Apply(tag == "Light" ? ApplicationTheme.Light : ApplicationTheme.Dark);
         UpdateActiveNavHighlight();
         RenderScrubberMarkers();
+        if (_currentSection == "storage")
+            LoadStorageStats();
     }
 
     private void LanguageCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -5525,17 +7291,75 @@ public partial class MainWindow : FluentWindow
         RefreshCurrentView();
     }
 
-    private void OnTrashRestoreAllClick(object sender, RoutedEventArgs e)
+    private async void OnTrashRestoreAllClick(object sender, RoutedEventArgs e)
     {
-        var trashed = _session.Repository.QueryMedia(onlyTrashed: true, limit: 10000);
+        var trashed = _currentMediaItems.ToList();
         if (trashed.Count == 0) return;
 
-        foreach (var item in trashed)
-            _session.Repository.RestoreFromTrash(item.Id);
+        await AnimateRemoveFromCurrentTimelineAsync(
+            trashed,
+            () =>
+            {
+                foreach (var item in trashed)
+                    _session.Repository.RestoreFromTrash(item.Id);
+                return Task.CompletedTask;
+            },
+            Strings.T($"Đã khôi phục toàn bộ {trashed.Count} tệp về Thư viện.", $"Restored all {trashed.Count} items to Library."));
+    }
 
-        ClearSelection();
-        RefreshCurrentView();
-        StatusText.Text = Strings.T($"Đã khôi phục toàn bộ {trashed.Count} tệp về Thư viện.", $"Restored all {trashed.Count} items to Library.");
+    private async void OnBulkDeletePermanentClick(object sender, RoutedEventArgs e)
+    {
+        var selected = GetSelectedMediaItems();
+        if (selected.Count == 0) return;
+
+        bool confirmed = ModernMessageDialog.ShowConfirm(
+            owner: this,
+            title: Strings.T("Xác nhận xóa vĩnh viễn — LocalVault", "Confirm permanent delete — LocalVault"),
+            headline: Strings.T(
+                $"Bạn có chắc chắn muốn xóa vĩnh viễn {selected.Count} mục đã chọn?",
+                $"Are you sure you want to permanently delete {selected.Count} selected item(s)?"),
+            subtitle: Strings.T(
+                "Tệp gốc trong ổ cứng và bản ghi cơ sở dữ liệu sẽ bị xóa hoàn toàn, KHÔNG thể khôi phục.",
+                "Original files on disk and database records will be permanently deleted and CANNOT be recovered."),
+            warningFootnote: Strings.T("Hành động này không thể hoàn tác.", "This action cannot be undone."),
+            kind: ModernDialogKind.Danger,
+            confirmText: Strings.T("Xóa vĩnh viễn", "Delete permanently"),
+            cancelText: Strings.T("Hủy", "Cancel"));
+
+        if (!confirmed)
+            return;
+
+        int deleted = 0;
+        SetBusy(true, Strings.T($"Đang xóa vĩnh viễn {selected.Count} mục...", $"Permanently deleting {selected.Count} item(s)..."));
+        MainProgressBar.Visibility = Visibility.Visible;
+        MainProgressBar.IsIndeterminate = false;
+        MainProgressBar.Maximum = selected.Count;
+        MainProgressBar.Value = 0;
+
+        try
+        {
+            var progress = new Progress<TrashCleanupProgress>(p =>
+            {
+                MainProgressBar.Value = p.Processed;
+                StatusText.Text = Strings.T($"Đang xóa vĩnh viễn ({p.Processed}/{p.Total}): {p.CurrentFileName}", $"Deleting ({p.Processed}/{p.Total}): {p.CurrentFileName}");
+            });
+
+            await AnimateRemoveFromCurrentTimelineAsync(
+                selected,
+                async () =>
+                {
+                    deleted = await _session.TrashCleanup.PurgeItemsPermanentlyAsync(selected, progress);
+                },
+                Strings.T($"Đã xóa vĩnh viễn {selected.Count} mục đã chọn.", $"Permanently deleted {selected.Count} item(s)."),
+                refreshDriveCard: true);
+
+            if (deleted > 0)
+                StatusText.Text = Strings.T($"Đã xóa vĩnh viễn {deleted} mục đã chọn.", $"Permanently deleted {deleted} item(s).");
+        }
+        finally
+        {
+            SetBusy(false, StatusText.Text);
+        }
     }
 
     private async void OnTrashEmptyAllClick(object sender, RoutedEventArgs e)
@@ -5543,16 +7367,24 @@ public partial class MainWindow : FluentWindow
         var trashed = _session.Repository.QueryMedia(onlyTrashed: true, limit: 10000);
         if (trashed.Count == 0) return;
 
-        var confirm = MessageBox.Show(
-            $"XÁC NHẬN XÓA VĨNH VIỄN\n\nBạn có chắc chắn muốn xóa vĩnh viễn toàn bộ {trashed.Count} ảnh/video trong Thùng rác không?\n\nHành động này sẽ xóa cả tệp vật lý trong thư mục media/ và KHÔNG THỂ hoàn tác!",
-            "Xóa vĩnh viễn Thùng rác — LocalVault",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning,
-            MessageBoxResult.No);
+        bool confirmed = ModernMessageDialog.ShowConfirm(
+            owner: this,
+            title: Strings.T("Xác nhận xóa vĩnh viễn — LocalVault", "Confirm permanent delete — LocalVault"),
+            headline: Strings.T(
+                $"Bạn có chắc chắn muốn xóa vĩnh viễn toàn bộ {trashed.Count} mục trong Thùng rác?",
+                $"Are you sure you want to permanently delete all {trashed.Count} item(s) in Trash?"),
+            subtitle: Strings.T(
+                "Tệp gốc trong ổ cứng và bản ghi cơ sở dữ liệu sẽ bị xóa hoàn toàn, KHÔNG thể khôi phục.",
+                "Original files on disk and database records will be permanently deleted and CANNOT be recovered."),
+            warningFootnote: Strings.T("Hành động này không thể hoàn tác.", "This action cannot be undone."),
+            kind: ModernDialogKind.Danger,
+            confirmText: Strings.T("Xóa vĩnh viễn", "Delete permanently"),
+            cancelText: Strings.T("Hủy", "Cancel"));
 
-        if (confirm != MessageBoxResult.Yes)
+        if (!confirmed)
             return;
 
+        int purged = 0;
         SetBusy(true, $"Đang xóa vĩnh viễn {trashed.Count} tệp trong Thùng rác...");
         try
         {
@@ -5563,10 +7395,17 @@ public partial class MainWindow : FluentWindow
                 StatusText.Text = $"Đang xóa vĩnh viễn [{p.Processed}/{p.Total}]: {p.CurrentFileName}";
             });
 
-            int purged = await _session.TrashCleanup.PurgeItemsPermanentlyAsync(trashed, progress);
-            ClearSelection();
-            StatusText.Text = $"Đã xóa vĩnh viễn {purged} tệp khỏi Thùng rác theo xác nhận của bạn.";
-            RefreshCurrentView();
+            await AnimateRemoveFromCurrentTimelineAsync(
+                trashed,
+                async () =>
+                {
+                    purged = await _session.TrashCleanup.PurgeItemsPermanentlyAsync(trashed, progress);
+                },
+                $"Đã xóa vĩnh viễn {trashed.Count} tệp khỏi Thùng rác.",
+                refreshDriveCard: true);
+
+            if (purged > 0)
+                StatusText.Text = $"Đã xóa vĩnh viễn {purged} tệp khỏi Thùng rác theo xác nhận của bạn.";
         }
         finally
         {
@@ -5692,7 +7531,8 @@ public partial class MainWindow : FluentWindow
     {
         if (!_session.Config.AutoScanAiAfterImport)
             return;
-        if (!_session.AiScanner.HasFaceModels && !_session.AiScanner.HasPetModels)
+        if (!_session.AiScanner.HasFaceModels && !_session.AiScanner.HasPetModels
+            && !_session.DocumentScanner.HasOcrModels && !_session.SemanticSearch.HasModels)
             return;
 
         if (_aiAutoScanDebounceTimer is null)
@@ -5730,7 +7570,17 @@ public partial class MainWindow : FluentWindow
                 {
                     var (unscannedDocs, _) = _session.Repository.GetDocumentScanPendingCounts();
                     if (unscannedDocs > 0)
+                    {
                         _session.DocumentScanner.TryStartScan(rescanAll: false);
+                        return;
+                    }
+                }
+
+                if (_session.SemanticSearch.HasModels && !_session.SemanticSearch.IsIndexing && !_session.DocumentScanner.IsRunning)
+                {
+                    var (idxSem, totalSem) = _session.SemanticSearch.GetIndexCounts();
+                    if (idxSem < totalSem)
+                        _session.SemanticSearch.TryStartIndex(reindexAll: false);
                 }
             }
             catch { }
@@ -5859,11 +7709,13 @@ public partial class MainWindow : FluentWindow
             }
             if (!_session.DocumentScanner.HasOcrModels)
             {
-                MessageBox.Show(
-                    Strings.T(
-                        $"Không tìm thấy mô hình OCR trong:\n{_session.Paths.OcrModelsDirectory}\n\nCần vie.traineddata và/hoặc eng.traineddata.",
-                        $"OCR models not found in:\n{_session.Paths.OcrModelsDirectory}"),
-                    "Documents OCR — LocalVault", MessageBoxButton.OK, MessageBoxImage.Information);
+                ModernMessageDialog.ShowInfo(
+                    owner: this,
+                    title: "Documents OCR — LocalVault",
+                    headline: Strings.T("Chưa tìm thấy mô hình OCR", "OCR models not found"),
+                    subtitle: Strings.T($"Cần có vie.traineddata và/hoặc eng.traineddata trong:\n{_session.Paths.OcrModelsDirectory}",
+                        $"Expected vie.traineddata and/or eng.traineddata in:\n{_session.Paths.OcrModelsDirectory}"),
+                    kind: ModernDialogKind.Info);
                 return;
             }
             if (_session.DocumentScanner.TryStartScan(rescanAll: false))
@@ -5882,13 +7734,18 @@ public partial class MainWindow : FluentWindow
 
         if (!_session.AiScanner.HasFaceModels && !_session.AiScanner.HasPetModels)
         {
-            MessageBox.Show(
-                Strings.T(
-                    $"Không tìm thấy mô hình AI trong:\n{_session.Paths.ModelsDirectory}\n\nVui lòng kiểm tra các tệp:\n• models\\faces\\det_500m.onnx\n• models\\faces\\w600k_mbf.onnx\n• models\\pets\\yolov8n.onnx",
-                    $"AI models not found in:\n{_session.Paths.ModelsDirectory}"),
-                "AI Local — LocalVault",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+            ModernMessageDialog.ShowInfo(
+                owner: this,
+                title: "AI Local — LocalVault",
+                headline: Strings.T("Chưa tìm thấy mô hình AI", "AI models not found"),
+                subtitle: _session.Paths.ModelsDirectory,
+                bullets: new[]
+                {
+                    new ModernDialogBullet(SymbolRegular.Document20, Color.FromRgb(71, 85, 105), "models\\faces\\det_500m.onnx"),
+                    new ModernDialogBullet(SymbolRegular.Document20, Color.FromRgb(71, 85, 105), "models\\faces\\w600k_mbf.onnx"),
+                    new ModernDialogBullet(SymbolRegular.Document20, Color.FromRgb(71, 85, 105), "models\\pets\\yolov8n.onnx")
+                },
+                kind: ModernDialogKind.Info);
             return;
         }
 
@@ -5906,13 +7763,15 @@ public partial class MainWindow : FluentWindow
         if (_currentSection == "documents")
         {
             if (_session.DocumentScanner.IsRunning) return;
-            var askDoc = MessageBox.Show(
-                Strings.T(
-                    "Quét lại OCR toàn bộ ảnh trong kho cho mục Tài liệu?\n(Các mục bạn đã đánh dấu hoặc gỡ thủ công vẫn được giữ nguyên.)",
-                    "Rescan OCR for all images in library?\n(Manual Document overrides are preserved.)"),
-                Strings.T("Quét lại OCR — LocalVault", "Rescan OCR — LocalVault"),
-                MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (askDoc == MessageBoxResult.Yes && _session.DocumentScanner.TryStartScan(rescanAll: true))
+            bool askDoc = ModernMessageDialog.ShowConfirm(
+                owner: this,
+                title: Strings.T("Quét lại OCR — LocalVault", "Rescan OCR — LocalVault"),
+                headline: Strings.T("Quét lại OCR toàn bộ ảnh trong kho cho mục Tài liệu?", "Rescan OCR for all images in library?"),
+                subtitle: Strings.T("Các mục bạn đã đánh dấu hoặc gỡ thủ công vẫn được giữ nguyên.", "Manual Document overrides are preserved."),
+                kind: ModernDialogKind.Question,
+                confirmText: Strings.T("Quét lại", "Rescan"),
+                cancelText: Strings.T("Hủy", "Cancel"));
+            if (askDoc && _session.DocumentScanner.TryStartScan(rescanAll: true))
             {
                 UpdateDocOcrBannerState();
                 StatusText.Text = Strings.T("Đang quét lại OCR toàn bộ ảnh...", "Rescanning OCR across library...");
@@ -5923,15 +7782,17 @@ public partial class MainWindow : FluentWindow
         if (_session.AiScanner.IsRunning)
             return;
 
-        var ask = MessageBox.Show(
-            Strings.T(
-                "Quét lại toàn bộ ảnh/video trong kho cho People & Pets?\n(Các nhóm đã đặt tên thủ công, người đã ẩn và ảnh thú cưng đã loại trừ vẫn được giữ nguyên.)",
-                "Rescan entire library for People & Pets?\n(Manual names, hidden people, and dismissed items are preserved.)"),
-            Strings.T("Quét lại AI — LocalVault", "Rescan AI — LocalVault"),
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Question);
+        bool ask = ModernMessageDialog.ShowConfirm(
+            owner: this,
+            title: Strings.T("Quét lại AI — LocalVault", "Rescan AI — LocalVault"),
+            headline: Strings.T("Quét lại toàn bộ ảnh/video trong kho cho Người & Thú cưng?", "Rescan entire library for People & Pets?"),
+            subtitle: Strings.T("Các nhóm đã đặt tên thủ công, người đã ẩn và ảnh thú cưng đã loại trừ vẫn được giữ nguyên.",
+                "Manual names, hidden people, and dismissed items are preserved."),
+            kind: ModernDialogKind.Question,
+            confirmText: Strings.T("Quét lại", "Rescan"),
+            cancelText: Strings.T("Hủy", "Cancel"));
 
-        if (ask != MessageBoxResult.Yes)
+        if (!ask)
             return;
 
         if (_session.AiScanner.TryStartScan(scanFaces: true, scanPets: true, rescanAll: true))
@@ -5971,10 +7832,11 @@ public partial class MainWindow : FluentWindow
             OnPersonToggleHideClick(_popupContextPerson);
     }
 
-    private void BuildPeopleCardsGrid()
+    private void BuildPeopleCardsGrid(int navVer = -1)
     {
         PeopleCardsWrap.Children.Clear();
         bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
+        int expectedNav = navVer >= 0 ? navVer : _navVersion;
 
         foreach (var person in _peopleGroups)
         {
@@ -6008,12 +7870,33 @@ public partial class MainWindow : FluentWindow
             };
 
             var avatarBmp = !string.IsNullOrWhiteSpace(person.CoverAvatarRelativePath)
-                ? LoadCachedThumbnailBitmap(person.CoverAvatarRelativePath)
+                ? TryGetCachedThumbnailOnly(person.CoverAvatarRelativePath)
                 : null;
 
             avatarCircle.Fill = avatarBmp is not null
                 ? new ImageBrush(avatarBmp) { Stretch = Stretch.UniformToFill }
                 : new SolidColorBrush(Color.FromRgb(226, 232, 240));
+
+            if (avatarBmp is null && !string.IsNullOrWhiteSpace(person.CoverAvatarRelativePath))
+            {
+                string relAvatar = person.CoverAvatarRelativePath;
+                _ = Task.Run(() =>
+                {
+                    var bmp = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(relAvatar), decodePixelHeight: 160);
+                    if (bmp is not null)
+                        _thumbCache.Set(relAvatar, bmp);
+                    return bmp;
+                }).ContinueWith(t =>
+                {
+                    if (!t.IsCompletedSuccessfully || t.Result is null || expectedNav != _navVersion)
+                        return;
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (expectedNav == _navVersion)
+                            avatarCircle.Fill = new ImageBrush(t.Result) { Stretch = Stretch.UniformToFill };
+                    }, DispatcherPriority.Background);
+                }, TaskScheduler.Default);
+            }
 
             stack.Children.Add(avatarCircle);
 
@@ -6157,9 +8040,11 @@ public partial class MainWindow : FluentWindow
 
         if (others.Count == 0)
         {
-            MessageBox.Show(
-                Strings.T("Chưa có nhóm người nào khác để gộp.", "No other people groups available to merge."),
-                "LocalVault", MessageBoxButton.OK, MessageBoxImage.Information);
+            ModernMessageDialog.ShowInfo(
+                owner: this,
+                title: "LocalVault",
+                headline: Strings.T("Chưa có nhóm người nào khác để gộp.", "No other people groups available to merge."),
+                kind: ModernDialogKind.Info);
             return;
         }
 
@@ -6179,30 +8064,49 @@ public partial class MainWindow : FluentWindow
 
     private void BuildPetFilterChips()
     {
+        int expectedNav = _navVersion;
         PetsFilterChipsPanel.Children.Clear();
-        var summaries = _session.Repository.GetPetCategorySummaries();
-        if (summaries.Count == 0)
-        {
-            PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
-            return;
-        }
+        PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
 
-        PetsFilterChipsPanel.Visibility = Visibility.Visible;
-        int totalAll = _session.Repository.QueryMediaByPets("all", limit: 10000).Count;
-
-        AddPetFilterChip("all", Strings.T($"Tất cả ({totalAll})", $"All ({totalAll})"));
-        foreach (var s in summaries)
+        _ = Task.Run(() =>
         {
-            string label = s.PetKind switch
+            var summaries = _session.Repository.GetPetCategorySummaries();
+            int totalAll = summaries.Count > 0 ? _session.Repository.QueryMediaByPets("all", limit: 10000).Count : 0;
+            return (Summaries: summaries, TotalAll: totalAll);
+        }).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully || expectedNav != _navVersion)
+                return;
+
+            var (summaries, totalAll) = t.Result;
+            Dispatcher.BeginInvoke(() =>
             {
-                "dog" => Strings.T($"Chó ({s.MediaCount})", $"Dogs ({s.MediaCount})"),
-                "cat" => Strings.T($"Mèo ({s.MediaCount})", $"Cats ({s.MediaCount})"),
-                "bird" => Strings.T($"Chim ({s.MediaCount})", $"Birds ({s.MediaCount})"),
-                "horse" => Strings.T($"Ngựa ({s.MediaCount})", $"Horses ({s.MediaCount})"),
-                _ => Strings.T($"Thú khác ({s.MediaCount})", $"Other pets ({s.MediaCount})")
-            };
-            AddPetFilterChip(s.PetKind, label);
-        }
+                if (expectedNav != _navVersion || _currentSection != "pets")
+                    return;
+
+                PetsFilterChipsPanel.Children.Clear();
+                if (summaries.Count == 0)
+                {
+                    PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
+                    return;
+                }
+
+                PetsFilterChipsPanel.Visibility = Visibility.Visible;
+                AddPetFilterChip("all", Strings.T($"Tất cả ({totalAll})", $"All ({totalAll})"));
+                foreach (var s in summaries)
+                {
+                    string label = s.PetKind switch
+                    {
+                        "dog" => Strings.T($"Chó ({s.MediaCount})", $"Dogs ({s.MediaCount})"),
+                        "cat" => Strings.T($"Mèo ({s.MediaCount})", $"Cats ({s.MediaCount})"),
+                        "bird" => Strings.T($"Chim ({s.MediaCount})", $"Birds ({s.MediaCount})"),
+                        "horse" => Strings.T($"Ngựa ({s.MediaCount})", $"Horses ({s.MediaCount})"),
+                        _ => Strings.T($"Thú khác ({s.MediaCount})", $"Other pets ({s.MediaCount})")
+                    };
+                    AddPetFilterChip(s.PetKind, label);
+                }
+            }, DispatcherPriority.Background);
+        }, TaskScheduler.Default);
     }
 
     private void AddPetFilterChip(string kindKey, string label)
@@ -6228,40 +8132,55 @@ public partial class MainWindow : FluentWindow
         PetsFilterChipsPanel.Children.Add(btn);
     }
 
-    private void OnBulkAiDismissClick(object sender, RoutedEventArgs e)
+    private async void OnBulkAiDismissClick(object sender, RoutedEventArgs e)
     {
         var selected = GetSelectedMediaItems();
         if (selected.Count == 0) return;
 
         if (_currentSection == "people" && _selectedPersonId.HasValue)
         {
-            foreach (var item in selected)
-                _session.Repository.RemoveMediaFromPerson(_selectedPersonId.Value, item.Id);
-            ClearSelection();
-            RefreshCurrentView();
-            StatusText.Text = Strings.T(
-                $"Đã gỡ {selected.Count} mục khỏi nhóm người này (ảnh gốc được giữ nguyên).",
-                $"Removed {selected.Count} item(s) from this person.");
+            long personId = _selectedPersonId.Value;
+            await AnimateRemoveFromCurrentTimelineAsync(
+                selected,
+                () =>
+                {
+                    foreach (var item in selected)
+                        _session.Repository.RemoveMediaFromPerson(personId, item.Id);
+                    return Task.CompletedTask;
+                },
+                Strings.T(
+                    $"Đã gỡ {selected.Count} mục khỏi nhóm người này (ảnh gốc được giữ nguyên).",
+                    $"Removed {selected.Count} item(s) from this person."));
         }
         else if (_currentSection == "pets")
         {
-            foreach (var item in selected)
-                _session.Repository.DismissPetForMedia(item.Id);
-            ClearSelection();
-            RefreshCurrentView();
-            StatusText.Text = Strings.T(
-                $"Đã đánh dấu {selected.Count} mục không phải thú cưng (ảnh gốc được giữ nguyên).",
-                $"Dismissed {selected.Count} item(s) from Pets.");
+            await AnimateRemoveFromCurrentTimelineAsync(
+                selected,
+                () =>
+                {
+                    foreach (var item in selected)
+                        _session.Repository.DismissPetForMedia(item.Id);
+                    return Task.CompletedTask;
+                },
+                Strings.T(
+                    $"Đã đánh dấu {selected.Count} mục không phải thú cưng (ảnh gốc được giữ nguyên).",
+                    $"Dismissed {selected.Count} item(s) from Pets."));
+            BuildPetFilterChips();
         }
         else if (_currentSection == "documents")
         {
-            foreach (var item in selected)
-                _session.Repository.SetMediaDocumentManualOverride(item.Id, isDocument: false);
-            ClearSelection();
-            RefreshCurrentView();
-            StatusText.Text = Strings.T(
-                $"Đã gỡ {selected.Count} mục khỏi Tài liệu (giữ nguyên ảnh gốc & văn bản OCR).",
-                $"Removed {selected.Count} item(s) from Documents.");
+            await AnimateRemoveFromCurrentTimelineAsync(
+                selected,
+                () =>
+                {
+                    foreach (var item in selected)
+                        _session.Repository.SetMediaDocumentManualOverride(item.Id, isDocument: false);
+                    return Task.CompletedTask;
+                },
+                Strings.T(
+                    $"Đã gỡ {selected.Count} mục khỏi Tài liệu (giữ nguyên ảnh gốc & văn bản OCR).",
+                    $"Removed {selected.Count} item(s) from Documents."));
+            BuildDocumentFilterChips();
         }
     }
 
@@ -6308,7 +8227,103 @@ public partial class MainWindow : FluentWindow
 
             if (_currentSection == "documents")
                 RefreshCurrentView();
+
+            if (string.IsNullOrWhiteSpace(result.ErrorMessage) && result.StageName == "Done" && _session.Config.AutoScanAiAfterImport && !_session.ImportQueue.GetSnapshot().IsBusy)
+            {
+                ScheduleProactiveAiAutoScan(delayMs: 1200);
+            }
         });
+    }
+
+    private void RefreshSemanticSettingsCardAsync()
+    {
+        if (!_session.SemanticSearch.HasModels)
+        {
+            SemanticIndexStatusText.Text = Strings.T(
+                "Chưa tìm thấy mô hình tìm kiếm ngữ nghĩa trong models/semantic/.",
+                "Semantic search models not found in models/semantic/.");
+            BtnSemanticIndexToggle.IsEnabled = false;
+            SemanticIndexProgressBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        BtnSemanticIndexToggle.IsEnabled = true;
+        if (_session.SemanticSearch.IsIndexing)
+        {
+            ApplySemanticProgressToUi(_session.SemanticSearch.LatestProgress);
+            return;
+        }
+
+        _ = Task.Run(() => _session.SemanticSearch.GetIndexCounts()).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully) return;
+            var (idx, total) = t.Result;
+            Dispatcher.BeginInvoke(() =>
+            {
+                SemanticIndexProgressBar.Visibility = Visibility.Collapsed;
+                BtnSemanticIndexToggle.Content = Strings.T("Lập chỉ mục tìm kiếm AI", "Index AI Search");
+                BtnSemanticIndexToggle.Appearance = ControlAppearance.Primary;
+                SemanticIndexStatusText.Text = idx >= total && total > 0
+                    ? Strings.T($"Đã sẵn sàng: {idx:N0} / {total:N0} mục đã được lập chỉ mục.", $"Ready: {idx:N0} / {total:N0} items indexed.")
+                    : Strings.T($"Đã lập chỉ mục: {idx:N0} / {total:N0} mục.", $"Indexed: {idx:N0} / {total:N0} items.");
+            }, DispatcherPriority.Background);
+        }, TaskScheduler.Default);
+    }
+
+    private void OnSemanticIndexToggleClick(object sender, RoutedEventArgs e)
+    {
+        if (_session.SemanticSearch.IsIndexing)
+        {
+            _session.SemanticSearch.CancelIndex();
+            return;
+        }
+
+        if (!_session.SemanticSearch.HasModels)
+            return;
+
+        _session.SemanticSearch.TryStartIndex(reindexAll: false);
+        BtnSemanticIndexToggle.Content = Strings.T("Dừng lập chỉ mục", "Stop indexing");
+        BtnSemanticIndexToggle.Appearance = ControlAppearance.Danger;
+    }
+
+    private void OnSemanticIndexProgressChanged(LocalVault.Core.AI.SemanticIndexProgress p)
+    {
+        Dispatcher.BeginInvoke(() => ApplySemanticProgressToUi(p), DispatcherPriority.Background);
+    }
+
+    private void OnSemanticIndexCompleted(LocalVault.Core.AI.SemanticIndexProgress p)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            ApplySemanticProgressToUi(p);
+            if (!string.IsNullOrWhiteSpace(p.ErrorMessage))
+                StatusText.Text = Strings.T($"Lỗi lập chỉ mục tìm kiếm AI: {p.ErrorMessage}", $"Semantic index error: {p.ErrorMessage}");
+            else if (p.StageName == "Done" && p.IndexedCount > 0)
+                StatusText.Text = Strings.T($"Đã lập chỉ mục tìm kiếm thông minh cho {p.IndexedCount:N0} mục mới.", $"Indexed {p.IndexedCount:N0} new items for smart search.");
+
+            if (_currentSection == "settings")
+                RefreshSemanticSettingsCardAsync();
+        }, DispatcherPriority.Background);
+    }
+
+    private void ApplySemanticProgressToUi(LocalVault.Core.AI.SemanticIndexProgress p)
+    {
+        if (p.IsRunning)
+        {
+            SemanticIndexProgressBar.Visibility = Visibility.Visible;
+            SemanticIndexProgressBar.Value = p.ProgressPercent;
+            SemanticIndexStatusText.Text = Strings.T(
+                $"Đang lập chỉ mục tìm kiếm AI ({p.Processed:N0}/{p.Total:N0}): {p.CurrentItemName}",
+                $"Indexing smart search ({p.Processed:N0}/{p.Total:N0}): {p.CurrentItemName}");
+            BtnSemanticIndexToggle.Content = Strings.T("Dừng lập chỉ mục", "Stop indexing");
+            BtnSemanticIndexToggle.Appearance = ControlAppearance.Danger;
+        }
+        else
+        {
+            SemanticIndexProgressBar.Visibility = Visibility.Collapsed;
+            BtnSemanticIndexToggle.Content = Strings.T("Lập chỉ mục tìm kiếm AI", "Index AI Search");
+            BtnSemanticIndexToggle.Appearance = ControlAppearance.Primary;
+        }
     }
 
     private void UpdateDocOcrBannerState()
@@ -6365,18 +8380,38 @@ public partial class MainWindow : FluentWindow
 
     private void BuildDocumentFilterChips()
     {
+        int expectedNav = _navVersion;
         PetsFilterChipsPanel.Children.Clear();
-        int docCount = _session.Repository.QueryDocuments("docs", limit: 100000).Count;
-        int hasTextCount = _session.Repository.QueryDocuments("has_text", limit: 100000).Count;
-        if (docCount == 0 && hasTextCount == 0)
-        {
-            PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
-            return;
-        }
+        PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
 
-        PetsFilterChipsPanel.Visibility = Visibility.Visible;
-        AddDocFilterChip("docs", Strings.T($"Tài liệu & Giấy tờ ({docCount})", $"Documents ({docCount})"));
-        AddDocFilterChip("has_text", Strings.T($"Mọi ảnh có chữ OCR ({hasTextCount})", $"All OCR text ({hasTextCount})"));
+        _ = Task.Run(() =>
+        {
+            int docCount = _session.Repository.QueryDocuments("docs", limit: 100000).Count;
+            int hasTextCount = _session.Repository.QueryDocuments("has_text", limit: 100000).Count;
+            return (DocCount: docCount, HasTextCount: hasTextCount);
+        }).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully || expectedNav != _navVersion)
+                return;
+
+            var (docCount, hasTextCount) = t.Result;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (expectedNav != _navVersion || _currentSection != "documents")
+                    return;
+
+                PetsFilterChipsPanel.Children.Clear();
+                if (docCount == 0 && hasTextCount == 0)
+                {
+                    PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
+                    return;
+                }
+
+                PetsFilterChipsPanel.Visibility = Visibility.Visible;
+                AddDocFilterChip("docs", Strings.T($"Tài liệu & Giấy tờ ({docCount})", $"Documents ({docCount})"));
+                AddDocFilterChip("has_text", Strings.T($"Mọi ảnh có chữ OCR ({hasTextCount})", $"All OCR text ({hasTextCount})"));
+            }, DispatcherPriority.Background);
+        }, TaskScheduler.Default);
     }
 
     private void AddDocFilterChip(string mode, string label)
@@ -6433,9 +8468,10 @@ public partial class MainWindow : FluentWindow
     private string? _selectedPlaceKey;
     private List<PlaceGroup> _placeGroups = new();
 
-    private void BuildPlacesCardsGrid()
+    private void BuildPlacesCardsGrid(int navVer = -1)
     {
         PlacesCardsWrap.Children.Clear();
+        int expectedNav = navVer >= 0 ? navVer : _navVersion;
 
         foreach (var place in _placeGroups)
         {
@@ -6458,12 +8494,12 @@ public partial class MainWindow : FluentWindow
 
             var tileGrid = new Grid();
 
-            // Ảnh bìa full-bleed
+            // Ảnh bìa full-bleed (nạp bất đồng bộ nếu chưa nằm trong cache RAM để chuyển tab tức thì!)
             var coverBmp = !string.IsNullOrWhiteSpace(place.CoverThumbnailRelativePath)
-                ? LoadCachedThumbnailBitmap(place.CoverThumbnailRelativePath)
+                ? TryGetCachedThumbnailOnly(place.CoverThumbnailRelativePath)
                 : null;
 
-            if (coverBmp is not null)
+            if (!string.IsNullOrWhiteSpace(place.CoverThumbnailRelativePath))
             {
                 var imgScale = new ScaleTransform(1.0, 1.0);
                 var coverImg = new System.Windows.Controls.Image
@@ -6478,6 +8514,27 @@ public partial class MainWindow : FluentWindow
 
                 tileBorder.MouseEnter += (_, _) => { imgScale.ScaleX = 1.04; imgScale.ScaleY = 1.04; };
                 tileBorder.MouseLeave += (_, _) => { imgScale.ScaleX = 1.0; imgScale.ScaleY = 1.0; };
+
+                if (coverBmp is null)
+                {
+                    string relCover = place.CoverThumbnailRelativePath;
+                    _ = Task.Run(() =>
+                    {
+                        var bmp = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(relCover), decodePixelHeight: 220);
+                        if (bmp is not null)
+                            _thumbCache.Set(relCover, bmp);
+                        return bmp;
+                    }).ContinueWith(t =>
+                    {
+                        if (!t.IsCompletedSuccessfully || t.Result is null || expectedNav != _navVersion)
+                            return;
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (expectedNav == _navVersion)
+                                coverImg.Source = t.Result;
+                        }, DispatcherPriority.Background);
+                    }, TaskScheduler.Default);
+                }
             }
             else
             {

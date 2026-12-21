@@ -35,6 +35,7 @@ public sealed class MediaItem
 {
     public long Id { get; set; }
     public string Sha256 { get; set; } = string.Empty;
+    public string? PartialHash { get; set; }
     public string? PerceptualHash { get; set; }
     public string RelativePath { get; set; } = string.Empty;
     public string? LiveVideoRelativePath { get; set; }
@@ -77,6 +78,7 @@ public sealed class Album
     public DateTime CreatedAtUtc { get; set; }
     public int MediaCount { get; set; }
     public string? CoverThumbnailRelativePath { get; set; }
+    public bool IsLocked { get; set; }
 }
 
 public sealed class ImportJob
@@ -173,16 +175,28 @@ public sealed class RecoveryReport
 
 public sealed class VaultStorageStats
 {
+    public string DriveRoot { get; set; } = string.Empty;
+    public string DriveFormat { get; set; } = string.Empty;
+    public DriveType DriveType { get; set; } = DriveType.Unknown;
+    public bool IsDriveReady { get; set; }
     public long DriveTotalBytes { get; set; }
     public long DriveFreeBytes { get; set; }
     public long MediaBytes { get; set; }
+    public long PhotoBytes { get; set; }
+    public long VideoBytes { get; set; }
+    public long LivePhotoBytes { get; set; }
+    public long TrashBytes { get; set; }
+    public long AppBytes { get; set; }
+    public long OtherDriveBytes { get; set; }
     public long ThumbnailBytes { get; set; }
     public long StagingBytes { get; set; }
     public long DatabaseBytes { get; set; }
     public int TotalActiveMediaCount { get; set; }
     public int ImageCount { get; set; }
     public int VideoCount { get; set; }
+    public int LivePhotoCount { get; set; }
     public int PendingDuplicateCount { get; set; }
+    public int PendingDuplicateGroupCount { get; set; }
     public int TrashCount { get; set; }
     public int AlbumCount { get; set; }
 }

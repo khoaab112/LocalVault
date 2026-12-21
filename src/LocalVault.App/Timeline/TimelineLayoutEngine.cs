@@ -123,6 +123,11 @@ public sealed class TimelineTileViewModel : INotifyPropertyChanged
         _thumbRequested = false;
     }
 
+    public void NotifyFavoriteChanged()
+    {
+        OnPropertyChanged(nameof(FavoriteBadgeVisibility));
+    }
+
     public Visibility VideoBadgeVisibility => Item.MediaType == MediaKind.Video ? Visibility.Visible : Visibility.Collapsed;
     public Visibility LivePhotoBadgeVisibility => Item.MediaType == MediaKind.LivePhoto ? Visibility.Visible : Visibility.Collapsed;
     public Visibility FavoriteBadgeVisibility => Item.IsFavorite ? Visibility.Visible : Visibility.Collapsed;

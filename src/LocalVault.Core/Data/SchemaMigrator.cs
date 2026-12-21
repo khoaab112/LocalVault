@@ -44,6 +44,21 @@ public static class SchemaMigrator
         {
             ApplyV5(conn);
         }
+
+        if (currentVersion < 6)
+        {
+            ApplyV6(conn);
+        }
+
+        if (currentVersion < 7)
+        {
+            ApplyV7(conn);
+        }
+
+        if (currentVersion < 8)
+        {
+            ApplyV8(conn);
+        }
     }
 
     private static int GetCurrentVersion(SqliteConnection conn)
@@ -310,6 +325,97 @@ public static class SchemaMigrator
             );
 
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (5, datetime('now'));
+            """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyV6(SqliteConnection conn)
+    {
+        bool hasIsLocked = false;
+        using (var check = conn.CreateCommand())
+        {
+            check.CommandText = "PRAGMA table_info(albums);";
+            using var r = check.ExecuteReader();
+            while (r.Read())
+            {
+                if (string.Equals(r.GetString(1), "is_locked", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasIsLocked = true;
+                    break;
+                }
+            }
+        }
+
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = hasIsLocked
+            ? "INSERT INTO schema_migrations(version, applied_at_utc) VALUES (6, datetime('now'));"
+            : """
+              ALTER TABLE albums ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0;
+              CREATE INDEX IF NOT EXISTS idx_albums_is_locked ON albums(is_locked);
+              INSERT INTO schema_migrations(version, applied_at_utc) VALUES (6, datetime('now'));
+              """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyV7(SqliteConnection conn)
+    {
+        bool hasPartialHash = false;
+        using (var check = conn.CreateCommand())
+        {
+            check.CommandText = "PRAGMA table_info(media_items);";
+            using var r = check.ExecuteReader();
+            while (r.Read())
+            {
+                if (string.Equals(r.GetString(1), "partial_hash", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasPartialHash = true;
+                    break;
+                }
+            }
+        }
+
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = hasPartialHash
+            ? """
+              CREATE INDEX IF NOT EXISTS idx_media_file_size ON media_items(file_size);
+              CREATE INDEX IF NOT EXISTS idx_media_partial_hash ON media_items(partial_hash);
+              CREATE INDEX IF NOT EXISTS idx_media_phash ON media_items(perceptual_hash);
+              INSERT INTO schema_migrations(version, applied_at_utc) VALUES (7, datetime('now'));
+              """
+            : """
+              ALTER TABLE media_items ADD COLUMN partial_hash TEXT NULL;
+              CREATE INDEX IF NOT EXISTS idx_media_file_size ON media_items(file_size);
+              CREATE INDEX IF NOT EXISTS idx_media_partial_hash ON media_items(partial_hash);
+              CREATE INDEX IF NOT EXISTS idx_media_phash ON media_items(perceptual_hash);
+              INSERT INTO schema_migrations(version, applied_at_utc) VALUES (7, datetime('now'));
+              """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyV8(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS media_semantic_embeddings (
+                media_id INTEGER PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                embedding BLOB NOT NULL,
+                indexed_at_utc TEXT NOT NULL,
+                FOREIGN KEY (media_id) REFERENCES media_items(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_semantic_model ON media_semantic_embeddings(model_id);
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (8, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
         tx.Commit();

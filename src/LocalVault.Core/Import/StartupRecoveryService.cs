@@ -30,7 +30,12 @@ public sealed class StartupRecoveryService
         var unfinished = _repo.GetUnfinishedImportItems();
         foreach (var item in unfinished)
         {
-            if (!string.IsNullOrWhiteSpace(item.TempPartRelativePath))
+            bool isSameVolumeMove = string.Equals(
+                item.TempPartRelativePath,
+                VaultImportService.SameVolumeMoveMarker,
+                StringComparison.Ordinal);
+
+            if (!isSameVolumeMove && !string.IsNullOrWhiteSpace(item.TempPartRelativePath))
             {
                 string partFull = _paths.ToFullPath(item.TempPartRelativePath);
                 if (File.Exists(partFull))
@@ -56,14 +61,55 @@ public sealed class StartupRecoveryService
                     report.RecoveredOrphanedRecords++;
                     report.Notes.Add($"Đã xác nhận hoàn tất bản ghi '{item.TargetRelativePath}'.");
                 }
+                else if (isSameVolumeMove)
+                {
+                    // CỰC KỲ QUAN TRỌNG: Phiên Move cùng ổ bị ngắt giữa chừng -> TUYỆT ĐỐI KHÔNG XÓA tệp gốc!
+                    // Khôi phục tệp về đúng đường dẫn nguồn ban đầu (nếu chưa có tệp trùng tại đó).
+                    string orphanFull = _paths.ToFullPath(item.TargetRelativePath);
+                    if (File.Exists(orphanFull) && !string.IsNullOrWhiteSpace(item.SourceIdentifier))
+                    {
+                        try
+                        {
+                            var attrs = File.GetAttributes(orphanFull);
+                            if ((attrs & FileAttributes.ReadOnly) != 0)
+                                File.SetAttributes(orphanFull, attrs & ~FileAttributes.ReadOnly);
+
+                            string? srcDir = Path.GetDirectoryName(item.SourceIdentifier);
+                            if (!string.IsNullOrEmpty(srcDir))
+                                Directory.CreateDirectory(srcDir);
+
+                            if (!File.Exists(item.SourceIdentifier))
+                            {
+                                File.Move(orphanFull, item.SourceIdentifier, overwrite: false);
+                                report.Notes.Add($"Đã khôi phục an toàn tệp di chuyển dở dang về vị trí gốc '{item.SourceIdentifier}'.");
+                            }
+                            else
+                            {
+                                report.Notes.Add($"Giữ nguyên tệp di chuyển dở dang tại '{item.TargetRelativePath}' (đường dẫn gốc đã tồn tại).");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            report.Notes.Add($"Giữ nguyên tệp di chuyển dở dang tại '{item.TargetRelativePath}': {ex.Message}");
+                        }
+                    }
+
+                    _repo.UpdateImportItemState(item.Id, ImportItemState.Failed,
+                        tempPartRelativePath: VaultImportService.SameVolumeMoveMarker,
+                        errorMessage: "Gián đoạn khi di chuyển cùng ổ; đã bảo toàn và khôi phục tệp gốc.");
+                    report.RecoveredOrphanedRecords++;
+                }
                 else
                 {
-                    // File đã move vào media/ nhưng DB chưa kịp insert media_items -> dọn file mồ côi để lần resume nhập sạch lại
+                    // File copy đã move vào media/ nhưng DB chưa kịp insert media_items -> dọn file mồ côi để lần resume nhập sạch lại
                     string orphanFull = _paths.ToFullPath(item.TargetRelativePath);
                     if (File.Exists(orphanFull))
                     {
                         try
                         {
+                            var attrs = File.GetAttributes(orphanFull);
+                            if ((attrs & FileAttributes.ReadOnly) != 0)
+                                File.SetAttributes(orphanFull, attrs & ~FileAttributes.ReadOnly);
                             File.Delete(orphanFull);
                             report.Notes.Add($"Đã dọn tệp mồ côi chưa commit '{item.TargetRelativePath}'.");
                         }
@@ -81,7 +127,9 @@ public sealed class StartupRecoveryService
             else
             {
                 _repo.UpdateImportItemState(item.Id, ImportItemState.Failed,
-                    errorMessage: "Phiên nhập bị gián đoạn đột ngột; đã dọn tệp tạm .part.");
+                    errorMessage: isSameVolumeMove
+                        ? "Phiên di chuyển bị gián đoạn trước khi chuyển tệp; tệp gốc vẫn an toàn."
+                        : "Phiên nhập bị gián đoạn đột ngột; đã dọn tệp tạm .part.");
                 report.RecoveredOrphanedRecords++;
             }
         }

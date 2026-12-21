@@ -19,7 +19,7 @@ public sealed class VaultRepository
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO media_items (
-                sha256, perceptual_hash, relative_path, live_video_relative_path, live_pair_key, thumbnail_relative_path,
+                sha256, partial_hash, perceptual_hash, relative_path, live_video_relative_path, live_pair_key, thumbnail_relative_path,
                 original_file_name, media_type, extension, file_size,
                 width, height, duration_ms, orientation,
                 date_taken_utc, date_taken_source, imported_at_utc, source_modified_at_utc,
@@ -27,7 +27,7 @@ public sealed class VaultRepository
                 description, raw_takeout_json, takeout_match_key, waiting_takeout_metadata,
                 is_favorite, is_archived, is_locked, trashed_at_utc
             ) VALUES (
-                $sha256, $phash, $relPath, $liveRelPath, $livePairKey, $thumbPath,
+                $sha256, $partialHash, $phash, $relPath, $liveRelPath, $livePairKey, $thumbPath,
                 $origName, $mediaType, $ext, $fileSize,
                 $width, $height, $durationMs, $orientation,
                 $dateTaken, $dateSource, $importedAt, $srcMod,
@@ -39,6 +39,7 @@ public sealed class VaultRepository
             """;
 
         cmd.Parameters.AddWithValue("$sha256", item.Sha256);
+        cmd.Parameters.AddWithValue("$partialHash", (object?)item.PartialHash ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$phash", (object?)item.PerceptualHash ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$relPath", item.RelativePath);
         cmd.Parameters.AddWithValue("$liveRelPath", (object?)item.LiveVideoRelativePath ?? DBNull.Value);
@@ -75,20 +76,101 @@ public sealed class VaultRepository
         return item.Id;
     }
 
-    public MediaItem? FindActiveBySha256(string sha256)
+    public MediaItem? FindActiveBySha256(string sha256, bool? onlyLocked = null)
     {
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        string lockFilter = onlyLocked.HasValue ? " AND COALESCE(is_locked, 0) = $locked" : string.Empty;
+        cmd.CommandText = $"""
             SELECT * FROM media_items
-            WHERE sha256 = $sha256 AND trashed_at_utc IS NULL
+            WHERE sha256 = $sha256 AND trashed_at_utc IS NULL{lockFilter}
             ORDER BY id ASC
             LIMIT 1;
             """;
         cmd.Parameters.AddWithValue("$sha256", sha256);
+        if (onlyLocked.HasValue)
+            cmd.Parameters.AddWithValue("$locked", onlyLocked.Value ? 1 : 0);
 
         using var reader = cmd.ExecuteReader();
         return reader.Read() ? MapMediaItem(reader) : null;
+    }
+
+    public List<MediaItem> FindActiveByFileSize(long fileSize, bool? onlyLocked = null)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        string lockFilter = onlyLocked.HasValue ? " AND COALESCE(is_locked, 0) = $locked" : string.Empty;
+        cmd.CommandText = $"""
+            SELECT * FROM media_items
+            WHERE file_size = $size AND trashed_at_utc IS NULL{lockFilter}
+            ORDER BY id ASC;
+            """;
+        cmd.Parameters.AddWithValue("$size", fileSize);
+        if (onlyLocked.HasValue)
+            cmd.Parameters.AddWithValue("$locked", onlyLocked.Value ? 1 : 0);
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add(MapMediaItem(reader));
+        return list;
+    }
+
+    public void UpdateMediaPartialHash(long mediaId, string partialHash)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE media_items SET partial_hash = $ph WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$ph", partialHash);
+        cmd.Parameters.AddWithValue("$id", mediaId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void UpdateMediaPerceptualHash(long mediaId, string perceptualHash)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE media_items SET perceptual_hash = $ph WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$ph", perceptualHash);
+        cmd.Parameters.AddWithValue("$id", mediaId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public List<MediaItem> GetActiveImagesForPerceptualScan(bool onlyLocked = false)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT * FROM media_items
+            WHERE trashed_at_utc IS NULL
+              AND media_type IN (0, 2)
+              AND COALESCE(is_locked, 0) = $locked
+            ORDER BY id ASC;
+            """;
+        cmd.Parameters.AddWithValue("$locked", onlyLocked ? 1 : 0);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add(MapMediaItem(reader));
+        return list;
+    }
+
+    public bool HasExistingSimilarPairRecord(long mediaIdA, long mediaIdB)
+    {
+        string tagA = $"vault_media:{mediaIdA}";
+        string tagB = $"vault_media:{mediaIdB}";
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT COUNT(1) FROM duplicate_candidates
+            WHERE (existing_media_id = $idA AND incoming_source_display = $tagB)
+               OR (existing_media_id = $idB AND incoming_source_display = $tagA);
+            """;
+        cmd.Parameters.AddWithValue("$idA", mediaIdA);
+        cmd.Parameters.AddWithValue("$idB", mediaIdB);
+        cmd.Parameters.AddWithValue("$tagA", tagA);
+        cmd.Parameters.AddWithValue("$tagB", tagB);
+        return Convert.ToInt32(cmd.ExecuteScalar()) > 0;
     }
 
     public MediaItem? GetMediaById(long id)
@@ -102,15 +184,19 @@ public sealed class VaultRepository
         return reader.Read() ? MapMediaItem(reader) : null;
     }
 
-    public List<MediaItem> FindWaitingTakeoutMediaByKey(string matchKey)
+    public List<MediaItem> FindWaitingTakeoutMediaByKey(string matchKey, bool isLocked = false)
     {
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT * FROM media_items
-            WHERE takeout_match_key = $key AND waiting_takeout_metadata = 1 AND trashed_at_utc IS NULL;
+            WHERE takeout_match_key = $key
+              AND waiting_takeout_metadata = 1
+              AND trashed_at_utc IS NULL
+              AND COALESCE(is_locked, 0) = $locked;
             """;
         cmd.Parameters.AddWithValue("$key", matchKey);
+        cmd.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
 
         var list = new List<MediaItem>();
         using var reader = cmd.ExecuteReader();
@@ -119,7 +205,7 @@ public sealed class VaultRepository
         return list;
     }
 
-    public List<MediaItem> FindPairingCandidateImages(string livePairKey)
+    public List<MediaItem> FindPairingCandidateImages(string livePairKey, bool isLocked = false)
     {
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
@@ -129,9 +215,11 @@ public sealed class VaultRepository
               AND media_type = 0
               AND live_video_relative_path IS NULL
               AND trashed_at_utc IS NULL
+              AND COALESCE(is_locked, 0) = $locked
             ORDER BY id DESC;
             """;
         cmd.Parameters.AddWithValue("$key", livePairKey);
+        cmd.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
 
         var list = new List<MediaItem>();
         using var reader = cmd.ExecuteReader();
@@ -140,7 +228,7 @@ public sealed class VaultRepository
         return list;
     }
 
-    public List<MediaItem> FindPairingCandidateShortVideos(string livePairKey, long maxDurationMs = 6500)
+    public List<MediaItem> FindPairingCandidateShortVideos(string livePairKey, long maxDurationMs = 6500, bool isLocked = false)
     {
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
@@ -149,11 +237,13 @@ public sealed class VaultRepository
             WHERE live_pair_key = $key
               AND media_type = 1
               AND trashed_at_utc IS NULL
+              AND COALESCE(is_locked, 0) = $locked
               AND LOWER(extension) IN ('.mov', '.mp4')
               AND (duration_ms IS NULL OR duration_ms <= $maxDur)
             ORDER BY id DESC;
             """;
         cmd.Parameters.AddWithValue("$key", livePairKey);
+        cmd.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
         cmd.Parameters.AddWithValue("$maxDur", maxDurationMs);
 
         var list = new List<MediaItem>();
@@ -259,6 +349,9 @@ public sealed class VaultRepository
         bool onlyScreenshotsHeuristic = false,
         long? albumId = null,
         bool sortByImportedAt = false,
+        int? yearFilter = null,
+        string? cameraFilter = null,
+        string? placeFilter = null,
         int limit = 500,
         int offset = 0)
     {
@@ -307,6 +400,24 @@ public sealed class VaultRepository
         {
             clauses.Add("m.media_type = $kind");
             cmd.Parameters.AddWithValue("$kind", (int)kindFilter.Value);
+        }
+
+        if (yearFilter.HasValue)
+        {
+            clauses.Add("substr(COALESCE(m.date_taken_utc, m.imported_at_utc), 1, 4) = $yearStr");
+            cmd.Parameters.AddWithValue("$yearStr", yearFilter.Value.ToString("D4"));
+        }
+
+        if (!string.IsNullOrWhiteSpace(cameraFilter))
+        {
+            clauses.Add("COALESCE(m.camera_model, '') = $camFilter");
+            cmd.Parameters.AddWithValue("$camFilter", cameraFilter.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(placeFilter))
+        {
+            clauses.Add("COALESCE(m.place_city, '') = $placeFilter");
+            cmd.Parameters.AddWithValue("$placeFilter", placeFilter.Trim());
         }
 
         if (!string.IsNullOrWhiteSpace(searchQuery))
@@ -448,7 +559,7 @@ public sealed class VaultRepository
         return cmd.ExecuteScalar() is not null;
     }
 
-    public long CreateAlbumStrict(string name)
+    public long CreateAlbumStrict(string name, bool isLocked = false)
     {
         string trimmed = name.Trim();
         if (string.IsNullOrEmpty(trimmed))
@@ -460,11 +571,12 @@ public sealed class VaultRepository
         using var conn = _factory.OpenConnection();
         using var ins = conn.CreateCommand();
         ins.CommandText = """
-            INSERT INTO albums(name, created_at_utc) VALUES ($name, $now);
+            INSERT INTO albums(name, created_at_utc, is_locked) VALUES ($name, $now, $locked);
             SELECT last_insert_rowid();
             """;
         ins.Parameters.AddWithValue("$name", trimmed);
         ins.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+        ins.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
         return Convert.ToInt64(ins.ExecuteScalar());
     }
 
@@ -507,26 +619,32 @@ public sealed class VaultRepository
         tx.Commit();
     }
 
-    public long GetOrCreateAlbum(string name)
+    public long GetOrCreateAlbum(string name, bool isLocked = false)
     {
         string trimmed = name.Trim();
         using var conn = _factory.OpenConnection();
         using (var find = conn.CreateCommand())
         {
-            find.CommandText = "SELECT id FROM albums WHERE name = $name COLLATE NOCASE LIMIT 1;";
+            find.CommandText = "SELECT id, COALESCE(is_locked, 0) FROM albums WHERE name = $name COLLATE NOCASE LIMIT 1;";
             find.Parameters.AddWithValue("$name", trimmed);
-            object? existing = find.ExecuteScalar();
-            if (existing is not null && existing != DBNull.Value)
-                return Convert.ToInt64(existing);
+            using var r = find.ExecuteReader();
+            if (r.Read())
+            {
+                bool existingLocked = r.GetInt32(1) == 1;
+                if (existingLocked == isLocked)
+                    return r.GetInt64(0);
+                throw new InvalidOperationException($"Tên album \"{trimmed}\" đang được dùng ở vùng khác.");
+            }
         }
 
         using var ins = conn.CreateCommand();
         ins.CommandText = """
-            INSERT INTO albums(name, created_at_utc) VALUES ($name, $now);
+            INSERT INTO albums(name, created_at_utc, is_locked) VALUES ($name, $now, $locked);
             SELECT last_insert_rowid();
             """;
         ins.Parameters.AddWithValue("$name", trimmed);
         ins.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+        ins.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
         return Convert.ToInt64(ins.ExecuteScalar());
     }
 
@@ -544,27 +662,34 @@ public sealed class VaultRepository
         cmd.ExecuteNonQuery();
     }
 
-    public List<Album> GetAlbums()
+    public List<Album> GetAlbums(bool isLocked = false)
     {
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT a.id, a.name, a.created_at_utc,
+            SELECT a.id, a.name, a.created_at_utc, COALESCE(a.is_locked, 0),
                    COUNT(m.id) AS media_count,
                    (
                        SELECT m2.thumbnail_relative_path
                        FROM album_media am2
                        INNER JOIN media_items m2 ON m2.id = am2.media_id
-                       WHERE am2.album_id = a.id AND m2.trashed_at_utc IS NULL AND COALESCE(m2.is_locked, 0) = 0 AND m2.thumbnail_relative_path IS NOT NULL
+                       WHERE am2.album_id = a.id
+                         AND m2.trashed_at_utc IS NULL
+                         AND COALESCE(m2.is_locked, 0) = $locked
+                         AND m2.thumbnail_relative_path IS NOT NULL
                        ORDER BY COALESCE(m2.date_taken_utc, m2.imported_at_utc) DESC, m2.id DESC
                        LIMIT 1
                    ) AS cover_thumb
             FROM albums a
             LEFT JOIN album_media am ON am.album_id = a.id
-            LEFT JOIN media_items m ON m.id = am.media_id AND m.trashed_at_utc IS NULL AND COALESCE(m.is_locked, 0) = 0
-            GROUP BY a.id, a.name, a.created_at_utc
+            LEFT JOIN media_items m ON m.id = am.media_id
+                AND m.trashed_at_utc IS NULL
+                AND COALESCE(m.is_locked, 0) = $locked
+            WHERE COALESCE(a.is_locked, 0) = $locked
+            GROUP BY a.id, a.name, a.created_at_utc, a.is_locked
             ORDER BY a.created_at_utc DESC, a.name COLLATE NOCASE ASC;
             """;
+        cmd.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
         var list = new List<Album>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -574,8 +699,9 @@ public sealed class VaultRepository
                 Id = reader.GetInt64(0),
                 Name = reader.GetString(1),
                 CreatedAtUtc = ParseIso(reader.GetString(2)) ?? DateTime.UtcNow,
-                MediaCount = reader.GetInt32(3),
-                CoverThumbnailRelativePath = reader.IsDBNull(4) ? null : reader.GetString(4)
+                IsLocked = reader.GetInt32(3) == 1,
+                MediaCount = reader.GetInt32(4),
+                CoverThumbnailRelativePath = reader.IsDBNull(5) ? null : reader.GetString(5)
             });
         }
         return list;
@@ -761,9 +887,10 @@ public sealed class VaultRepository
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT * FROM duplicate_candidates
-            WHERE status = 'pending'
-            ORDER BY detected_at_utc DESC, id DESC;
+            SELECT d.* FROM duplicate_candidates d
+            INNER JOIN media_items m ON m.id = d.existing_media_id
+            WHERE d.status = 'pending' AND COALESCE(m.is_locked, 0) = 0
+            ORDER BY d.detected_at_utc DESC, d.id DESC;
             """;
 
         var list = new List<DuplicateCandidate>();
@@ -792,9 +919,15 @@ public sealed class VaultRepository
             list.Add(dup);
         }
 
+        var mediaCache = new Dictionary<long, MediaItem?>();
         foreach (var dup in list)
         {
-            dup.ExistingMedia = GetMediaById(dup.ExistingMediaId);
+            if (!mediaCache.TryGetValue(dup.ExistingMediaId, out var cached))
+            {
+                cached = GetMediaById(dup.ExistingMediaId);
+                mediaCache[dup.ExistingMediaId] = cached;
+            }
+            dup.ExistingMedia = cached;
         }
 
         return list;
@@ -930,6 +1063,239 @@ public sealed class VaultRepository
         source.BackupDatabase(dest);
     }
 
+    public void VacuumDatabase()
+    {
+        using var conn = _factory.OpenConnection();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+            cmd.ExecuteNonQuery();
+        }
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "VACUUM;";
+            cmd.ExecuteNonQuery();
+        }
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA optimize;";
+            cmd.ExecuteNonQuery();
+        }
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<MediaItem> GetUnindexedMediaForSemantic(string modelId, bool reindexAll = false)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = reindexAll
+            ? """
+              SELECT m.* FROM media_items m
+              WHERE m.trashed_at_utc IS NULL
+              ORDER BY m.id ASC;
+              """
+            : """
+              SELECT m.* FROM media_items m
+              LEFT JOIN media_semantic_embeddings s
+                ON s.media_id = m.id AND s.model_id = $modelId
+              WHERE m.trashed_at_utc IS NULL AND s.media_id IS NULL
+              ORDER BY m.id ASC;
+              """;
+        if (!reindexAll)
+            cmd.Parameters.AddWithValue("$modelId", modelId);
+
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
+
+    public void SaveSemanticEmbedding(long mediaId, string modelId, ReadOnlySpan<float> embedding)
+    {
+        byte[] blob = new byte[embedding.Length * sizeof(float)];
+        Buffer.BlockCopy(embedding.ToArray(), 0, blob, 0, blob.Length);
+
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO media_semantic_embeddings(media_id, model_id, dim, embedding, indexed_at_utc)
+            VALUES ($mid, $model, $dim, $blob, $now)
+            ON CONFLICT(media_id) DO UPDATE SET
+                model_id = excluded.model_id,
+                dim = excluded.dim,
+                embedding = excluded.embedding,
+                indexed_at_utc = excluded.indexed_at_utc;
+            """;
+        cmd.Parameters.AddWithValue("$mid", mediaId);
+        cmd.Parameters.AddWithValue("$model", modelId);
+        cmd.Parameters.AddWithValue("$dim", embedding.Length);
+        cmd.Parameters.AddWithValue("$blob", blob);
+        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+        cmd.ExecuteNonQuery();
+    }
+
+    public List<(long MediaId, bool IsLocked, float[] Embedding)> LoadAllSemanticEmbeddings(string modelId)
+    {
+        var list = new List<(long, bool, float[])>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT s.media_id, COALESCE(m.is_locked, 0), s.dim, s.embedding
+            FROM media_semantic_embeddings s
+            INNER JOIN media_items m ON m.id = s.media_id
+            WHERE s.model_id = $model AND m.trashed_at_utc IS NULL;
+            """;
+        cmd.Parameters.AddWithValue("$model", modelId);
+
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            long mediaId = r.GetInt64(0);
+            bool isLocked = r.GetInt32(1) != 0;
+            int dim = r.GetInt32(2);
+            byte[] blob = (byte[])r[3];
+            if (dim <= 0 || blob.Length != dim * sizeof(float))
+                continue;
+
+            float[] vec = new float[dim];
+            Buffer.BlockCopy(blob, 0, vec, 0, blob.Length);
+            list.Add((mediaId, isLocked, vec));
+        }
+        return list;
+    }
+
+    public (int IndexedCount, int TotalActiveCount) GetSemanticIndexCounts(string modelId)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT
+                (SELECT COUNT(1) FROM media_semantic_embeddings s INNER JOIN media_items m ON m.id = s.media_id WHERE s.model_id = $model AND m.trashed_at_utc IS NULL),
+                (SELECT COUNT(1) FROM media_items WHERE trashed_at_utc IS NULL);
+            """;
+        cmd.Parameters.AddWithValue("$model", modelId);
+        using var r = cmd.ExecuteReader();
+        if (r.Read())
+            return (r.GetInt32(0), r.GetInt32(1));
+        return (0, 0);
+    }
+
+    public List<MediaItem> GetAllActiveMediaForIntegrityCheck()
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT * FROM media_items
+            WHERE trashed_at_utc IS NULL
+            ORDER BY relative_path ASC;
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
+
+    public (List<int> Years, List<string> Cameras, List<string> Places) GetFilterFacets(bool onlyLocked = false)
+    {
+        var years = new List<int>();
+        var cameras = new List<string>();
+        var places = new List<string>();
+        using var conn = _factory.OpenConnection();
+        int lockedInt = onlyLocked ? 1 : 0;
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT DISTINCT substr(COALESCE(date_taken_utc, imported_at_utc), 1, 4) AS y
+                FROM media_items
+                WHERE trashed_at_utc IS NULL AND COALESCE(is_locked, 0) = $locked
+                ORDER BY y DESC;
+                """;
+            cmd.Parameters.AddWithValue("$locked", lockedInt);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (!r.IsDBNull(0) && int.TryParse(r.GetString(0), out int y) && y >= 1970 && y <= 2100)
+                    years.Add(y);
+            }
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT DISTINCT camera_model
+                FROM media_items
+                WHERE trashed_at_utc IS NULL AND COALESCE(is_locked, 0) = $locked
+                  AND camera_model IS NOT NULL AND TRIM(camera_model) != ''
+                ORDER BY camera_model ASC;
+                """;
+            cmd.Parameters.AddWithValue("$locked", lockedInt);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                cameras.Add(r.GetString(0).Trim());
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT DISTINCT place_city
+                FROM media_items
+                WHERE trashed_at_utc IS NULL AND COALESCE(is_locked, 0) = $locked
+                  AND place_city IS NOT NULL AND TRIM(place_city) != ''
+                ORDER BY place_city ASC;
+                """;
+            cmd.Parameters.AddWithValue("$locked", lockedInt);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                places.Add(r.GetString(0).Trim());
+        }
+
+        return (years, cameras, places);
+    }
+
+    public HashSet<(long FileSize, string OriginalFileName)> GetActiveFileSizeNameIndex()
+    {
+        var set = new HashSet<(long, string)>(new FileSizeNameComparer());
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT file_size, original_file_name FROM media_items WHERE trashed_at_utc IS NULL;";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            set.Add((r.GetInt64(0), r.GetString(1)));
+        }
+        return set;
+    }
+
+    private sealed class FileSizeNameComparer : IEqualityComparer<(long FileSize, string OriginalFileName)>
+    {
+        public bool Equals((long FileSize, string OriginalFileName) x, (long FileSize, string OriginalFileName) y) =>
+            x.FileSize == y.FileSize &&
+            string.Equals(x.OriginalFileName, y.OriginalFileName, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((long FileSize, string OriginalFileName) obj) =>
+            HashCode.Combine(obj.FileSize, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.OriginalFileName));
+    }
+
+    public int GetPendingDuplicateCount()
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT COUNT(1)
+            FROM duplicate_candidates d
+            INNER JOIN media_items m ON m.id = d.existing_media_id
+            WHERE d.status = 'pending' AND COALESCE(m.is_locked, 0) = 0;
+            """;
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
     public VaultStorageStats GetSummaryCounts()
     {
         using var conn = _factory.OpenConnection();
@@ -942,8 +1308,13 @@ public sealed class VaultRepository
                     COUNT(CASE WHEN trashed_at_utc IS NULL THEN 1 END),
                     COUNT(CASE WHEN trashed_at_utc IS NULL AND media_type = 0 THEN 1 END),
                     COUNT(CASE WHEN trashed_at_utc IS NULL AND media_type = 1 THEN 1 END),
+                    COUNT(CASE WHEN trashed_at_utc IS NULL AND media_type = 2 THEN 1 END),
                     COUNT(CASE WHEN trashed_at_utc IS NOT NULL THEN 1 END),
-                    COALESCE(SUM(CASE WHEN trashed_at_utc IS NULL THEN file_size ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN trashed_at_utc IS NULL THEN file_size ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN trashed_at_utc IS NULL AND media_type = 0 THEN file_size ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN trashed_at_utc IS NULL AND media_type = 1 THEN file_size ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN trashed_at_utc IS NULL AND media_type = 2 THEN file_size ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN trashed_at_utc IS NOT NULL THEN file_size ELSE 0 END), 0)
                 FROM media_items;
                 """;
             using var r = cmd.ExecuteReader();
@@ -952,15 +1323,30 @@ public sealed class VaultRepository
                 stats.TotalActiveMediaCount = r.GetInt32(0);
                 stats.ImageCount = r.GetInt32(1);
                 stats.VideoCount = r.GetInt32(2);
-                stats.TrashCount = r.GetInt32(3);
-                stats.MediaBytes = r.GetInt64(4);
+                stats.LivePhotoCount = r.GetInt32(3);
+                stats.TrashCount = r.GetInt32(4);
+                stats.MediaBytes = r.GetInt64(5);
+                stats.PhotoBytes = r.GetInt64(6);
+                stats.VideoBytes = r.GetInt64(7);
+                stats.LivePhotoBytes = r.GetInt64(8);
+                stats.TrashBytes = r.GetInt64(9);
             }
         }
 
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT COUNT(1) FROM duplicate_candidates WHERE status = 'pending';";
-            stats.PendingDuplicateCount = Convert.ToInt32(cmd.ExecuteScalar());
+            cmd.CommandText = """
+                SELECT COUNT(1), COUNT(DISTINCT d.existing_media_id)
+                FROM duplicate_candidates d
+                INNER JOIN media_items m ON m.id = d.existing_media_id
+                WHERE d.status = 'pending' AND COALESCE(m.is_locked, 0) = 0;
+                """;
+            using var r = cmd.ExecuteReader();
+            if (r.Read())
+            {
+                stats.PendingDuplicateCount = r.GetInt32(0);
+                stats.PendingDuplicateGroupCount = r.GetInt32(1);
+            }
         }
 
         using (var cmd = conn.CreateCommand())
@@ -972,12 +1358,33 @@ public sealed class VaultRepository
         return stats;
     }
 
+    public List<(string RelativePath, bool IsTrashed)> GetLiveCompanionVideoPaths()
+    {
+        var list = new List<(string, bool)>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT live_video_relative_path, CASE WHEN trashed_at_utc IS NOT NULL THEN 1 ELSE 0 END
+            FROM media_items
+            WHERE live_video_relative_path IS NOT NULL AND live_video_relative_path != '';
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            string rel = r.GetString(0);
+            bool trashed = r.GetInt32(1) != 0;
+            list.Add((rel, trashed));
+        }
+        return list;
+    }
+
     private static MediaItem MapMediaItem(SqliteDataReader r)
     {
         return new MediaItem
         {
             Id = r.GetInt64(r.GetOrdinal("id")),
             Sha256 = r.GetString(r.GetOrdinal("sha256")),
+            PartialHash = HasColumn(r, "partial_hash") ? GetNullableString(r, "partial_hash") : null,
             PerceptualHash = GetNullableString(r, "perceptual_hash"),
             RelativePath = r.GetString(r.GetOrdinal("relative_path")),
             LiveVideoRelativePath = GetNullableString(r, "live_video_relative_path"),

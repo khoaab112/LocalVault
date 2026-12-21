@@ -21,7 +21,8 @@ public sealed record ImportTargetContext(
     long? TargetAlbumId = null,
     string? TargetAlbumName = null,
     bool MarkAsLocked = false,
-    bool MarkAsFavorite = false);
+    bool MarkAsFavorite = false,
+    bool MoveSourceOnSameVolume = false);
 
 public sealed class PersistedQueueItem
 {
@@ -180,6 +181,7 @@ public sealed class ImportQueueService : IDisposable
             { MarkAsLocked: true } => $"[Locked] {baseTitle}",
             { MarkAsFavorite: true } => $"[Yêu thích] {baseTitle}",
             { TargetAlbumName: not null and not "" } => $"[Album: {targetContext.TargetAlbumName}] {baseTitle}",
+            { MoveSourceOnSameVolume: true } => $"[Di chuyển] {baseTitle}",
             _ => baseTitle
         };
 
@@ -641,7 +643,7 @@ public sealed class ImportQueueService : IDisposable
         string joined = string.Join("|", paths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase));
         string ctxKey = ctx is null
             ? "lib"
-            : $"{ctx.MarkAsLocked}:{ctx.MarkAsFavorite}:{ctx.TargetAlbumId}:{ctx.TargetAlbumName}";
+            : $"{ctx.MarkAsLocked}:{ctx.MarkAsFavorite}:{ctx.TargetAlbumId}:{ctx.TargetAlbumName}:{ctx.MoveSourceOnSameVolume}";
         return $"{ctxKey}::{joined}";
     }
 

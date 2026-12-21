@@ -5,12 +5,19 @@ using LocalVault.Core.Models;
 
 namespace LocalVault.Core.Import;
 
+public sealed record SimilarScanProgress(int Processed, int Total, int FoundPairs, string Phase);
+
+public sealed record SimilarScanResult(int BackfilledHashes, int NewPairsFound, int TotalImagesChecked);
+
 /// <summary>
-/// Xử lý quyết định của người dùng đối với ảnh trùng lặp.
+/// Xử lý quyết định của người dùng đối với ảnh trùng lặp (đơn lẻ & hàng loạt)
+/// và quét tìm ảnh tương tự (Near-Duplicate) bằng Perceptual Hash (dHash 64-bit).
 /// Không bao giờ tự động xóa hay ghi đè khi chưa có xác nhận.
 /// </summary>
 public sealed class DuplicateManagerService
 {
+    public const string VaultMediaSourcePrefix = "vault_media:";
+
     private readonly VaultPaths _paths;
     private readonly VaultRepository _repo;
     private readonly ThumbnailService _thumbnails;
@@ -22,6 +29,23 @@ public sealed class DuplicateManagerService
         _thumbnails = thumbnails;
     }
 
+    public static bool TryParseVaultMediaSourceId(string? sourceDisplay, out long mediaId)
+    {
+        mediaId = 0;
+        if (string.IsNullOrWhiteSpace(sourceDisplay) ||
+            !sourceDisplay.StartsWith(VaultMediaSourcePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string rest = sourceDisplay[VaultMediaSourcePrefix.Length..];
+        int sepIdx = rest.IndexOf('|');
+        string idPart = sepIdx >= 0 ? rest[..sepIdx] : rest;
+        return long.TryParse(idPart, out mediaId);
+    }
+
+    public static string BuildVaultMediaSourceTag(long mediaId) => $"{VaultMediaSourcePrefix}{mediaId}";
+
     public async Task ResolveAsync(
         DuplicateCandidate candidate,
         DuplicateDecisionAction action,
@@ -30,6 +54,34 @@ public sealed class DuplicateManagerService
     {
         var existing = candidate.ExistingMedia ?? _repo.GetMediaById(candidate.ExistingMediaId)
             ?? throw new InvalidOperationException($"Không tìm thấy bản ghi ảnh gốc #{candidate.ExistingMediaId}.");
+
+        // Trường hợp cặp ảnh tương tự đều đang nằm sẵn trong kho (phát hiện qua Quét ảnh tương tự)
+        if (TryParseVaultMediaSourceId(candidate.IncomingSourceDisplay, out long secondMediaId))
+        {
+            var secondMedia = _repo.GetMediaById(secondMediaId);
+            switch (action)
+            {
+                case DuplicateDecisionAction.KeepExisting:
+                    if (secondMedia is not null && !secondMedia.TrashedAtUtc.HasValue)
+                        _repo.MoveToTrash(secondMedia.Id);
+                    _repo.MarkDuplicateResolved(candidate.Id, action, note ?? "Giữ bản 1 (đã chuyển bản 2 vào Thùng rác)");
+                    break;
+
+                case DuplicateDecisionAction.KeepBoth:
+                    _repo.MarkDuplicateResolved(candidate.Id, action, note ?? "Giữ cả hai ảnh tương tự");
+                    break;
+
+                case DuplicateDecisionAction.ReplaceExisting:
+                    if (!existing.TrashedAtUtc.HasValue)
+                        _repo.MoveToTrash(existing.Id);
+                    _repo.MarkDuplicateResolved(candidate.Id, action, note ?? "Giữ bản 2 (đã chuyển bản 1 vào Thùng rác)");
+                    break;
+
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(action));
+            }
+            return;
+        }
 
         switch (action)
         {
@@ -52,7 +104,7 @@ public sealed class DuplicateManagerService
 
             case DuplicateDecisionAction.ReplaceExisting:
                 await CreateKeptCopyAsync(candidate, existing, ct).ConfigureAwait(false);
-                // Đưa bản cũ vào Trash (an toàn, vẫn khôi phục được trong 30 ngày!)
+                // Đưa bản cũ vào Trash (an toàn, vẫn khôi phục được!)
                 _repo.MoveToTrash(existing.Id);
                 DeleteStagingIfAny(candidate.StagingRelativePath);
                 _repo.MarkDuplicateResolved(candidate.Id, action, note ?? "Thay thế bản cũ (đã chuyển bản cũ vào Trash)");
@@ -61,6 +113,142 @@ public sealed class DuplicateManagerService
             default:
                 throw new ArgumentOutOfRangeException(nameof(action));
         }
+    }
+
+    public async Task<int> ResolveBulkAsync(
+        IReadOnlyList<DuplicateCandidate> candidates,
+        DuplicateDecisionAction action,
+        string? note = null,
+        IProgress<(int Done, int Total)>? progress = null,
+        CancellationToken ct = default)
+    {
+        int resolved = 0;
+        int total = candidates.Count;
+
+        for (int i = 0; i < total; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            await ResolveAsync(candidates[i], action, note, ct).ConfigureAwait(false);
+            resolved++;
+            if (progress is not null && (resolved == total || resolved % 10 == 0))
+                progress.Report((resolved, total));
+        }
+
+        return resolved;
+    }
+
+    /// <summary>
+    /// Quét toàn bộ ảnh hiện có trong thư viện để tính bù Perceptual Hash (từ thumbnail WebP nhẹ cho HDD)
+    /// và phát hiện các cặp ảnh tương tự nhau (như ảnh chụp liên tiếp, ảnh nén lại hoặc thay đổi độ phân giải).
+    /// </summary>
+    public Task<SimilarScanResult> ScanLibraryForSimilarPhotosAsync(
+        int maxHammingDistance = PerceptualHasher.DefaultMaxHammingDistance,
+        IProgress<SimilarScanProgress>? progress = null,
+        CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            var images = _repo.GetActiveImagesForPerceptualScan(onlyLocked: false);
+            int total = images.Count;
+            int backfilled = 0;
+
+            var hashed = new List<(MediaItem Item, ulong Hash)>(total);
+
+            // Bước 1: Tính bù dHash từ thumbnail WebP có sẵn (đọc tuần tự, rất nhẹ cho HDD)
+            for (int i = 0; i < total; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var item = images[i];
+                string? hex = item.PerceptualHash;
+
+                if (!PerceptualHasher.TryParseHex(hex, out ulong hashVal))
+                {
+                    string? pathToHash = !string.IsNullOrWhiteSpace(item.ThumbnailRelativePath)
+                        ? _paths.ToFullPath(item.ThumbnailRelativePath)
+                        : _paths.ToFullPath(item.RelativePath);
+
+                    if (!File.Exists(pathToHash))
+                        pathToHash = _paths.ToFullPath(item.RelativePath);
+
+                    hex = PerceptualHasher.ComputeDHashHex(pathToHash);
+                    if (!string.IsNullOrWhiteSpace(hex) && PerceptualHasher.TryParseHex(hex, out hashVal))
+                    {
+                        item.PerceptualHash = hex;
+                        _repo.UpdateMediaPerceptualHash(item.Id, hex);
+                        backfilled++;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
+
+                hashed.Add((item, hashVal));
+
+                if (progress is not null && (i % 15 == 0 || i == total - 1))
+                {
+                    progress.Report(new SimilarScanProgress(i + 1, total, 0, "Đang tạo chữ ký hình ảnh (dHash)..."));
+                }
+            }
+
+            // Bước 2: Đối chiếu từng cặp bằng khoảng cách Hamming 64-bit trong RAM (cực nhanh)
+            int newPairs = 0;
+            int n = hashed.Count;
+
+            for (int i = 0; i < n; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var (itemA, hashA) = hashed[i];
+
+                for (int j = i + 1; j < n; j++)
+                {
+                    var (itemB, hashB) = hashed[j];
+
+                    // Bỏ qua cặp có cùng SHA-256 (đã thuộc diện trùng tuyệt đối)
+                    if (string.Equals(itemA.Sha256, itemB.Sha256, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    int dist = PerceptualHasher.ComputeHammingDistance(hashA, hashB);
+                    if (dist > maxHammingDistance)
+                        continue;
+
+                    // Chọn bản chất lượng tốt hơn (độ phân giải lớn hơn hoặc dung lượng lớn hơn) làm bản 1 (Existing)
+                    long pixelsA = (long)itemA.Width * itemA.Height;
+                    long pixelsB = (long)itemB.Width * itemB.Height;
+                    bool keepAFirst = pixelsA > pixelsB || (pixelsA == pixelsB && itemA.FileSize >= itemB.FileSize);
+
+                    MediaItem primary = keepAFirst ? itemA : itemB;
+                    MediaItem secondary = keepAFirst ? itemB : itemA;
+
+                    if (_repo.HasExistingSimilarPairRecord(primary.Id, secondary.Id))
+                        continue;
+
+                    double simPct = PerceptualHasher.ComputeSimilarityPercent(dist);
+                    _repo.InsertDuplicateCandidate(new DuplicateCandidate
+                    {
+                        ExistingMediaId = primary.Id,
+                        IncomingOriginalName = secondary.OriginalFileName,
+                        IncomingSourceDisplay = BuildVaultMediaSourceTag(secondary.Id),
+                        IncomingSha256 = secondary.Sha256,
+                        IncomingFileSize = secondary.FileSize,
+                        IncomingWidth = secondary.Width,
+                        IncomingHeight = secondary.Height,
+                        IncomingDateTakenUtc = secondary.DateTakenUtc,
+                        StagingRelativePath = secondary.RelativePath,
+                        MatchType = DuplicateMatchType.SimilarPerceptual,
+                        SimilarityPercent = simPct
+                    });
+                    newPairs++;
+                }
+
+                if (progress is not null && (i % 50 == 0 || i == n - 1))
+                {
+                    progress.Report(new SimilarScanProgress(i + 1, n, newPairs, "Đang so sánh ảnh tương tự..."));
+                }
+            }
+
+            return new SimilarScanResult(backfilled, newPairs, total);
+        }, ct);
     }
 
     private async Task CreateKeptCopyAsync(DuplicateCandidate candidate, MediaItem existing, CancellationToken ct)
@@ -89,10 +277,14 @@ public sealed class DuplicateManagerService
 
         string? thumbRel = await _thumbnails.GenerateThumbnailAsync(targetFull, candidate.IncomingSha256, existing.MediaType, ct)
             .ConfigureAwait(false);
+        string? pHash = existing.MediaType != MediaKind.Video && !string.IsNullOrWhiteSpace(thumbRel)
+            ? PerceptualHasher.ComputeDHashHex(_paths.ToFullPath(thumbRel))
+            : null;
 
         var copyItem = new MediaItem
         {
             Sha256 = candidate.IncomingSha256,
+            PerceptualHash = pHash,
             RelativePath = targetRel,
             ThumbnailRelativePath = thumbRel ?? existing.ThumbnailRelativePath,
             OriginalFileName = candidate.IncomingOriginalName,
@@ -120,6 +312,10 @@ public sealed class DuplicateManagerService
     private void DeleteStagingIfAny(string? stagingRel)
     {
         if (string.IsNullOrWhiteSpace(stagingRel))
+            return;
+
+        // Chỉ được xóa tệp nằm trong staging/duplicates/, tuyệt đối không xóa tệp trong media/!
+        if (!stagingRel.StartsWith("staging/", StringComparison.OrdinalIgnoreCase))
             return;
 
         string full = _paths.ToFullPath(stagingRel);

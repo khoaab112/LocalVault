@@ -38,7 +38,7 @@
                     <TextBlock Text="Cài đặt LocalVault lên ổ cứng" FontSize="20" FontWeight="Bold" />
                     <Border HorizontalAlignment="Left" Margin="0,5,0,0" Padding="9,2" CornerRadius="5"
                             Background="#26FFFFFF" BorderBrush="#33FFFFFF" BorderThickness="1">
-                        <TextBlock Text="Chạy trực tiếp (Portable) • Không cần cài đặt" FontSize="11.5" Opacity="0.88" />
+                        <TextBlock Text="Chạy trực tiếp • Không cần cài đặt" FontSize="11.5" Opacity="0.88" />
                     </Border>
                 </StackPanel>
             </StackPanel>

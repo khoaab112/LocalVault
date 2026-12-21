@@ -58,7 +58,7 @@ public sealed class DeployResult
 }
 
 /// <summary>
-/// Dịch vụ triển khai mới & nâng cấp an toàn bản Portable LocalVault lên ổ cứng đích (dùng bởi LocalVault.Setup.exe).
+/// Dịch vụ triển khai mới & nâng cấp an toàn LocalVault lên ổ cứng đích (dùng bởi LocalVault.Setup.exe).
 /// Khi nâng cấp trên thư mục đã có vault.db: tự động sao lưu DB trước và CHỈ thay mới app/ + LocalVault.exe.
 /// </summary>
 public sealed class PortableDeployerService
@@ -225,7 +225,7 @@ public sealed class PortableDeployerService
         bool isUpgrade = File.Exists(targetPaths.DatabasePath);
         string? backupPath = null;
 
-        // 1. Đảm bảo toàn bộ cấu trúc thư mục Portable tồn tại (không bao giờ xóa media/, data/, thumbnails/...)
+        // 1. Đảm bảo toàn bộ cấu trúc thư mục kho tồn tại (không bao giờ xóa media/, data/, thumbnails/...)
         targetPaths.EnsureDirectoriesExist();
 
         // 2. Nếu là nâng cấp trên kho đã có dữ liệu -> tự động sao lưu vault.db trước

@@ -5,6 +5,55 @@ namespace LocalVault.Core.Media;
 public static class Sha256Hasher
 {
     private const int BufferSize = 1024 * 128; // 128 KB tối ưu đọc tuần tự HDD
+    public const long PartialHashThresholdBytes = 16L * 1024 * 1024; // >= 16 MB dùng kiểm tra 2 tầng
+    private const int PartialChunkSize = 64 * 1024; // 64 KB đầu + 64 KB giữa + 64 KB cuối = 192 KB
+
+    /// <summary>
+    /// Tính mã băm tầng 1 (Partial Hash: kích thước + 64KB đầu + 64KB giữa + 64KB cuối) cho tệp lớn (video).
+    /// Giúp phát hiện nhanh tệp trùng tiềm năng trong vài mili-giây mà không phải đọc/copy hàng GB trên HDD.
+    /// </summary>
+    public static async Task<string?> ComputePartialHashAsync(string filePath, CancellationToken ct = default)
+    {
+        var fi = new FileInfo(filePath);
+        if (!fi.Exists || fi.Length < PartialHashThresholdBytes)
+            return null;
+
+        long fileSize = fi.Length;
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hasher.AppendData(BitConverter.GetBytes(fileSize));
+
+        byte[] buffer = new byte[PartialChunkSize];
+        long[] offsets =
+        {
+            0,
+            Math.Max(0, (fileSize / 2) - (PartialChunkSize / 2)),
+            Math.Max(0, fileSize - PartialChunkSize)
+        };
+
+        await using var stream = new FileStream(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            PartialChunkSize,
+            FileOptions.Asynchronous);
+
+        foreach (long offset in offsets)
+        {
+            stream.Seek(offset, SeekOrigin.Begin);
+            int totalRead = 0;
+            while (totalRead < PartialChunkSize)
+            {
+                int read = await stream.ReadAsync(buffer.AsMemory(totalRead, PartialChunkSize - totalRead), ct).ConfigureAwait(false);
+                if (read == 0) break;
+                totalRead += read;
+            }
+            if (totalRead > 0)
+                hasher.AppendData(buffer, 0, totalRead);
+        }
+
+        return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+    }
 
     public static async Task<string> ComputeFileHashAsync(string filePath, CancellationToken ct = default)
     {

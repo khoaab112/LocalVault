@@ -22,12 +22,15 @@ public sealed class VaultSession : IDisposable
     public ThumbnailService Thumbnails { get; }
     public OfflineGeocoderService Geocoder { get; }
     public VaultImportService ImportService { get; }
+    public DriveScannerService DriveScanner { get; }
     public ImportQueueService ImportQueue { get; }
     public TakeoutInboxWatcherService TakeoutInboxWatcher { get; }
     public DuplicateManagerService DuplicateManager { get; }
+    public VaultIntegrityService IntegrityService { get; }
     public TrashCleanupService TrashCleanup { get; }
     public LocalAiScanService AiScanner { get; }
     public DocumentOcrService DocumentScanner { get; }
+    public SiglipSemanticSearchService SemanticSearch { get; }
     public RecoveryReport StartupRecoveryReport { get; }
 
     private readonly VaultLock _vaultLock;
@@ -50,12 +53,15 @@ public sealed class VaultSession : IDisposable
         Thumbnails = new ThumbnailService(Paths, FfmpegLocator);
         Geocoder = new OfflineGeocoderService(Paths.GeoDatabasePath);
         ImportService = new VaultImportService(Paths, Config, Repository, MediaInspector, Thumbnails, Geocoder);
+        DriveScanner = new DriveScannerService(Paths, Config, Repository);
         ImportQueue = new ImportQueueService(ImportService, ConnectionFactory, Paths.QueueStatePath);
         TakeoutInboxWatcher = new TakeoutInboxWatcherService(Paths, Config, ImportQueue);
         DuplicateManager = new DuplicateManagerService(Paths, Repository, Thumbnails);
+        IntegrityService = new VaultIntegrityService(Paths, Repository);
         TrashCleanup = new TrashCleanupService(Paths, Repository);
         AiScanner = new LocalAiScanService(Paths, Repository);
         DocumentScanner = new DocumentOcrService(Paths, Repository);
+        SemanticSearch = new SiglipSemanticSearchService(Paths, Repository);
 
         var recovery = new StartupRecoveryService(Paths, Repository);
         StartupRecoveryReport = recovery.RunReconciliation();
@@ -101,9 +107,13 @@ public sealed class VaultSession : IDisposable
             string? root = Path.GetPathRoot(Paths.VaultRoot);
             if (!string.IsNullOrEmpty(root))
             {
+                stats.DriveRoot = root;
                 var drive = new DriveInfo(root);
+                stats.DriveType = drive.DriveType;
                 if (drive.IsReady)
                 {
+                    stats.IsDriveReady = true;
+                    stats.DriveFormat = drive.DriveFormat;
                     stats.DriveTotalBytes = drive.TotalSize;
                     stats.DriveFreeBytes = drive.AvailableFreeSpace;
                 }
@@ -114,17 +124,108 @@ public sealed class VaultSession : IDisposable
             // Bỏ qua nếu không đọc được thông tin phân vùng
         }
 
+        // Cộng thêm dung lượng video đi kèm của Apple Live Photo (.mov)
+        try
+        {
+            foreach (var (relPath, isTrashed) in Repository.GetLiveCompanionVideoPaths())
+            {
+                try
+                {
+                    string full = Paths.ToFullPath(relPath);
+                    if (File.Exists(full))
+                    {
+                        long len = new FileInfo(full).Length;
+                        if (isTrashed)
+                        {
+                            stats.TrashBytes += len;
+                        }
+                        else
+                        {
+                            stats.LivePhotoBytes += len;
+                            stats.MediaBytes += len;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+
         stats.ThumbnailBytes = ComputeDirectorySizeSafe(Paths.ThumbnailsDirectory);
         stats.StagingBytes = ComputeDirectorySizeSafe(Paths.StagingDirectory);
-        stats.DatabaseBytes = File.Exists(Paths.DatabasePath) ? new FileInfo(Paths.DatabasePath).Length : 0;
+        stats.DatabaseBytes = GetDatabaseTotalBytes();
+
+        // Tính tổng dung lượng ứng dụng & dữ liệu hệ thống (app, models, data, thumbnails, staging, backups, logs, launcher)
+        long appTotal =
+            ComputeDirectorySizeSafe(Paths.AppDirectory) +
+            ComputeDirectorySizeSafe(Paths.ModelsDirectory) +
+            ComputeDirectorySizeSafe(Paths.DataDirectory) +
+            stats.ThumbnailBytes +
+            stats.StagingBytes +
+            ComputeDirectorySizeSafe(Paths.BackupsDirectory) +
+            ComputeDirectorySizeSafe(Paths.LogsDirectory);
+
+        try
+        {
+            string launcherPath = Path.Combine(Paths.VaultRoot, "LocalVault.exe");
+            if (File.Exists(launcherPath))
+                appTotal += new FileInfo(launcherPath).Length;
+        }
+        catch { }
+
+        stats.AppBytes = appTotal;
+
+        long driveUsed = Math.Max(0, stats.DriveTotalBytes - stats.DriveFreeBytes);
+        long accounted = stats.VideoBytes + stats.PhotoBytes + stats.LivePhotoBytes + stats.AppBytes;
+        stats.OtherDriveBytes = Math.Max(0, driveUsed - accounted);
 
         return stats;
+    }
+
+    public (long SizeBeforeBytes, long SizeAfterBytes) OptimizeDatabase()
+    {
+        long before = GetDatabaseTotalBytes();
+        Repository.VacuumDatabase();
+        long after = GetDatabaseTotalBytes();
+        return (before, after);
+    }
+
+    private long GetDatabaseTotalBytes()
+    {
+        long total = 0;
+        foreach (string path in new[]
+        {
+            Paths.DatabasePath,
+            Paths.DatabasePath + "-wal",
+            Paths.DatabasePath + "-shm"
+        })
+        {
+            try
+            {
+                if (File.Exists(path))
+                    total += new FileInfo(path).Length;
+            }
+            catch { }
+        }
+        return total;
     }
 
     public string CreateManualBackup()
     {
         string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
         string dest = Path.Combine(Paths.BackupsDirectory, $"manual_backup_{stamp}.db");
+        Repository.BackupDatabaseTo(dest);
+        return dest;
+    }
+
+    public string ExportBackupToFolder(string targetFolder)
+    {
+        if (string.IsNullOrWhiteSpace(targetFolder))
+            throw new ArgumentException("Thư mục đích không được để trống.", nameof(targetFolder));
+
+        Directory.CreateDirectory(targetFolder);
+        string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
+        string dest = Path.Combine(targetFolder, $"LocalVault_backup_{stamp}.db");
         Repository.BackupDatabaseTo(dest);
         return dest;
     }
@@ -159,6 +260,7 @@ public sealed class VaultSession : IDisposable
         {
             TakeoutInboxWatcher.Dispose();
             DocumentScanner.Dispose();
+            SemanticSearch.Dispose();
             AiScanner.Dispose();
             ImportQueue.Dispose();
             ConnectionFactory.CheckpointAndFlush();
