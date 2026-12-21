@@ -65,6 +65,8 @@ public sealed class MediaItem
     public bool IsFavorite { get; set; }
     public bool IsArchived { get; set; }
     public bool IsLocked { get; set; }
+    public bool IsDocument { get; set; }
+    public string? OcrText { get; set; }
     public DateTime? TrashedAtUtc { get; set; }
 }
 

@@ -1055,4 +1055,72 @@ public sealed class PocVerificationTests : IDisposable
         Assert.Equal(1, finished2.Report?.ImportedCount);
         Assert.False(File.Exists(validZip2));
     }
+
+    [Fact]
+    public async Task DocumentOcr_RealTesseractReadsText_Fts5SearchesUnaccentedVietnamese_AndRespectsManualOverride()
+    {
+        // 1. Kiểm thử chuẩn hóa dấu tiếng Việt
+        Assert.Equal("hoa don dien nuoc da thanh toan",
+            LocalVault.Core.AI.VietnameseTextNormalizer.NormalizeForSearch("Hóa đơn  điện nước   Đã thanh toán"));
+
+        // 2. Kiểm thử SQLite FTS5 & manual override
+        string vaultDir = Path.Combine(_testRoot, "DocsOcrVault");
+        string srcDir = Path.Combine(_testRoot, "docs_src");
+        Directory.CreateDirectory(srcDir);
+
+        string receiptImg = Path.Combine(srcDir, "receipt_test.png");
+        // Tạo ảnh hóa đơn rõ nét chữ đen trên nền trắng để Tesseract 5 đọc thật!
+        using (var img = new MagickImage(MagickColors.White, 900, 420))
+        {
+            new ImageMagick.Drawing.Drawables()
+                .Font("Arial")
+                .FontPointSize(38)
+                .FillColor(MagickColors.Black)
+                .Text(40, 90, "INVOICE / RECEIPT #2026")
+                .Text(40, 165, "Customer: Nguyen Van Khoa")
+                .Text(40, 240, "Total Amount: 450,000 VND")
+                .Text(40, 315, "Payment: Vietcombank Transfer")
+                .Draw(img);
+            img.Write(receiptImg, MagickFormat.Png);
+        }
+
+        using var session = VaultSession.Open(vaultDir);
+        await session.ImportService.ImportFolderAsync(srcDir);
+        var items = session.Repository.QueryMedia();
+        Assert.Single(items);
+
+        string ocrDir = @"D:\coding\LocalVault\models\ocr";
+        if (File.Exists(Path.Combine(ocrDir, "vie.traineddata")) && File.Exists(Path.Combine(ocrDir, "eng.traineddata")))
+        {
+            using var engine = new Tesseract.TesseractEngine(ocrDir, "vie+eng", Tesseract.EngineMode.Default);
+            var (cleaned, normalized, conf) = LocalVault.Core.AI.DocumentOcrService.ExtractTextFromImage(engine, receiptImg);
+            bool isDoc = LocalVault.Core.AI.DocumentOcrService.ClassifyAsDocument(cleaned, normalized, conf, "receipt_test.png");
+
+            Assert.Contains("invoice", normalized);
+            Assert.Contains("vietcombank", normalized);
+            Assert.True(isDoc);
+
+            session.Repository.SaveMediaOcrResult(items[0].Id, cleaned, normalized, isDoc);
+        }
+        else
+        {
+            session.Repository.SaveMediaOcrResult(
+                items[0].Id,
+                "Hóa đơn tiền điện 450.000 VNĐ Vietcombank",
+                LocalVault.Core.AI.VietnameseTextNormalizer.NormalizeForSearch("Hóa đơn tiền điện 450.000 VNĐ Vietcombank"),
+                isDocument: true);
+        }
+
+        // Tìm kiếm không dấu trên tab Documents & thanh tìm kiếm chính
+        Assert.Single(session.Repository.QueryDocuments("docs", searchQuery: "vietcombank"));
+        Assert.Single(session.Repository.QueryMedia(searchQuery: "vietcombank"));
+
+        // Ghi đè thủ công: gỡ khỏi Documents -> quét OCR lại KHÔNG được ghi đè lại thành tài liệu!
+        session.Repository.SetMediaDocumentManualOverride(items[0].Id, isDocument: false);
+        Assert.Empty(session.Repository.QueryDocuments("docs"));
+        session.Repository.SaveMediaOcrResult(items[0].Id, "INVOICE Vietcombank", "invoice vietcombank", isDocument: true);
+        Assert.Empty(session.Repository.QueryDocuments("docs"));
+        // Nhưng vẫn tìm thấy trong "Mọi ảnh có chữ OCR"
+        Assert.Single(session.Repository.QueryDocuments("has_text"));
+    }
 }

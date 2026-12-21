@@ -311,8 +311,10 @@ public sealed class VaultRepository
 
         if (!string.IsNullOrWhiteSpace(searchQuery))
         {
-            clauses.Add("(m.original_file_name LIKE $q OR COALESCE(m.description, '') LIKE $q OR COALESCE(m.camera_model, '') LIKE $q OR COALESCE(m.date_taken_utc, '') LIKE $q OR COALESCE(m.place_city, '') LIKE $q OR COALESCE(m.place_country, '') LIKE $q)");
+            string normQ = LocalVault.Core.AI.VietnameseTextNormalizer.NormalizeForSearch(searchQuery);
+            clauses.Add("(m.original_file_name LIKE $q OR COALESCE(m.description, '') LIKE $q OR COALESCE(m.camera_model, '') LIKE $q OR COALESCE(m.date_taken_utc, '') LIKE $q OR COALESCE(m.place_city, '') LIKE $q OR COALESCE(m.place_country, '') LIKE $q OR COALESCE(m.ocr_text, '') LIKE $q OR COALESCE(m.ocr_text_normalized, '') LIKE $nq)");
             cmd.Parameters.AddWithValue("$q", "%" + searchQuery.Trim() + "%");
+            cmd.Parameters.AddWithValue("$nq", "%" + normQ + "%");
         }
 
         string where = clauses.Count > 0 ? "WHERE " + string.Join(" AND ", clauses) : string.Empty;
@@ -1006,6 +1008,8 @@ public sealed class VaultRepository
             IsFavorite = r.GetInt32(r.GetOrdinal("is_favorite")) == 1,
             IsArchived = r.GetInt32(r.GetOrdinal("is_archived")) == 1,
             IsLocked = HasColumn(r, "is_locked") && !r.IsDBNull(r.GetOrdinal("is_locked")) && r.GetInt32(r.GetOrdinal("is_locked")) == 1,
+            IsDocument = HasColumn(r, "is_document") && !r.IsDBNull(r.GetOrdinal("is_document")) && r.GetInt32(r.GetOrdinal("is_document")) == 1,
+            OcrText = HasColumn(r, "ocr_text") ? GetNullableString(r, "ocr_text") : null,
             TrashedAtUtc = ParseIso(GetNullableString(r, "trashed_at_utc"))
         };
     }
@@ -1635,5 +1639,169 @@ public sealed class VaultRepository
         while (r.Read())
             list.Add(MapMediaItem(r));
         return list;
+    }
+
+    // ==================== DOCUMENTS & OFFLINE OCR (FTS5) ====================
+
+    public List<MediaItem> GetUnscannedMediaForDocuments(int limit = 500)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT * FROM media_items
+            WHERE ai_doc_scanned = 0 AND trashed_at_utc IS NULL AND is_locked = 0 AND media_type != 1
+            ORDER BY COALESCE(date_taken_utc, imported_at_utc) DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$limit", limit);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
+
+    public (int UnscannedDocs, int TotalImages) GetDocumentScanPendingCounts()
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT
+                SUM(CASE WHEN ai_doc_scanned = 0 THEN 1 ELSE 0 END),
+                COUNT(*)
+            FROM media_items
+            WHERE trashed_at_utc IS NULL AND is_locked = 0 AND media_type != 1;
+            """;
+        using var r = cmd.ExecuteReader();
+        if (!r.Read())
+            return (0, 0);
+        return (r.IsDBNull(0) ? 0 : r.GetInt32(0), r.IsDBNull(1) ? 0 : r.GetInt32(1));
+    }
+
+    public void ResetDocumentScanFlags()
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE media_items SET ai_doc_scanned = 0 WHERE media_type != 1;
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public void SaveMediaOcrResult(long mediaId, string cleanedText, string normalizedText, bool isDocument)
+    {
+        using var conn = _factory.OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        using (var upd = conn.CreateCommand())
+        {
+            upd.Transaction = tx;
+            upd.CommandText = """
+                UPDATE media_items
+                SET ai_doc_scanned = 1,
+                    ocr_text = $ocr,
+                    ocr_text_normalized = $norm,
+                    is_document = CASE WHEN is_doc_manual_override = 1 THEN is_document ELSE $isDoc END
+                WHERE id = $id;
+                """;
+            upd.Parameters.AddWithValue("$id", mediaId);
+            upd.Parameters.AddWithValue("$ocr", string.IsNullOrWhiteSpace(cleanedText) ? DBNull.Value : cleanedText);
+            upd.Parameters.AddWithValue("$norm", string.IsNullOrWhiteSpace(normalizedText) ? DBNull.Value : normalizedText);
+            upd.Parameters.AddWithValue("$isDoc", isDocument ? 1 : 0);
+            upd.ExecuteNonQuery();
+        }
+
+        // Đồng bộ bảng chỉ mục toàn văn SQLite FTS5
+        using (var delFts = conn.CreateCommand())
+        {
+            delFts.Transaction = tx;
+            delFts.CommandText = "DELETE FROM media_ocr_fts WHERE media_id = $id;";
+            delFts.Parameters.AddWithValue("$id", mediaId);
+            delFts.ExecuteNonQuery();
+        }
+
+        if (!string.IsNullOrWhiteSpace(cleanedText))
+        {
+            using var insFts = conn.CreateCommand();
+            insFts.Transaction = tx;
+            insFts.CommandText = "INSERT INTO media_ocr_fts(media_id, ocr_text, ocr_text_normalized) VALUES ($id, $ocr, $norm);";
+            insFts.Parameters.AddWithValue("$id", mediaId);
+            insFts.Parameters.AddWithValue("$ocr", cleanedText);
+            insFts.Parameters.AddWithValue("$norm", normalizedText);
+            insFts.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+    }
+
+    public void SetMediaDocumentManualOverride(long mediaId, bool isDocument)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE media_items SET is_document = $isDoc, is_doc_manual_override = 1 WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", mediaId);
+        cmd.Parameters.AddWithValue("$isDoc", isDocument ? 1 : 0);
+        cmd.ExecuteNonQuery();
+    }
+
+    public List<MediaItem> QueryDocuments(string? filterMode = "docs", string? searchQuery = null, int limit = 100000)
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+
+        string filterSql = filterMode switch
+        {
+            "has_text" => " AND m.ocr_text IS NOT NULL AND TRIM(m.ocr_text) != ''",
+            _ => " AND m.is_document = 1"
+        };
+
+        string searchSql = string.Empty;
+        if (!string.IsNullOrWhiteSpace(searchQuery))
+        {
+            string normQ = LocalVault.Core.AI.VietnameseTextNormalizer.NormalizeForSearch(searchQuery);
+            string ftsToken = BuildSafeFtsPrefixQuery(normQ);
+            if (!string.IsNullOrEmpty(ftsToken))
+            {
+                searchSql = """
+                     AND (m.id IN (SELECT media_id FROM media_ocr_fts WHERE media_ocr_fts MATCH $fts)
+                          OR m.original_file_name LIKE $q
+                          OR COALESCE(m.description, '') LIKE $q
+                          OR COALESCE(m.ocr_text_normalized, '') LIKE $nq)
+                    """;
+                cmd.Parameters.AddWithValue("$fts", ftsToken);
+            }
+            else
+            {
+                searchSql = " AND (m.original_file_name LIKE $q OR COALESCE(m.description, '') LIKE $q OR COALESCE(m.ocr_text_normalized, '') LIKE $nq)";
+            }
+            cmd.Parameters.AddWithValue("$q", "%" + searchQuery.Trim() + "%");
+            cmd.Parameters.AddWithValue("$nq", "%" + normQ + "%");
+        }
+
+        cmd.CommandText = $"""
+            SELECT m.* FROM media_items m
+            WHERE m.trashed_at_utc IS NULL AND m.is_locked = 0{filterSql}{searchSql}
+            ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC, m.id DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$limit", limit);
+
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
+
+    private static string BuildSafeFtsPrefixQuery(string normalized)
+    {
+        var tokens = normalized
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(t => new string(t.Where(char.IsLetterOrDigit).ToArray()))
+            .Where(t => t.Length >= 2)
+            .Take(6)
+            .Select(t => $"{t}*")
+            .ToList();
+        return string.Join(" AND ", tokens);
     }
 }

@@ -27,6 +27,7 @@ public sealed class VaultSession : IDisposable
     public DuplicateManagerService DuplicateManager { get; }
     public TrashCleanupService TrashCleanup { get; }
     public LocalAiScanService AiScanner { get; }
+    public DocumentOcrService DocumentScanner { get; }
     public RecoveryReport StartupRecoveryReport { get; }
 
     private readonly VaultLock _vaultLock;
@@ -54,6 +55,7 @@ public sealed class VaultSession : IDisposable
         DuplicateManager = new DuplicateManagerService(Paths, Repository, Thumbnails);
         TrashCleanup = new TrashCleanupService(Paths, Repository);
         AiScanner = new LocalAiScanService(Paths, Repository);
+        DocumentScanner = new DocumentOcrService(Paths, Repository);
 
         var recovery = new StartupRecoveryService(Paths, Repository);
         StartupRecoveryReport = recovery.RunReconciliation();
@@ -156,6 +158,7 @@ public sealed class VaultSession : IDisposable
         try
         {
             TakeoutInboxWatcher.Dispose();
+            DocumentScanner.Dispose();
             AiScanner.Dispose();
             ImportQueue.Dispose();
             ConnectionFactory.CheckpointAndFlush();

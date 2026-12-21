@@ -27,6 +27,7 @@ public sealed class VaultPaths
     public string FaceDetectorModelPath => Path.Combine(ModelsDirectory, "faces", "det_500m.onnx");
     public string FaceRecognizerModelPath => Path.Combine(ModelsDirectory, "faces", "w600k_mbf.onnx");
     public string PetDetectorModelPath => Path.Combine(ModelsDirectory, "pets", "yolov8n.onnx");
+    public string OcrModelsDirectory => Path.Combine(ModelsDirectory, "ocr");
     public string GeoDatabasePath => Path.Combine(ModelsDirectory, "geo", "places.tsv.gz");
     public string LogsDirectory => Path.Combine(VaultRoot, "logs");
     public string TakeoutInboxDirectory => Path.Combine(VaultRoot, "takeout_inbox");

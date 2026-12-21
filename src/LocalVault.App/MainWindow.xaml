@@ -1960,6 +1960,13 @@
                                             </StackPanel>
                                         </Button>
 
+                                        <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnViewerToggleDocumentClick">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="DocumentText20" FontSize="18" Foreground="#1F2937" Margin="4,0,12,0" />
+                                                <TextBlock x:Name="TxtMenuDocument" Text="Đánh dấu là Tài liệu" FontSize="14" Foreground="#111827" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+
                                         <Border Height="1" Background="#E5E7EB" Margin="8,5" />
 
                                         <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnViewerRevealFileClick">
@@ -2233,7 +2240,7 @@
                             </Grid>
 
                             <!-- Row 6: GPS / Location -->
-                            <Grid Margin="0,0,0,8">
+                            <Grid Margin="0,0,0,16">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="34" />
                                     <ColumnDefinition Width="*" />
@@ -2244,6 +2251,28 @@
                                     <TextBlock x:Name="InfoLocationSub" FontSize="12" Opacity="0.68" Margin="0,2,0,0" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Grid>
+
+                            <!-- Row 7: Offline OCR Extracted Text (with 1-click Copy!) -->
+                            <Border x:Name="InfoOcrSection" Visibility="Collapsed" Margin="0,4,0,8" Padding="12,10"
+                                    CornerRadius="10"
+                                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,8">
+                                        <ui:Button DockPanel.Dock="Right" Content="Sao chép" Icon="{ui:SymbolIcon Copy16}"
+                                                   Padding="9,4" CornerRadius="6" FontSize="11.5"
+                                                   Click="OnCopyOcrTextClick" />
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ui:SymbolIcon Symbol="DocumentText20" FontSize="16" Foreground="#0EA5E9" Margin="0,0,6,0" />
+                                            <TextBlock Text="Văn bản OCR" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                    <TextBox x:Name="InfoOcrTextBox" IsReadOnly="True" TextWrapping="Wrap"
+                                             AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
+                                             MaxHeight="220" FontSize="12" BorderThickness="0"
+                                             Background="Transparent" Padding="0" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
                     </ScrollViewer>
                 </DockPanel>

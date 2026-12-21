@@ -355,6 +355,8 @@ public partial class MainWindow : FluentWindow
         _session.ImportQueue.TaskFinished += OnImportTaskFinished;
         _session.AiScanner.ProgressChanged += OnAiProgressChanged;
         _session.AiScanner.ScanCompleted += OnAiScanCompleted;
+        _session.DocumentScanner.ProgressChanged += OnDocOcrProgressChanged;
+        _session.DocumentScanner.ScanCompleted += OnDocOcrScanCompleted;
         _session.TakeoutInboxWatcher.StatusMessage += OnInboxWatcherStatusMessage;
 
         Loaded += MainWindow_Loaded;
@@ -530,6 +532,8 @@ public partial class MainWindow : FluentWindow
         _session.ImportQueue.TaskFinished -= OnImportTaskFinished;
         _session.AiScanner.ProgressChanged -= OnAiProgressChanged;
         _session.AiScanner.ScanCompleted -= OnAiScanCompleted;
+        _session.DocumentScanner.ProgressChanged -= OnDocOcrProgressChanged;
+        _session.DocumentScanner.ScanCompleted -= OnDocOcrScanCompleted;
         _session.TakeoutInboxWatcher.StatusMessage -= OnInboxWatcherStatusMessage;
         _session.TakeoutInboxWatcher.Stop();
         Interlocked.Increment(ref _viewerOpenVersion);
@@ -662,7 +666,7 @@ public partial class MainWindow : FluentWindow
         TxtNavLivePhotos.Text = Strings.T("Ảnh động", "Live Photos");
 
         TxtNavAlbums.Text = Strings.T("Albums", "Albums");
-        TxtNavDocuments.Text = Strings.T("Documents", "Documents");
+        TxtNavDocuments.Text = Strings.T("Tài liệu", "Documents");
         TxtNavScreenshots.Text = Strings.T("Screenshots", "Screenshots");
         TxtNavPeople.Text = Strings.T("Người", "People");
         TxtNavPets.Text = Strings.T("Thú cưng", "Pets");
@@ -1017,6 +1021,15 @@ public partial class MainWindow : FluentWindow
                 AiHeaderControls.Visibility = Visibility.Visible;
                 UpdateAiBannerState();
                 BuildPetFilterChips();
+                MediaGridPanel.Visibility = Visibility.Visible;
+                LoadMediaGrid();
+                break;
+
+            case "documents":
+                SectionTitle.Text = Strings.T("Tài liệu", "Documents");
+                AiHeaderControls.Visibility = Visibility.Visible;
+                UpdateDocOcrBannerState();
+                BuildDocumentFilterChips();
                 MediaGridPanel.Visibility = Visibility.Visible;
                 LoadMediaGrid();
                 break;
@@ -1598,6 +1611,7 @@ public partial class MainWindow : FluentWindow
         long? personId = _selectedPersonId;
         string? placeKey = _selectedPlaceKey;
         string petKind = _selectedPetKind;
+        string docFilterMode = _selectedDocFilter;
         string quickFilter = _quickFilter;
         int loadVersion = Interlocked.Increment(ref _mediaLoadVersion);
 
@@ -1621,7 +1635,7 @@ public partial class MainWindow : FluentWindow
                     ? _session.Repository.QueryMediaByPerson(personId.Value, searchQuery: query, limit: maxItems)
                     : new List<MediaItem>(),
                 "pets" => _session.Repository.QueryMediaByPets(petKind, searchQuery: query, limit: maxItems),
-                "documents" => new List<MediaItem>(),
+                "documents" => _session.Repository.QueryDocuments(docFilterMode, searchQuery: query, limit: maxItems),
                 "archive" => _session.Repository.QueryMedia(searchQuery: query, onlyArchived: true, limit: maxItems),
                 "locked" => _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, limit: maxItems),
                 "trash" => _session.Repository.QueryMedia(searchQuery: query, onlyTrashed: true, limit: maxItems),
@@ -1742,10 +1756,15 @@ public partial class MainWindow : FluentWindow
                 badgeIcon = SymbolRegular.Sparkle16;
                 accent = Color.FromRgb(14, 165, 233);
                 title = Strings.T("Chưa có tài liệu nào", "No documents yet");
-                subtitle = Strings.T(
-                    "Ảnh chụp giấy tờ, hóa đơn, ghi chú và văn bản sẽ tự động được nhận diện và hỗ trợ tìm kiếm chữ (OCR tiếng Việt & Anh) tại đây.",
-                    "Scanned papers, receipts, and notes will be automatically detected and searchable via offline OCR here.");
-                phasePillText = Strings.T("Tự động phân loại ở giai đoạn AI Local (100% Offline)", "Auto-classified in Local AI phase (100% Offline)");
+                subtitle = _session.DocumentScanner.HasOcrModels
+                    ? Strings.T(
+                        "Bấm \"Quét OCR\" để tự động nhận diện giấy tờ, hóa đơn, CCCD, ghi chú và tìm kiếm chữ (Việt & Anh cả có dấu lẫn không dấu) — 100% Offline.",
+                        "Click \"Scan OCR\" to detect receipts, IDs, and notes with offline Vietnamese & English full-text search.")
+                    : Strings.T(
+                        "Chưa tìm thấy model OCR trong models/ocr/ (vie.traineddata & eng.traineddata).",
+                        "OCR models not found in models/ocr/ (vie.traineddata & eng.traineddata).");
+                primaryButtonText = _session.DocumentScanner.HasOcrModels ? Strings.T("Quét OCR ngay", "Scan OCR now") : null;
+                primaryButtonIcon = SymbolRegular.DocumentText20;
                 break;
 
             case "screenshots":
@@ -1995,6 +2014,7 @@ public partial class MainWindow : FluentWindow
                 break;
             case "people":
             case "pets":
+            case "documents":
                 OnAiScanNowClick(sender, e);
                 break;
             case "places":
@@ -2328,6 +2348,12 @@ public partial class MainWindow : FluentWindow
             {
                 BtnBulkAiDismiss.Content = Strings.T("Không phải thú cưng", "Not a pet");
                 BtnBulkAiDismiss.ToolTip = Strings.T("Ẩn ảnh nhận nhầm khỏi mục Thú cưng (không xóa ảnh gốc)", "Dismiss false positive from Pets");
+                BtnBulkAiDismiss.Visibility = Visibility.Visible;
+            }
+            else if (_currentSection == "documents")
+            {
+                BtnBulkAiDismiss.Content = Strings.T("Không phải tài liệu", "Not a document");
+                BtnBulkAiDismiss.ToolTip = Strings.T("Gỡ ảnh khỏi mục Tài liệu (giữ nguyên văn bản OCR & ảnh gốc)", "Remove from Documents (keeps original & OCR text)");
                 BtnBulkAiDismiss.Visibility = Visibility.Visible;
             }
             else
@@ -3233,11 +3259,12 @@ public partial class MainWindow : FluentWindow
 
     private void OnImportQueueUpdated(ImportQueueSnapshot snapshot)
     {
-        // Bảo vệ đầu từ HDD: hễ có đợt import đang chạy thì AI tự tạm nhường đường ngay, nhập xong sẽ tự quét tiếp!
-        if (snapshot.IsBusy && _session.AiScanner.IsRunning)
+        // Bảo vệ đầu từ HDD: hễ có đợt import đang chạy thì AI & OCR tự tạm nhường đường ngay, nhập xong sẽ tự quét tiếp!
+        if (snapshot.IsBusy && (_session.AiScanner.IsRunning || _session.DocumentScanner.IsRunning))
         {
             _aiYieldedToImport = true;
             _session.AiScanner.CancelScan();
+            _session.DocumentScanner.CancelScan();
         }
 
         // Gộp (coalesce) snapshot mới nhất — tối đa chỉ có 1 lệnh UI đang xếp hàng trên Dispatcher, chống nghẽn/lag UI tuyệt đối!
@@ -3909,6 +3936,17 @@ public partial class MainWindow : FluentWindow
             InfoLocationTitle.Text = "Chưa có vị trí GPS";
             InfoLocationSub.Text = "Không tìm thấy tọa độ trong metadata";
         }
+
+        if (!string.IsNullOrWhiteSpace(item.OcrText))
+        {
+            InfoOcrSection.Visibility = Visibility.Visible;
+            InfoOcrTextBox.Text = item.OcrText;
+        }
+        else
+        {
+            InfoOcrSection.Visibility = Visibility.Collapsed;
+            InfoOcrTextBox.Text = string.Empty;
+        }
     }
 
     private void UpdateViewerTopBarStates(MediaItem item)
@@ -3924,6 +3962,7 @@ public partial class MainWindow : FluentWindow
 
         TxtMenuArchive.Text = item.IsArchived ? "Bỏ lưu trữ (Unarchive)" : "Lưu trữ (Archive)";
         TxtMenuLock.Text = item.IsLocked ? "Đưa ra khỏi Locked Folder" : "Chuyển vào Locked Folder";
+        TxtMenuDocument.Text = item.IsDocument ? "Bỏ đánh dấu Tài liệu" : "Đánh dấu là Tài liệu";
     }
 
     /// <summary>
@@ -5687,6 +5726,12 @@ public partial class MainWindow : FluentWindow
                 {
                     _session.AiScanner.TryStartScan(scanFaces: needFaces, scanPets: needPets, rescanAll: false);
                 }
+                else if (_session.DocumentScanner.HasOcrModels && !_session.DocumentScanner.IsRunning)
+                {
+                    var (unscannedDocs, _) = _session.Repository.GetDocumentScanPendingCounts();
+                    if (unscannedDocs > 0)
+                        _session.DocumentScanner.TryStartScan(rescanAll: false);
+                }
             }
             catch { }
         });
@@ -5729,6 +5774,12 @@ public partial class MainWindow : FluentWindow
 
             if (_currentSection is "people" or "pets")
                 RefreshCurrentView();
+
+            // Sau khi People/Pets quét xong -> tự tiếp nối OCR Tài liệu (chạy thuần CPU, không tốn VRAM!)
+            if (string.IsNullOrWhiteSpace(result.ErrorMessage) && result.StageName == "Done" && _session.Config.AutoScanAiAfterImport && !_session.ImportQueue.GetSnapshot().IsBusy)
+            {
+                ScheduleProactiveAiAutoScan(delayMs: 1200);
+            }
         });
     }
 
@@ -5799,6 +5850,30 @@ public partial class MainWindow : FluentWindow
 
     private void OnAiScanNowClick(object sender, RoutedEventArgs e)
     {
+        if (_currentSection == "documents")
+        {
+            if (_session.DocumentScanner.IsRunning)
+            {
+                _session.DocumentScanner.CancelScan();
+                return;
+            }
+            if (!_session.DocumentScanner.HasOcrModels)
+            {
+                MessageBox.Show(
+                    Strings.T(
+                        $"Không tìm thấy mô hình OCR trong:\n{_session.Paths.OcrModelsDirectory}\n\nCần vie.traineddata và/hoặc eng.traineddata.",
+                        $"OCR models not found in:\n{_session.Paths.OcrModelsDirectory}"),
+                    "Documents OCR — LocalVault", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (_session.DocumentScanner.TryStartScan(rescanAll: false))
+            {
+                UpdateDocOcrBannerState();
+                StatusText.Text = Strings.T("Đang chạy OCR ngoại tuyến (Việt & Anh) để phân loại Tài liệu...", "Running offline OCR (VI & EN) for Documents...");
+            }
+            return;
+        }
+
         if (_session.AiScanner.IsRunning)
         {
             _session.AiScanner.CancelScan();
@@ -5828,6 +5903,23 @@ public partial class MainWindow : FluentWindow
 
     private void OnAiRescanClick(object sender, RoutedEventArgs e)
     {
+        if (_currentSection == "documents")
+        {
+            if (_session.DocumentScanner.IsRunning) return;
+            var askDoc = MessageBox.Show(
+                Strings.T(
+                    "Quét lại OCR toàn bộ ảnh trong kho cho mục Tài liệu?\n(Các mục bạn đã đánh dấu hoặc gỡ thủ công vẫn được giữ nguyên.)",
+                    "Rescan OCR for all images in library?\n(Manual Document overrides are preserved.)"),
+                Strings.T("Quét lại OCR — LocalVault", "Rescan OCR — LocalVault"),
+                MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (askDoc == MessageBoxResult.Yes && _session.DocumentScanner.TryStartScan(rescanAll: true))
+            {
+                UpdateDocOcrBannerState();
+                StatusText.Text = Strings.T("Đang quét lại OCR toàn bộ ảnh...", "Rescanning OCR across library...");
+            }
+            return;
+        }
+
         if (_session.AiScanner.IsRunning)
             return;
 
@@ -6161,6 +6253,179 @@ public partial class MainWindow : FluentWindow
                 $"Đã đánh dấu {selected.Count} mục không phải thú cưng (ảnh gốc được giữ nguyên).",
                 $"Dismissed {selected.Count} item(s) from Pets.");
         }
+        else if (_currentSection == "documents")
+        {
+            foreach (var item in selected)
+                _session.Repository.SetMediaDocumentManualOverride(item.Id, isDocument: false);
+            ClearSelection();
+            RefreshCurrentView();
+            StatusText.Text = Strings.T(
+                $"Đã gỡ {selected.Count} mục khỏi Tài liệu (giữ nguyên ảnh gốc & văn bản OCR).",
+                $"Removed {selected.Count} item(s) from Documents.");
+        }
+    }
+
+    // ==================== DOCUMENTS & OFFLINE OCR (VI + EN) ====================
+
+    private string _selectedDocFilter = "docs";
+    private LocalVault.Core.AI.DocumentScanProgress? _latestDocProgress;
+    private int _docUiDispatchScheduled;
+
+    private void OnDocOcrProgressChanged(LocalVault.Core.AI.DocumentScanProgress progress)
+    {
+        Interlocked.Exchange(ref _latestDocProgress, progress);
+        if (Interlocked.CompareExchange(ref _docUiDispatchScheduled, 1, 0) == 0)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                Interlocked.Exchange(ref _docUiDispatchScheduled, 0);
+                var latest = Interlocked.Exchange(ref _latestDocProgress, null);
+                if (latest is not null)
+                    ApplyDocOcrProgressToUi(latest);
+            }, DispatcherPriority.Background);
+        }
+    }
+
+    private void OnDocOcrScanCompleted(LocalVault.Core.AI.DocumentScanProgress result)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            ApplyDocOcrProgressToUi(result);
+            if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
+            {
+                StatusText.Text = Strings.T($"Lỗi quét OCR: {result.ErrorMessage}", $"OCR scan error: {result.ErrorMessage}");
+            }
+            else if (result.StageName == "Cancelled")
+            {
+                StatusText.Text = Strings.T("Đã dừng quét OCR (kết quả đã quét vẫn được lưu).", "OCR scan stopped (progress saved).");
+            }
+            else if (result.Total > 0)
+            {
+                StatusText.Text = Strings.T(
+                    $"Quét OCR hoàn tất ({result.Total} ảnh): phát hiện {result.DocumentsFound} tài liệu mới.",
+                    $"OCR scan complete ({result.Total} images): {result.DocumentsFound} document(s) detected.");
+            }
+
+            if (_currentSection == "documents")
+                RefreshCurrentView();
+        });
+    }
+
+    private void UpdateDocOcrBannerState()
+    {
+        ApplyDocOcrProgressToUi(_session.DocumentScanner.LatestProgress);
+    }
+
+    private void ApplyDocOcrProgressToUi(LocalVault.Core.AI.DocumentScanProgress p)
+    {
+        bool isRunning = _session.DocumentScanner.IsRunning || p.IsRunning;
+
+        if (_currentSection == "documents")
+        {
+            bool hasModels = _session.DocumentScanner.HasOcrModels;
+            BtnAiScanNow.IsEnabled = hasModels || isRunning;
+            BtnAiScanNow.Content = isRunning
+                ? Strings.T("Dừng OCR", "Stop OCR")
+                : Strings.T("Quét OCR", "Scan OCR");
+            BtnAiScanNow.Icon = new SymbolIcon(isRunning ? SymbolRegular.Stop20 : SymbolRegular.DocumentText20);
+            BtnAiScanNow.Appearance = isRunning ? ControlAppearance.Danger : ControlAppearance.Primary;
+            BtnAiRescan.Visibility = (!isRunning && hasModels) ? Visibility.Visible : Visibility.Collapsed;
+
+            if (isRunning)
+            {
+                AiPeoplePetsBanner.Visibility = Visibility.Visible;
+                AiBannerTitle.Text = Strings.T("Đang nhận diện chữ OCR (Việt & Anh • CPU 100% Offline)", "Scanning OCR text (VI & EN • Offline CPU)");
+                AiBannerSubtitle.Text = p.Total > 0
+                    ? $"{p.Processed}/{p.Total} ({p.ProgressPercent:F0}%) • {p.CurrentItemName}"
+                    : p.CurrentItemName;
+                AiScanProgressBar.Visibility = Visibility.Visible;
+                AiScanProgressBar.IsIndeterminate = p.Total <= 0;
+                if (!AiScanProgressBar.IsIndeterminate)
+                    AiScanProgressBar.Value = p.ProgressPercent;
+            }
+            else if (!hasModels)
+            {
+                AiPeoplePetsBanner.Visibility = Visibility.Visible;
+                AiScanProgressBar.Visibility = Visibility.Collapsed;
+                AiBannerTitle.Text = Strings.T("Chưa có file mô hình OCR trong thư mục models/ocr/", "OCR model files missing in models/ocr/");
+                AiBannerSubtitle.Text = "Cần models/ocr/vie.traineddata và eng.traineddata (~4.6 MB).";
+            }
+            else
+            {
+                AiPeoplePetsBanner.Visibility = Visibility.Collapsed;
+                AiScanProgressBar.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        if (isRunning && !_session.ImportQueue.GetSnapshot().IsBusy && !_session.AiScanner.IsRunning && !_isTrashPurging)
+        {
+            StatusText.Text = $"[OCR {p.Processed}/{Math.Max(1, p.Total)}] {p.CurrentItemName}";
+        }
+    }
+
+    private void BuildDocumentFilterChips()
+    {
+        PetsFilterChipsPanel.Children.Clear();
+        int docCount = _session.Repository.QueryDocuments("docs", limit: 100000).Count;
+        int hasTextCount = _session.Repository.QueryDocuments("has_text", limit: 100000).Count;
+        if (docCount == 0 && hasTextCount == 0)
+        {
+            PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        PetsFilterChipsPanel.Visibility = Visibility.Visible;
+        AddDocFilterChip("docs", Strings.T($"Tài liệu & Giấy tờ ({docCount})", $"Documents ({docCount})"));
+        AddDocFilterChip("has_text", Strings.T($"Mọi ảnh có chữ OCR ({hasTextCount})", $"All OCR text ({hasTextCount})"));
+    }
+
+    private void AddDocFilterChip(string mode, string label)
+    {
+        bool isActive = string.Equals(_selectedDocFilter, mode, StringComparison.OrdinalIgnoreCase);
+        var btn = new Wpf.Ui.Controls.Button
+        {
+            Content = label,
+            Padding = new Thickness(12, 5, 12, 5),
+            CornerRadius = new CornerRadius(14),
+            Margin = new Thickness(0, 0, 7, 4),
+            FontSize = 12,
+            FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+            Appearance = isActive ? ControlAppearance.Primary : ControlAppearance.Secondary
+        };
+        btn.Click += (_, _) =>
+        {
+            _selectedDocFilter = mode;
+            ClearSelection();
+            BuildDocumentFilterChips();
+            LoadMediaGrid();
+        };
+        PetsFilterChipsPanel.Children.Add(btn);
+    }
+
+    private void OnViewerToggleDocumentClick(object sender, RoutedEventArgs e)
+    {
+        ViewerMorePopup.IsOpen = false;
+        if (_viewingMedia is null) return;
+
+        bool nextIsDoc = !_viewingMedia.IsDocument;
+        _session.Repository.SetMediaDocumentManualOverride(_viewingMedia.Id, nextIsDoc);
+        _viewingMedia.IsDocument = nextIsDoc;
+        UpdateViewerTopBarStates(_viewingMedia);
+        _needsGridRefreshOnViewerClose = true;
+        ShowViewerToast(nextIsDoc
+            ? Strings.T("Đã đánh dấu là Tài liệu", "Marked as Document")
+            : Strings.T("Đã bỏ đánh dấu Tài liệu", "Removed Document mark"));
+    }
+
+    private void OnCopyOcrTextClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(InfoOcrTextBox.Text)) return;
+        try
+        {
+            Clipboard.SetText(InfoOcrTextBox.Text);
+            ShowViewerToast(Strings.T("Đã sao chép văn bản OCR", "OCR text copied"));
+        }
+        catch { }
     }
 
     // ==================== OFFLINE PLACES (GOOGLE PHOTOS STYLE GRID) ====================

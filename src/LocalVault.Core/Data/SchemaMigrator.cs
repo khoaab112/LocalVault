@@ -39,6 +39,11 @@ public static class SchemaMigrator
         {
             ApplyV4(conn);
         }
+
+        if (currentVersion < 5)
+        {
+            ApplyV5(conn);
+        }
     }
 
     private static int GetCurrentVersion(SqliteConnection conn)
@@ -278,6 +283,33 @@ public static class SchemaMigrator
             CREATE INDEX IF NOT EXISTS idx_media_pets_kind ON media_pets(pet_kind);
 
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (4, datetime('now'));
+            """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyV5(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            ALTER TABLE media_items ADD COLUMN ai_doc_scanned INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE media_items ADD COLUMN is_document INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE media_items ADD COLUMN is_doc_manual_override INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE media_items ADD COLUMN ocr_text TEXT NULL;
+            ALTER TABLE media_items ADD COLUMN ocr_text_normalized TEXT NULL;
+
+            CREATE INDEX IF NOT EXISTS idx_media_ai_doc ON media_items(ai_doc_scanned);
+            CREATE INDEX IF NOT EXISTS idx_media_is_doc ON media_items(is_document);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS media_ocr_fts USING fts5(
+                media_id UNINDEXED,
+                ocr_text,
+                ocr_text_normalized
+            );
+
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (5, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
         tx.Commit();
