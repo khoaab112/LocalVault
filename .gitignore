@@ -1,0 +1,28 @@
+# .NET / Visual Studio
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.cache
+TestResults/
+
+# Build & Portable publish artifacts (giữ repo sạch)
+artifacts/
+publish/
+_poc_test_vault/
+_poc_sample_data/
+
+# LocalVault runtime data ở thư mục gốc (không commit dữ liệu cá nhân, nhưng giữ nguyên src/**/Data & src/**/Media)
+/data/
+/media/
+/thumbnails/
+/staging/
+/backups/
+/models/
+/logs/
+/takeout_inbox/
+*.db
+*.db-wal
+*.db-shm
+*.lock

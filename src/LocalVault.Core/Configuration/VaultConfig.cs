@@ -1,0 +1,53 @@
+using System.IO;
+using System.Text.Json;
+
+namespace LocalVault.Core.Configuration;
+
+public sealed class VaultConfig
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true
+    };
+
+    public string Language { get; set; } = "vi";
+    public string Theme { get; set; } = "Dark";
+    public bool IsExploreExpanded { get; set; } = true;
+    public bool AutoEmptyTrashAfter30Days { get; set; } = false; // Không tự xóa rác; chỉ nhắc khi mở app nếu người dùng bật
+    public bool ProtectOriginalMediaReadOnly { get; set; } = true; // Khóa chỉ đọc (Read-Only) cho tệp gốc trong media/
+    public int TrashRetentionDays { get; set; } = 30;
+    public bool AutoDeleteVerifiedTakeoutZip { get; set; } = false;
+    public long MinimumFreeSpaceReserveBytes { get; set; } = 2L * 1024 * 1024 * 1024; // 2 GB mặc định an toàn tối thiểu
+
+    public static VaultConfig Load(string configPath)
+    {
+        if (!File.Exists(configPath))
+        {
+            var defaultConfig = new VaultConfig();
+            defaultConfig.Save(configPath);
+            return defaultConfig;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(configPath);
+            return JsonSerializer.Deserialize<VaultConfig>(json, JsonOptions) ?? new VaultConfig();
+        }
+        catch
+        {
+            return new VaultConfig();
+        }
+    }
+
+    public void Save(string configPath)
+    {
+        string? dir = Path.GetDirectoryName(configPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        string tempPath = configPath + ".tmp";
+        string json = JsonSerializer.Serialize(this, JsonOptions);
+        File.WriteAllText(tempPath, json);
+        File.Move(tempPath, configPath, overwrite: true);
+    }
+}

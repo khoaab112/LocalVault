@@ -1,0 +1,840 @@
+using System.IO.Compression;
+using ImageMagick;
+using LocalVault.Core;
+using LocalVault.Core.Configuration;
+using LocalVault.Core.Deployment;
+using LocalVault.Core.Import;
+using LocalVault.Core.Media;
+using LocalVault.Core.Models;
+using Xunit;
+
+namespace LocalVault.Core.Tests;
+
+public sealed class PocVerificationTests : IDisposable
+{
+    private readonly string _testRoot;
+
+    public PocVerificationTests()
+    {
+        _testRoot = Path.Combine(Path.GetTempPath(), "LocalVault_Tests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_testRoot);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            LocalVault.Core.Data.SqliteConnectionFactory.ClearAllPools();
+            if (Directory.Exists(_testRoot))
+                Directory.Delete(_testRoot, recursive: true);
+        }
+        catch { }
+    }
+
+    private static void CreateSampleImage(string path, MagickColor color, MagickFormat format = MagickFormat.Jpeg, int width = 120, int height = 90)
+    {
+        string? dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        using var img = new MagickImage(color, (uint)width, (uint)height);
+        img.Format = format;
+        img.Write(path);
+    }
+
+    [Fact]
+    public void MagickNet_SupportsReadingPortableModernFormats_HeicAvifWebpRaw()
+    {
+        // Ứng dụng chỉ cần ĐỌC (decode) các định dạng hiện đại từ Google Photos mà không phụ thuộc codec Windows
+        Assert.True(MagickFormatInfo.Create(MagickFormat.Heic)?.SupportsReading);
+        Assert.True(MagickFormatInfo.Create(MagickFormat.Avif)?.SupportsReading);
+        Assert.True(MagickFormatInfo.Create(MagickFormat.WebP)?.SupportsReading);
+        Assert.True(MagickFormatInfo.Create(MagickFormat.Dng)?.SupportsReading);
+    }
+
+    [Fact]
+    public async Task RelativePaths_SurviveMovingVaultToDifferentRoot_ImageAndVideo()
+    {
+        string srcDir = Path.Combine(_testRoot, "source_media");
+        string vaultA = Path.Combine(_testRoot, "DriveD_Vault");
+        string vaultB = Path.Combine(_testRoot, "DriveG_Vault_Moved");
+
+        string jpgPath = Path.Combine(srcDir, "sample_photo.jpg");
+        string webpPath = Path.Combine(srcDir, "sample_modern.webp");
+        CreateSampleImage(jpgPath, MagickColors.CornflowerBlue, MagickFormat.Jpeg);
+        CreateSampleImage(webpPath, MagickColors.MediumSeaGreen, MagickFormat.WebP);
+
+        // Tạo thêm 1 video MP4 thật (1 giây) bằng FFmpeg để kiểm chứng ffprobe + thumbnail video
+        int expectedCount = 2;
+        string mp4Path = Path.Combine(srcDir, "sample_clip.mp4");
+        string? ffmpeg = new FfmpegLocator(new VaultPaths(vaultA)).FindFfmpegPath();
+        if (!string.IsNullOrEmpty(ffmpeg))
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = ffmpeg,
+                ArgumentList = { "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=navy:s=320x240:d=1", "-pix_fmt", "yuv420p", mp4Path },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            var outTask = proc.StandardOutput.ReadToEndAsync();
+            var errTask = proc.StandardError.ReadToEndAsync();
+            await Task.WhenAll(outTask, errTask, proc.WaitForExitAsync());
+            if (proc.ExitCode == 0 && File.Exists(mp4Path))
+                expectedCount = 3;
+        }
+
+        string jpgHashBefore = await Sha256Hasher.ComputeFileHashAsync(jpgPath);
+        string webpHashBefore = await Sha256Hasher.ComputeFileHashAsync(webpPath);
+
+        using (var session = VaultSession.Open(vaultA))
+        {
+            var report = await session.ImportService.ImportFolderAsync(srcDir);
+            Assert.Equal(expectedCount, report.TotalSourceMediaFiles);
+            Assert.Equal(expectedCount, report.ImportedCount);
+            Assert.Equal(0, report.FailedCount);
+
+            var items = session.Repository.QueryMedia();
+            Assert.Equal(expectedCount, items.Count);
+
+            foreach (var item in items)
+            {
+                // Tuyệt đối không chứa ký tự ổ đĩa hay dấu gạch ngược Windows
+                Assert.DoesNotContain(":", item.RelativePath);
+                Assert.DoesNotContain("\\", item.RelativePath);
+                Assert.False(string.IsNullOrWhiteSpace(item.ThumbnailRelativePath));
+                Assert.True(File.Exists(session.Paths.ToFullPath(item.RelativePath)));
+                Assert.True(File.Exists(session.Paths.ToFullPath(item.ThumbnailRelativePath!)));
+            }
+
+            if (expectedCount == 3)
+            {
+                var vid = items.Single(i => i.MediaType == MediaKind.Video);
+                Assert.Equal(320, vid.Width);
+                Assert.Equal(240, vid.Height);
+                Assert.True(vid.DurationMs > 0);
+            }
+        }
+
+        // Xác minh tuyệt đối không làm thay đổi tệp nguồn
+        Assert.Equal(jpgHashBefore, await Sha256Hasher.ComputeFileHashAsync(jpgPath));
+        Assert.Equal(webpHashBefore, await Sha256Hasher.ComputeFileHashAsync(webpPath));
+
+        // Giả lập đổi ký tự ổ đĩa bằng cách di chuyển toàn bộ kho sang thư mục gốc mới
+        Directory.Move(vaultA, vaultB);
+
+        using (var movedSession = VaultSession.Open(vaultB))
+        {
+            var items = movedSession.Repository.QueryMedia();
+            Assert.Equal(expectedCount, items.Count);
+            foreach (var item in items)
+            {
+                Assert.True(File.Exists(movedSession.Paths.ToFullPath(item.RelativePath)));
+                Assert.True(File.Exists(movedSession.Paths.ToFullPath(item.ThumbnailRelativePath!)));
+            }
+        }
+    }
+
+    [Fact]
+    public void QuarterFolderCalculation_MapsAllQuartersAndUnknownDate()
+    {
+        Assert.Equal("media/2024/Q1", VaultPaths.GetQuarterRelativeFolder(new DateTime(2024, 1, 15, 0, 0, 0, DateTimeKind.Utc)));
+        Assert.Equal("media/2024/Q1", VaultPaths.GetQuarterRelativeFolder(new DateTime(2024, 3, 31, 0, 0, 0, DateTimeKind.Utc)));
+        Assert.Equal("media/2024/Q2", VaultPaths.GetQuarterRelativeFolder(new DateTime(2024, 4, 1, 0, 0, 0, DateTimeKind.Utc)));
+        Assert.Equal("media/2024/Q3", VaultPaths.GetQuarterRelativeFolder(new DateTime(2024, 8, 20, 0, 0, 0, DateTimeKind.Utc)));
+        Assert.Equal("media/2024/Q4", VaultPaths.GetQuarterRelativeFolder(new DateTime(2024, 12, 25, 0, 0, 0, DateTimeKind.Utc)));
+        Assert.Equal("media/UnknownDate", VaultPaths.GetQuarterRelativeFolder(null));
+    }
+
+    [Fact]
+    public async Task GoogleTakeout_TwoSeparateZips_DeferredMetadataMatchesMovesQuarterAndLinksAlbum()
+    {
+        string zip1Path = Path.Combine(_testRoot, "takeout-001.zip");
+        string zip2Path = Path.Combine(_testRoot, "takeout-002.zip");
+        string tempImg = Path.Combine(_testRoot, "dalat.jpg");
+        string vaultDir = Path.Combine(_testRoot, "TakeoutVault");
+
+        CreateSampleImage(tempImg, MagickColors.Coral, MagickFormat.Jpeg);
+
+        // ZIP 1: Chỉ chứa ảnh (chưa có file JSON)
+        using (var z1 = ZipFile.Open(zip1Path, ZipArchiveMode.Create))
+        {
+            z1.CreateEntryFromFile(tempImg, "Takeout/Google Photos/Photos from 2022/IMG_DALAT_01.jpg");
+        }
+
+        // ZIP 2: Chứa metadata JSON nằm trong thư mục Album (ngày chụp: 15/08/2022 -> 2022/Q3)
+        long aug15_2022 = new DateTimeOffset(2022, 8, 15, 10, 30, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+        string rawJson = $$"""
+        {
+          "title": "IMG_DALAT_01.jpg",
+          "description": "Hoang hon Da Lat",
+          "favorited": true,
+          "photoTakenTime": { "timestamp": "{{aug15_2022}}" },
+          "geoDataExif": { "latitude": 11.9404, "longitude": 108.4583 }
+        }
+        """;
+
+        using (var z2 = ZipFile.Open(zip2Path, ZipArchiveMode.Create))
+        {
+            var entry = z2.CreateEntry("Takeout/Google Photos/Da Lat 2022/IMG_DALAT_01.jpg.supplemental-metadata.json");
+            using var sw = new StreamWriter(entry.Open());
+            await sw.WriteAsync(rawJson);
+        }
+
+        using var session = VaultSession.Open(vaultDir);
+
+        // Bước 1: Nhập cuốn chiếu ZIP 1 trước (như khi người dùng mới tải xong ZIP #1 và sắp xóa ZIP #1)
+        var r1 = await session.ImportService.ImportTakeoutZipsAsync(new[] { zip1Path });
+        Assert.Equal(1, r1.ImportedCount);
+        Assert.Equal(0, r1.FailedCount);
+
+        var afterZip1 = session.Repository.QueryMedia().Single();
+        Assert.True(afterZip1.WaitingTakeoutMetadata);
+        Assert.Equal("imported_at", afterZip1.DateTakenSource);
+        Assert.NotNull(afterZip1.DateTakenUtc);
+        Assert.StartsWith(VaultPaths.GetQuarterRelativeFolder(afterZip1.DateTakenUtc) + "/", afterZip1.RelativePath);
+
+        // Xóa ZIP 1 trước khi nhập ZIP 2 để chứng minh Rolling Import không cần giữ ZIP cũ!
+        File.Delete(zip1Path);
+
+        // Bước 2: Nhập ZIP 2 chứa JSON -> tự động ghép trễ, dời sang media/2022/Q3/, gắn album ảo "Da Lat 2022"
+        var r2 = await session.ImportService.ImportTakeoutZipsAsync(new[] { zip2Path });
+        Assert.Equal(1, r2.DeferredMetadataMatchedCount);
+
+        var afterZip2 = session.Repository.QueryMedia(onlyFavorites: true).Single();
+        Assert.False(afterZip2.WaitingTakeoutMetadata);
+        Assert.StartsWith("media/2022/Q3/", afterZip2.RelativePath);
+        Assert.True(File.Exists(session.Paths.ToFullPath(afterZip2.RelativePath)));
+        Assert.Equal("Hoang hon Da Lat", afterZip2.Description);
+        Assert.True(afterZip2.IsFavorite);
+        Assert.Contains("IMG_DALAT_01.jpg", afterZip2.RawTakeoutJson);
+        Assert.NotNull(afterZip2.Latitude);
+
+        var albums = session.Repository.GetAlbums();
+        Assert.Single(albums);
+        Assert.Equal("Da Lat 2022", albums[0].Name);
+        Assert.Equal(1, albums[0].MediaCount);
+    }
+
+    [Fact]
+    public async Task DuplicateDetection_RequiresUserConfirmation_EvenForRenamedExactSha256()
+    {
+        string folder1 = Path.Combine(_testRoot, "batch1");
+        string folder2 = Path.Combine(_testRoot, "batch2");
+        string vaultDir = Path.Combine(_testRoot, "DupVault");
+
+        string originalImg = Path.Combine(folder1, "IMG_0001.jpg");
+        string renamedCopy = Path.Combine(folder2, "Renamed_Same_Photo.jpg");
+        CreateSampleImage(originalImg, MagickColors.Gold, MagickFormat.Jpeg);
+        Directory.CreateDirectory(folder2);
+        File.Copy(originalImg, renamedCopy);
+
+        using var session = VaultSession.Open(vaultDir);
+
+        var r1 = await session.ImportService.ImportFolderAsync(folder1);
+        Assert.Equal(1, r1.ImportedCount);
+
+        // Import lần 2 tệp trùng SHA-256 đã đổi tên -> bắt buộc đưa vào pending, không tự bỏ qua/ghi đè
+        var r2 = await session.ImportService.ImportFolderAsync(folder2);
+        Assert.Equal(0, r2.ImportedCount);
+        Assert.Equal(1, r2.DuplicatePendingCount);
+
+        var pending = session.Repository.GetPendingDuplicates();
+        Assert.Single(pending);
+        Assert.Equal("Renamed_Same_Photo.jpg", pending[0].IncomingOriginalName);
+        Assert.Equal(DuplicateMatchType.ExactSha256, pending[0].MatchType);
+        Assert.Equal(100.0, pending[0].SimilarityPercent);
+
+        // Quyết định: KeepBoth -> phải tạo thêm bản sao hợp lệ và ghi nhận lịch sử quyết định
+        await session.DuplicateManager.ResolveAsync(pending[0], DuplicateDecisionAction.KeepBoth);
+        Assert.Empty(session.Repository.GetPendingDuplicates());
+        Assert.Equal(2, session.Repository.QueryMedia().Count);
+        Assert.Equal(1, session.Repository.GetDuplicateDecisionCount());
+    }
+
+    [Fact]
+    public void StartupRecovery_CleansTempPartFilesAndOrphanedMovedFiles()
+    {
+        string vaultDir = Path.Combine(_testRoot, "CrashVault");
+        string orphanRel = "media/2024/Q1/orphan_uncommitted.jpg";
+        string tempPartRel = "staging/temp/interrupted_123.jpg.part";
+
+        using (var session = VaultSession.Open(vaultDir))
+        {
+            long jobId = session.Repository.CreateImportJob("folder", "C:\\fake", 2);
+
+            string partFull = session.Paths.ToFullPath(tempPartRel);
+            File.WriteAllText(partFull, "partial bytes");
+            long item1 = session.Repository.CreateImportItem(jobId, "src1.jpg");
+            session.Repository.UpdateImportItemState(item1, ImportItemState.Copying, tempPartRelativePath: tempPartRel);
+
+            string orphanFull = session.Paths.ToFullPath(orphanRel);
+            Directory.CreateDirectory(Path.GetDirectoryName(orphanFull)!);
+            File.WriteAllText(orphanFull, "orphan bytes");
+            long item2 = session.Repository.CreateImportItem(jobId, "src2.jpg");
+            session.Repository.UpdateImportItemState(item2, ImportItemState.MovedToVault, targetRelativePath: orphanRel);
+        }
+
+        // Khởi động lại sau "sự cố"
+        using (var recovered = VaultSession.Open(vaultDir))
+        {
+            Assert.True(recovered.StartupRecoveryReport.DeletedTempPartFiles >= 1);
+            Assert.True(recovered.StartupRecoveryReport.RecoveredOrphanedRecords >= 2);
+            Assert.Equal(1, recovered.StartupRecoveryReport.InterruptedJobsMarked);
+            Assert.False(File.Exists(recovered.Paths.ToFullPath(tempPartRel)));
+            Assert.False(File.Exists(recovered.Paths.ToFullPath(orphanRel)));
+        }
+    }
+
+    [Fact]
+    public async Task TrashCleanup_PurgesOnlyItemsOlderThan30Days_PhysicallyAndInDb()
+    {
+        string srcDir = Path.Combine(_testRoot, "trash_src");
+        string vaultDir = Path.Combine(_testRoot, "TrashVault");
+        CreateSampleImage(Path.Combine(srcDir, "old_trash.jpg"), MagickColors.Red);
+        CreateSampleImage(Path.Combine(srcDir, "recent_trash.jpg"), MagickColors.Blue);
+
+        using var session = VaultSession.Open(vaultDir);
+        await session.ImportService.ImportFolderAsync(srcDir);
+        var items = session.Repository.QueryMedia();
+        Assert.Equal(2, items.Count);
+
+        var oldItem = items.Single(i => i.OriginalFileName == "old_trash.jpg");
+        var recentItem = items.Single(i => i.OriginalFileName == "recent_trash.jpg");
+
+        session.Repository.MoveToTrash(oldItem.Id);
+        session.Repository.MoveToTrash(recentItem.Id);
+
+        // Chỉnh mốc trashed_at_utc của oldItem lùi 31 ngày để kiểm thử
+        using (var conn = session.ConnectionFactory.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE media_items SET trashed_at_utc = $dt WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$dt", DateTime.UtcNow.AddDays(-31).ToString("O"));
+            cmd.Parameters.AddWithValue("$id", oldItem.Id);
+            cmd.ExecuteNonQuery();
+        }
+
+        int purged = await session.TrashCleanup.PurgeExpiredTrashAsync(30);
+        Assert.Equal(1, purged);
+        Assert.False(File.Exists(session.Paths.ToFullPath(oldItem.RelativePath)));
+        Assert.Null(session.Repository.GetMediaById(oldItem.Id));
+
+        // Mục mới xóa chưa quá 30 ngày vẫn còn nguyên cả tệp lẫn DB
+        Assert.True(File.Exists(session.Paths.ToFullPath(recentItem.RelativePath)));
+        Assert.NotNull(session.Repository.GetMediaById(recentItem.Id));
+    }
+
+    [Fact]
+    public async Task PortableDeployer_UpgradesAppSafely_BackupsDbAndPreservesMedia()
+    {
+        string payloadV1 = Path.Combine(_testRoot, "payload_v1");
+        string payloadV2 = Path.Combine(_testRoot, "payload_v2");
+        string fakeLauncher = Path.Combine(_testRoot, "LocalVault.exe");
+        string targetVault = Path.Combine(_testRoot, "DeployedHDD");
+        string srcMedia = Path.Combine(_testRoot, "deploy_src");
+
+        Directory.CreateDirectory(payloadV1);
+        Directory.CreateDirectory(payloadV2);
+        File.WriteAllText(Path.Combine(payloadV1, "version.txt"), "1.0.0");
+        File.WriteAllText(Path.Combine(payloadV2, "version.txt"), "2.0.0");
+        File.WriteAllText(fakeLauncher, "launcher-stub");
+        CreateSampleImage(Path.Combine(srcMedia, "keep_me.jpg"), MagickColors.Purple);
+
+        var deployer = new PortableDeployerService();
+
+        // 1. Triển khai mới V1
+        var deploy1 = await deployer.DeployOrUpgradeAsync(payloadV1, fakeLauncher, targetVault);
+        Assert.False(deploy1.IsUpgrade);
+        Assert.Equal("1.0.0", File.ReadAllText(Path.Combine(targetVault, "app", "version.txt")));
+
+        // 2. Nhập ảnh thật vào kho
+        using (var session = VaultSession.Open(targetVault))
+        {
+            var r = await session.ImportService.ImportFolderAsync(srcMedia);
+            Assert.Equal(1, r.ImportedCount);
+        }
+
+        // 3. Nâng cấp lên V2 -> phải backup DB, đổi app/ sang 2.0.0, giữ nguyên 100% ảnh!
+        var deploy2 = await deployer.DeployOrUpgradeAsync(payloadV2, fakeLauncher, targetVault);
+        Assert.True(deploy2.IsUpgrade);
+        Assert.NotNull(deploy2.BackupDatabasePath);
+        Assert.True(File.Exists(deploy2.BackupDatabasePath));
+        Assert.Equal("2.0.0", File.ReadAllText(Path.Combine(targetVault, "app", "version.txt")));
+
+        using (var sessionAfter = VaultSession.Open(targetVault))
+        {
+            var media = sessionAfter.Repository.QueryMedia();
+            Assert.Single(media);
+            Assert.True(File.Exists(sessionAfter.Paths.ToFullPath(media[0].RelativePath)));
+        }
+    }
+
+    [Fact]
+    public void SingleInstanceLock_PreventsOpeningTwoSessionsOnSameVault()
+    {
+        string vaultDir = Path.Combine(_testRoot, "LockVault");
+        using var first = VaultSession.Open(vaultDir);
+        Assert.Throws<InvalidOperationException>(() => VaultSession.Open(vaultDir));
+    }
+
+    [Fact]
+    public async Task DragAndDrop_ValidatesMixedFilesFoldersZipsAndRejectsInvalidOrSelfVaultPaths()
+    {
+        string dropArea = Path.Combine(_testRoot, "drop_source");
+        string subFolder = Path.Combine(dropArea, "nested_folder");
+        string vaultDir = Path.Combine(_testRoot, "DropVault");
+
+        string loosePhoto = Path.Combine(dropArea, "loose.jpg");
+        string nestedPhoto = Path.Combine(subFolder, "nested.webp");
+        string invalidTxt = Path.Combine(dropArea, "notes.txt");
+        string emptyJpg = Path.Combine(dropArea, "empty_zero_byte.jpg");
+        string brokenZip = Path.Combine(dropArea, "corrupt.zip");
+        string validZip = Path.Combine(dropArea, "takeout_drop.zip");
+        string zipPhotoSrc = Path.Combine(_testRoot, "inside_zip.jpg");
+
+        CreateSampleImage(loosePhoto, MagickColors.Orange, MagickFormat.Jpeg);
+        CreateSampleImage(nestedPhoto, MagickColors.Teal, MagickFormat.WebP);
+        CreateSampleImage(zipPhotoSrc, MagickColors.DeepPink, MagickFormat.Jpeg);
+        File.WriteAllText(invalidTxt, "not an image");
+        File.WriteAllBytes(emptyJpg, Array.Empty<byte>());
+        File.WriteAllText(brokenZip, "not a real zip archive");
+
+        using (var z = ZipFile.Open(validZip, ZipArchiveMode.Create))
+        {
+            z.CreateEntryFromFile(zipPhotoSrc, "Takeout/Google Photos/Drop Album/inside_zip.jpg");
+        }
+
+        using var session = VaultSession.Open(vaultDir);
+
+        // Tạo 1 tệp giả nằm ngay trong thư mục media/ của kho để kiểm chứng cơ chế chặn tự import chính mình
+        string selfMediaFile = Path.Combine(session.Paths.MediaDirectory, "already_in_vault.jpg");
+        CreateSampleImage(selfMediaFile, MagickColors.Gray, MagickFormat.Jpeg);
+
+        string[] droppedItems =
+        {
+            loosePhoto,
+            subFolder,
+            invalidTxt,
+            emptyJpg,
+            brokenZip,
+            validZip,
+            selfMediaFile
+        };
+
+        var report = await session.ImportService.ImportDroppedPathsAsync(droppedItems);
+
+        // 3 tệp hợp lệ: loose.jpg + nested.webp + inside_zip.jpg
+        Assert.Equal(3, report.TotalSourceMediaFiles);
+        Assert.Equal(3, report.ImportedCount);
+        Assert.Equal(0, report.FailedCount);
+
+        // 4 mục bị loại khi validate: notes.txt, empty_zero_byte.jpg, corrupt.zip, already_in_vault.jpg
+        Assert.Equal(4, report.RejectedInvalidCount);
+
+        var media = session.Repository.QueryMedia();
+        Assert.Equal(3, media.Count);
+        Assert.Single(session.Repository.GetAlbums());
+        Assert.Equal("Drop Album", session.Repository.GetAlbums()[0].Name);
+    }
+
+    [Fact]
+    public async Task ImportQueue_ProcessesMultipleConsecutiveDropsSequentially_WithPauseAndResume()
+    {
+        string batch1 = Path.Combine(_testRoot, "q_batch1");
+        string batch2 = Path.Combine(_testRoot, "q_batch2");
+        string batch3Zip = Path.Combine(_testRoot, "q_batch3.zip");
+        string zipImgSrc = Path.Combine(_testRoot, "q_zip_img.jpg");
+        string vaultDir = Path.Combine(_testRoot, "QueueVault");
+
+        CreateSampleImage(Path.Combine(batch1, "p1.jpg"), MagickColors.Crimson, MagickFormat.Jpeg);
+        CreateSampleImage(Path.Combine(batch2, "p2.webp"), MagickColors.ForestGreen, MagickFormat.WebP);
+        File.WriteAllText(Path.Combine(batch2, "ignore_me.txt"), "invalid file");
+        CreateSampleImage(zipImgSrc, MagickColors.RoyalBlue, MagickFormat.Jpeg);
+
+        using (var z = ZipFile.Open(batch3Zip, ZipArchiveMode.Create))
+        {
+            z.CreateEntryFromFile(zipImgSrc, "Takeout/Google Photos/Queue Album/q_zip_img.jpg");
+        }
+
+        using var session = VaultSession.Open(vaultDir);
+
+        int finishedCount = 0;
+        var allDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.ImportQueue.TaskFinished += _ =>
+        {
+            if (Interlocked.Increment(ref finishedCount) == 3)
+                allDone.TrySetResult(true);
+        };
+
+        // Tạm dừng trước -> đẩy liên tiếp 3 đợt kéo thả vào hàng đợi -> xác nhận xếp hàng đủ 3 đợt -> Resume chạy tuần tự
+        session.ImportQueue.Pause();
+        var t1 = session.ImportQueue.EnqueuePaths(new[] { batch1 }, "Batch 1");
+        var t2 = session.ImportQueue.EnqueuePaths(new[] { batch2 }, "Batch 2");
+        var t3 = session.ImportQueue.EnqueuePaths(new[] { batch3Zip }, "Batch 3 ZIP");
+
+        var pausedSnap = session.ImportQueue.GetSnapshot();
+        Assert.True(pausedSnap.IsPaused);
+        Assert.Equal(3, pausedSnap.Tasks.Count);
+
+        session.ImportQueue.Resume();
+
+        var completedTask = await Task.WhenAny(allDone.Task, Task.Delay(TimeSpan.FromSeconds(15)));
+        Assert.Same(allDone.Task, completedTask);
+
+        Assert.Equal(QueueTaskStatus.Completed, t1.Status);
+        Assert.Equal(QueueTaskStatus.CompletedWithWarnings, t2.Status); // Do có 1 file .txt bị loại khi validate
+        Assert.Equal(1, t2.Report!.RejectedInvalidCount);
+        Assert.Equal(QueueTaskStatus.Completed, t3.Status);
+
+        Assert.Equal(3, session.Repository.QueryMedia().Count);
+        Assert.Single(session.Repository.GetAlbums());
+        Assert.Equal("Queue Album", session.Repository.GetAlbums()[0].Name);
+    }
+
+    [Fact]
+    public async Task LivePhotoDetection_IdentifiesMotionPhotoAndFiltersInLivePhotosTab()
+    {
+        string srcDir = Path.Combine(_testRoot, "live_src");
+        string vaultDir = Path.Combine(_testRoot, "LiveVault");
+        CreateSampleImage(Path.Combine(srcDir, "MVIMG_20261215_090000.jpg"), MagickColors.MediumPurple, MagickFormat.Jpeg, 90, 160);
+        CreateSampleImage(Path.Combine(srcDir, "Normal_Landscape.jpg"), MagickColors.SteelBlue, MagickFormat.Jpeg, 160, 90);
+
+        using var session = VaultSession.Open(vaultDir);
+        var report = await session.ImportService.ImportFolderAsync(srcDir);
+        Assert.Equal(2, report.ImportedCount);
+
+        var liveOnly = session.Repository.QueryMedia(kindFilter: MediaKind.LivePhoto);
+        Assert.Single(liveOnly);
+        Assert.Equal("MVIMG_20261215_090000.jpg", liveOnly[0].OriginalFileName);
+        Assert.Equal(90, liveOnly[0].Width);
+        Assert.Equal(160, liveOnly[0].Height);
+    }
+
+    [Fact]
+    public void DeployPlan_EnforcesVersionCheck_BlocksSameOrLowerVersionAndAllowsHigher()
+    {
+        string payload010 = Path.Combine(_testRoot, "payload_010");
+        string payload020 = Path.Combine(_testRoot, "payload_020");
+        string targetVault = Path.Combine(_testRoot, "VersionedVault");
+
+        Directory.CreateDirectory(payload010);
+        Directory.CreateDirectory(payload020);
+        File.WriteAllText(Path.Combine(payload010, "version.json"), """{"version":"0.1.0"}""");
+        File.WriteAllText(Path.Combine(payload020, "version.json"), """{"version":"0.2.0"}""");
+
+        // 1. Chưa cài -> FreshInstall (nút sáng)
+        var planFresh = PortableDeployerService.InspectDeploymentPlan(payload010, targetVault);
+        Assert.Equal(DeployPlanKind.FreshInstall, planFresh.Kind);
+        Assert.True(planFresh.CanExecuteDeploy);
+
+        // Giả lập đã cài v0.1.0
+        var vp = new VaultPaths(targetVault);
+        vp.EnsureDirectoriesExist();
+        Directory.CreateDirectory(vp.AppDirectory);
+        File.WriteAllText(Path.Combine(vp.AppDirectory, "version.json"), """{"version":"0.1.0"}""");
+        File.WriteAllText(Path.Combine(vp.AppDirectory, "LocalVault.App.exe"), "stub");
+
+        // 2. Cùng version 0.1.0 -> UpToDate (nút cập nhật mờ, tránh spam!)
+        var planSame = PortableDeployerService.InspectDeploymentPlan(payload010, targetVault);
+        Assert.Equal(DeployPlanKind.UpToDate, planSame.Kind);
+        Assert.False(planSame.CanExecuteDeploy);
+        Assert.True(planSame.CanLaunchExisting);
+
+        // 3. Setup v0.2.0 > Installed v0.1.0 -> UpgradeAvailable (nút cập nhật sáng!)
+        var planUpgrade = PortableDeployerService.InspectDeploymentPlan(payload020, targetVault);
+        Assert.Equal(DeployPlanKind.UpgradeAvailable, planUpgrade.Kind);
+        Assert.True(planUpgrade.CanExecuteDeploy);
+
+        // 4. Giả lập ổ đã lên v0.2.0 mà chạy Setup v0.1.0 -> DowngradeBlocked (nút mờ!)
+        File.WriteAllText(Path.Combine(vp.AppDirectory, "version.json"), """{"version":"0.2.0"}""");
+        var planDowngrade = PortableDeployerService.InspectDeploymentPlan(payload010, targetVault);
+        Assert.Equal(DeployPlanKind.DowngradeBlocked, planDowngrade.Kind);
+        Assert.False(planDowngrade.CanExecuteDeploy);
+    }
+
+    private static async Task<bool> TryCreateSampleVideoAsync(string ffmpegPath, string outputPath, int durationSeconds, string color = "blue")
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = ffmpegPath,
+            ArgumentList =
+            {
+                "-nostdin", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", $"color=c={color}:s=320x240:d={durationSeconds}",
+                "-pix_fmt", "yuv420p",
+                outputPath
+            },
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        var o = proc.StandardOutput.ReadToEndAsync();
+        var e = proc.StandardError.ReadToEndAsync();
+        await Task.WhenAll(o, e, proc.WaitForExitAsync());
+        return proc.ExitCode == 0 && File.Exists(outputPath);
+    }
+
+    [Fact]
+    public async Task AppleLivePhoto_PairsBidirectionally_AndSkipsLongVideos()
+    {
+        string vaultDir = Path.Combine(_testRoot, "AppleLiveVault");
+        string? ffmpeg = new FfmpegLocator(new VaultPaths(vaultDir)).FindFfmpegPath();
+        if (string.IsNullOrEmpty(ffmpeg))
+            return;
+
+        // Cặp 1 (Chiều 1: Ảnh trước -> MOV ngắn 2s sau)
+        string dir1Img = Path.Combine(_testRoot, "apple_dir1_img");
+        string dir1Mov = Path.Combine(_testRoot, "apple_dir1_mov");
+        CreateSampleImage(Path.Combine(dir1Img, "IMG_8888.jpg"), MagickColors.DeepSkyBlue);
+        Assert.True(await TryCreateSampleVideoAsync(ffmpeg, Path.Combine(dir1Mov, "IMG_8888.mov"), 2, "dodgerblue"));
+
+        // Cặp 2 (Chiều 2: MOV ngắn 2s trước -> Ảnh sau)
+        string dir2Mov = Path.Combine(_testRoot, "apple_dir2_mov");
+        string dir2Img = Path.Combine(_testRoot, "apple_dir2_img");
+        Assert.True(await TryCreateSampleVideoAsync(ffmpeg, Path.Combine(dir2Mov, "IMG_9999.mov"), 2, "seagreen"));
+        CreateSampleImage(Path.Combine(dir2Img, "IMG_9999.jpg"), MagickColors.MediumSeaGreen);
+
+        // Cặp 3 (Video dài 8s cùng tên -> KHÔNG được ghép nhầm thành Live Photo!)
+        string dirLong = Path.Combine(_testRoot, "apple_dir_long");
+        CreateSampleImage(Path.Combine(dirLong, "VACATION.jpg"), MagickColors.OrangeRed);
+        Assert.True(await TryCreateSampleVideoAsync(ffmpeg, Path.Combine(dirLong, "VACATION.mov"), 8, "orange"));
+
+        using var session = VaultSession.Open(vaultDir);
+
+        // Chiều 1
+        await session.ImportService.ImportFolderAsync(dir1Img);
+        await session.ImportService.ImportFolderAsync(dir1Mov);
+
+        // Chiều 2
+        await session.ImportService.ImportFolderAsync(dir2Mov);
+        await session.ImportService.ImportFolderAsync(dir2Img);
+
+        // Video dài 8s
+        await session.ImportService.ImportFolderAsync(dirLong);
+
+        var livePhotos = session.Repository.QueryMedia(kindFilter: MediaKind.LivePhoto);
+        Assert.Equal(2, livePhotos.Count);
+        foreach (var lp in livePhotos)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(lp.LiveVideoRelativePath));
+            Assert.Contains("_live.mov", lp.LiveVideoRelativePath);
+            Assert.True(File.Exists(session.Paths.ToFullPath(lp.LiveVideoRelativePath!)));
+        }
+
+        // Video dài 8s vẫn đứng riêng là Video, không bị nuốt vào Live Photo
+        var standaloneVideos = session.Repository.QueryMedia(kindFilter: MediaKind.Video);
+        Assert.Single(standaloneVideos);
+        Assert.Equal("VACATION.mov", standaloneVideos[0].OriginalFileName);
+    }
+
+    [Fact]
+    public async Task AndroidMotionPhoto_DetectsAndExtractsEmbeddedMp4WithoutModifyingOriginal()
+    {
+        string vaultDir = Path.Combine(_testRoot, "MotionPhotoVault");
+        string? ffmpeg = new FfmpegLocator(new VaultPaths(vaultDir)).FindFfmpegPath();
+        if (string.IsNullOrEmpty(ffmpeg))
+            return;
+
+        string srcDir = Path.Combine(_testRoot, "motion_src");
+        string plainJpg = Path.Combine(_testRoot, "base_frame.jpg");
+        string rawMp4 = Path.Combine(_testRoot, "embedded_clip.mp4");
+        string motionJpg = Path.Combine(srcDir, "Sunset_Motion.jpg"); // Cố tình KHÔNG đặt tên MVIMG_ để test phát hiện qua luồng MP4 nhúng
+
+        CreateSampleImage(plainJpg, MagickColors.Violet, MagickFormat.Jpeg, 200, 150);
+        Assert.True(await TryCreateSampleVideoAsync(ffmpeg, rawMp4, 1, "purple"));
+
+        Directory.CreateDirectory(srcDir);
+        byte[] jpgBytes = await File.ReadAllBytesAsync(plainJpg);
+        byte[] mp4Bytes = await File.ReadAllBytesAsync(rawMp4);
+        await using (var fs = File.Create(motionJpg))
+        {
+            await fs.WriteAsync(jpgBytes);
+            await fs.WriteAsync(mp4Bytes);
+        }
+
+        string originalHash = await Sha256Hasher.ComputeFileHashAsync(motionJpg);
+
+        using var session = VaultSession.Open(vaultDir);
+        var report = await session.ImportService.ImportFolderAsync(srcDir);
+        Assert.Equal(1, report.ImportedCount);
+
+        var liveItems = session.Repository.QueryMedia(kindFilter: MediaKind.LivePhoto);
+        Assert.Single(liveItems);
+        Assert.Equal("Sunset_Motion.jpg", liveItems[0].OriginalFileName);
+
+        // Trích xuất luồng MP4 nhúng để phát trong Lightbox -> phải khớp chính xác byte MP4 gốc!
+        string storedImageFull = session.Paths.ToFullPath(liveItems[0].RelativePath);
+        string extractedPath = Path.Combine(_testRoot, "extracted_motion.mp4");
+        string? resultPath = MotionPhotoExtractor.ExtractEmbeddedMp4ToFile(storedImageFull, extractedPath);
+
+        Assert.NotNull(resultPath);
+        Assert.True(File.Exists(resultPath));
+        Assert.Equal(mp4Bytes, await File.ReadAllBytesAsync(resultPath!));
+
+        // Đảm bảo tệp ảnh gốc trong kho không bị thay đổi 1 byte nào
+        Assert.Equal(originalHash, await Sha256Hasher.ComputeFileHashAsync(storedImageFull));
+    }
+
+    [Fact]
+    public async Task ImportQueue_PauseThenCancelActiveTask_DoesNotBusySpinAndKeepsNextTaskPaused()
+    {
+        string vaultDir = Path.Combine(_testRoot, "QueuePauseCancelVault");
+        string batch1Dir = Path.Combine(_testRoot, "q_batch1");
+        string batch2Dir = Path.Combine(_testRoot, "q_batch2");
+        for (int i = 0; i < 6; i++)
+        {
+            CreateSampleImage(Path.Combine(batch1Dir, $"b1_{i:00}.jpg"), MagickColors.SteelBlue, MagickFormat.Jpeg, 80 + i * 5, 60 + i * 5);
+            CreateSampleImage(Path.Combine(batch2Dir, $"b2_{i:00}.jpg"), MagickColors.SeaGreen, MagickFormat.Jpeg, 90 + i * 5, 70 + i * 5);
+        }
+
+        using var session = VaultSession.Open(vaultDir);
+        session.ImportQueue.Pause();
+
+        var t1 = session.ImportQueue.EnqueuePaths(new[] { batch1Dir }, "Batch 1");
+        var t2 = session.ImportQueue.EnqueuePaths(new[] { batch2Dir }, "Batch 2");
+
+        // Khi đang Pause, hủy t1 -> t1 chuyển Cancelled, hàng đợi vẫn giữ trạng thái IsPaused = true, t2 KHÔNG tự chạy
+        session.ImportQueue.CancelTask(t1.TaskId);
+        await Task.Delay(250);
+
+        Assert.Equal(QueueTaskStatus.Cancelled, t1.Status);
+        Assert.True(session.ImportQueue.IsPaused);
+        Assert.Equal(QueueTaskStatus.Queued, t2.Status);
+
+        // Tiếp tục -> t2 hoàn thành sạch sẽ với đủ 6 ảnh và bắn TaskProgressDelta đủ 6 lần/tổng cộng 6 ảnh
+        int deltaImportedSum = 0;
+        session.ImportQueue.TaskProgressDelta += (task, addedImp, _) =>
+        {
+            if (task.TaskId == t2.TaskId)
+                Interlocked.Add(ref deltaImportedSum, addedImp);
+        };
+
+        var t2Done = new TaskCompletionSource<QueuedImportTask>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.ImportQueue.TaskFinished += finished =>
+        {
+            if (finished.TaskId == t2.TaskId)
+                t2Done.TrySetResult(finished);
+        };
+
+        session.ImportQueue.Resume();
+        var completed = await t2Done.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(QueueTaskStatus.Completed, completed.Status);
+        Assert.Equal(6, completed.Report?.ImportedCount);
+        Assert.Equal(6, deltaImportedSum);
+        Assert.True(completed.TotalBytes > 0);
+        Assert.Equal(completed.TotalBytes, completed.ProcessedBytes);
+        Assert.Equal(100.0, completed.ProgressPercent);
+    }
+
+    [Fact]
+    public async Task ImportQueue_DuplicateActiveBatchIsSkipped_AndRetryRequeuesCancelledTask()
+    {
+        string vaultDir = Path.Combine(_testRoot, "QueueDupRetryVault");
+        string batchDir = Path.Combine(_testRoot, "q_dup_batch");
+        CreateSampleImage(Path.Combine(batchDir, "img1.jpg"), MagickColors.Coral);
+        CreateSampleImage(Path.Combine(batchDir, "img2.jpg"), MagickColors.Gold);
+
+        using var session = VaultSession.Open(vaultDir);
+        session.ImportQueue.Pause();
+
+        bool added1 = session.ImportQueue.TryEnqueuePaths(new[] { batchDir }, out var task1, "Drop 1");
+        bool added2 = session.ImportQueue.TryEnqueuePaths(new[] { batchDir }, out var task2, "Drop 1 duplicate");
+
+        Assert.True(added1);
+        Assert.False(added2);
+        Assert.Equal(task1.TaskId, task2.TaskId);
+
+        // Hủy task1 rồi thử lại bằng RetryTask
+        session.ImportQueue.CancelTask(task1.TaskId);
+        Assert.Equal(QueueTaskStatus.Cancelled, task1.Status);
+
+        var retried = session.ImportQueue.RetryTask(task1.TaskId);
+        Assert.NotNull(retried);
+        Assert.NotEqual(task1.TaskId, retried!.TaskId);
+
+        var doneTcs = new TaskCompletionSource<QueuedImportTask>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.ImportQueue.TaskFinished += finished =>
+        {
+            if (finished.TaskId == retried.TaskId)
+                doneTcs.TrySetResult(finished);
+        };
+
+        session.ImportQueue.Resume();
+        var finishedTask = await doneTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(QueueTaskStatus.Completed, finishedTask.Status);
+        Assert.Equal(2, finishedTask.Report?.ImportedCount);
+    }
+
+    [Fact]
+    public async Task ImportQueue_PersistsUnfinishedQueueToDisk_AndRecoversOnNextSession()
+    {
+        string vaultDir = Path.Combine(_testRoot, "QueuePersistVault");
+        string batchDir = Path.Combine(_testRoot, "q_persist_batch");
+        CreateSampleImage(Path.Combine(batchDir, "keep1.jpg"), MagickColors.MediumPurple);
+        CreateSampleImage(Path.Combine(batchDir, "keep2.jpg"), MagickColors.MediumSlateBlue);
+
+        // Phiên 1: xếp vào hàng đợi lúc đang Pause và đóng app ngang (chưa chạy xong)
+        using (var session1 = VaultSession.Open(vaultDir))
+        {
+            session1.ImportQueue.Pause();
+            session1.ImportQueue.EnqueuePaths(new[] { batchDir }, "Đợt bị ngắt giữa chừng", new ImportTargetContext(MarkAsLocked: true));
+            Assert.True(File.Exists(session1.Paths.QueueStatePath));
+        }
+
+        // Phiên 2: mở lại kho -> phải phát hiện đúng 1 đợt dang dở và giữ nguyên cờ Locked!
+        using var session2 = VaultSession.Open(vaultDir);
+        Assert.Single(session2.ImportQueue.RecoveredTasks);
+        Assert.True(session2.ImportQueue.RecoveredTasks[0].TargetContext?.MarkAsLocked);
+
+        var doneTcs = new TaskCompletionSource<QueuedImportTask>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session2.ImportQueue.TaskFinished += finished => doneTcs.TrySetResult(finished);
+
+        int resumed = session2.ImportQueue.ResumeRecoveredTasks();
+        Assert.Equal(1, resumed);
+
+        var completed = await doneTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(QueueTaskStatus.Completed, completed.Status);
+        Assert.Equal(2, completed.Report?.ImportedCount);
+
+        // Kiểm tra cả 2 ảnh nằm trong Locked Folder và không lộ ở Thư viện chính
+        Assert.Empty(session2.Repository.QueryMedia());
+        Assert.Equal(2, session2.Repository.QueryMedia(onlyLocked: true).Count);
+        // Sau khi chạy xong, queue_state.json phải được dọn sạch (không hỏi lại lần sau)
+        Assert.False(File.Exists(session2.Paths.QueueStatePath));
+    }
+
+    [Fact]
+    public void ValidateDroppedPaths_RejectsFakeRarAndUnsupportedTypes_WhileAcceptingValidMedia()
+    {
+        string vaultDir = Path.Combine(_testRoot, "ValidateRarVault");
+        string dropDir = Path.Combine(_testRoot, "drop_mixed");
+        Directory.CreateDirectory(dropDir);
+
+        string goodImg = Path.Combine(dropDir, "valid_photo.jpg");
+        string fakeRar = Path.Combine(dropDir, "broken.rar");
+        string junkTxt = Path.Combine(dropDir, "notes.txt");
+        string junkExe = Path.Combine(dropDir, "setup.exe");
+
+        CreateSampleImage(goodImg, MagickColors.DodgerBlue);
+        File.WriteAllText(fakeRar, "not a real rar archive header");
+        File.WriteAllText(junkTxt, "plain text");
+        File.WriteAllBytes(junkExe, new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+
+        using var session = VaultSession.Open(vaultDir);
+        var result = session.ImportService.ValidateDroppedPaths(new[] { dropDir });
+
+        Assert.Single(result.ValidMediaFiles);
+        Assert.Empty(result.ValidRarFiles);
+        Assert.Equal(3, result.RejectedReasons.Count);
+        Assert.Contains(result.RejectedReasons, r => r.Contains("broken.rar"));
+        Assert.Contains(result.RejectedReasons, r => r.Contains("notes.txt"));
+        Assert.Contains(result.RejectedReasons, r => r.Contains("setup.exe"));
+    }
+}

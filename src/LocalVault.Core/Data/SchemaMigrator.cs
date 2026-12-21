@@ -1,0 +1,218 @@
+using Microsoft.Data.Sqlite;
+
+namespace LocalVault.Core.Data;
+
+public static class SchemaMigrator
+{
+    public static void EnsureSchema(SqliteConnectionFactory factory)
+    {
+        using var conn = factory.OpenConnection();
+
+        using (var init = conn.CreateCommand())
+        {
+            init.CommandText = """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at_utc TEXT NOT NULL
+                );
+                """;
+            init.ExecuteNonQuery();
+        }
+
+        int currentVersion = GetCurrentVersion(conn);
+        if (currentVersion < 1)
+        {
+            ApplyV1(conn);
+        }
+
+        if (currentVersion < 2)
+        {
+            ApplyV2(conn);
+        }
+
+        if (currentVersion < 3)
+        {
+            ApplyV3(conn);
+        }
+    }
+
+    private static int GetCurrentVersion(SqliteConnection conn)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;";
+        object? result = cmd.ExecuteScalar();
+        return result is null || result == DBNull.Value ? 0 : Convert.ToInt32(result);
+    }
+
+    private static void ApplyV1(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sha256 TEXT NOT NULL,
+                perceptual_hash TEXT NULL,
+                relative_path TEXT NOT NULL UNIQUE,
+                thumbnail_relative_path TEXT NULL,
+                original_file_name TEXT NOT NULL,
+                media_type INTEGER NOT NULL,
+                extension TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NULL,
+                orientation INTEGER NOT NULL DEFAULT 1,
+                date_taken_utc TEXT NULL,
+                date_taken_source TEXT NOT NULL DEFAULT 'unknown',
+                imported_at_utc TEXT NOT NULL,
+                source_modified_at_utc TEXT NULL,
+                camera_make TEXT NULL,
+                camera_model TEXT NULL,
+                latitude REAL NULL,
+                longitude REAL NULL,
+                place_country TEXT NULL,
+                place_city TEXT NULL,
+                description TEXT NULL,
+                raw_takeout_json TEXT NULL,
+                takeout_match_key TEXT NULL,
+                waiting_takeout_metadata INTEGER NOT NULL DEFAULT 0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                trashed_at_utc TEXT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media_items(sha256);
+            CREATE INDEX IF NOT EXISTS idx_media_date_taken ON media_items(date_taken_utc DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_imported_at ON media_items(imported_at_utc DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_trashed ON media_items(trashed_at_utc);
+            CREATE INDEX IF NOT EXISTS idx_media_takeout_key ON media_items(takeout_match_key);
+
+            CREATE TABLE IF NOT EXISTS albums (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                created_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS album_media (
+                album_id INTEGER NOT NULL,
+                media_id INTEGER NOT NULL,
+                added_at_utc TEXT NOT NULL,
+                PRIMARY KEY (album_id, media_id),
+                FOREIGN KEY (album_id) REFERENCES albums(id) ON DELETE CASCADE,
+                FOREIGN KEY (media_id) REFERENCES media_items(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS import_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_type TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at_utc TEXT NOT NULL,
+                completed_at_utc TEXT NULL,
+                total_files INTEGER NOT NULL DEFAULT 0,
+                imported_count INTEGER NOT NULL DEFAULT 0,
+                duplicate_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                deferred_metadata_matched_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS import_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                source_identifier TEXT NOT NULL,
+                temp_part_relative_path TEXT NULL,
+                target_relative_path TEXT NULL,
+                sha256 TEXT NULL,
+                state INTEGER NOT NULL,
+                error_message TEXT NULL,
+                updated_at_utc TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES import_jobs(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_import_items_state ON import_items(state);
+
+            CREATE TABLE IF NOT EXISTS duplicate_candidates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                existing_media_id INTEGER NOT NULL,
+                incoming_original_name TEXT NOT NULL,
+                incoming_source_display TEXT NOT NULL,
+                incoming_sha256 TEXT NOT NULL,
+                incoming_file_size INTEGER NOT NULL,
+                incoming_width INTEGER NOT NULL DEFAULT 0,
+                incoming_height INTEGER NOT NULL DEFAULT 0,
+                incoming_date_taken_utc TEXT NULL,
+                staging_relative_path TEXT NULL,
+                incoming_album_name TEXT NULL,
+                incoming_raw_takeout_json TEXT NULL,
+                match_type INTEGER NOT NULL,
+                similarity_percent REAL NOT NULL,
+                detected_at_utc TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                FOREIGN KEY (existing_media_id) REFERENCES media_items(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_dup_status ON duplicate_candidates(status);
+
+            CREATE TABLE IF NOT EXISTS duplicate_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                candidate_id INTEGER NOT NULL,
+                action INTEGER NOT NULL,
+                decided_at_utc TEXT NOT NULL,
+                note TEXT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_takeout_metadata (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                match_key TEXT NOT NULL,
+                original_title TEXT NOT NULL,
+                album_name TEXT NULL,
+                raw_json TEXT NOT NULL,
+                photo_taken_time_utc TEXT NULL,
+                latitude REAL NULL,
+                longitude REAL NULL,
+                description TEXT NULL,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                is_trashed INTEGER NOT NULL DEFAULT 0,
+                created_at_utc TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_pending_takeout_key ON pending_takeout_metadata(match_key);
+
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (1, datetime('now'));
+            """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyV2(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            ALTER TABLE media_items ADD COLUMN live_video_relative_path TEXT NULL;
+            ALTER TABLE media_items ADD COLUMN live_pair_key TEXT NULL;
+            CREATE INDEX IF NOT EXISTS idx_media_live_pair ON media_items(live_pair_key);
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (2, datetime('now'));
+            """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyV3(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            ALTER TABLE media_items ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX IF NOT EXISTS idx_media_locked ON media_items(is_locked);
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (3, datetime('now'));
+            """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+}

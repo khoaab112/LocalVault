@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/LocalVault.App/LocalVault.App.csproj" />
+    <Project Path="src/LocalVault.Core/LocalVault.Core.csproj" />
+    <Project Path="src/LocalVault.Setup/LocalVault.Setup.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/LocalVault.Core.Tests/LocalVault.Core.Tests.csproj" />
+  </Folder>
+</Solution>

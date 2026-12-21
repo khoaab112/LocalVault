@@ -1,0 +1,63 @@
+<UserControl x:Class="LocalVault.App.Controls.GoogleMotionPhotoIcon"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Width="24" Height="24"
+             IsHitTestVisible="False">
+    <Viewbox Width="22" Height="22" Stretch="Uniform">
+        <!-- Exact Google Photos viewBox="-12 -12 24 24" translated to (12, 12) -->
+        <Canvas Width="24" Height="24">
+            <Canvas Canvas.Left="12" Canvas.Top="12">
+                <!-- 1. Play Triangle (w9e2Mc) — visible when Idle -->
+                <Path x:Name="PlayTrianglePath"
+                      Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                      Data="M5.437,0 C5.437,0 -2.896,-5 -2.896,-5 C-2.896,-5 -2.896,5 -2.896,5 C-2.896,5 5.437,0 5.437,0 Z"
+                      Opacity="1">
+                    <Path.RenderTransform>
+                        <ScaleTransform x:Name="PlayTriangleScale" ScaleX="1" ScaleY="1" CenterX="0" CenterY="0" />
+                    </Path.RenderTransform>
+                </Path>
+
+                <!-- 2. Pause Bars (m0ibmd) — visible when Playing -->
+                <Path x:Name="PauseBarsPath"
+                      Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                      Data="M2.998,-4 L1.02,-4 L1.02,4 L2.998,4 Z M-1.02,-4 L-2.998,-4 L-2.998,4 L-1.02,4 Z"
+                      Opacity="0">
+                    <Path.RenderTransform>
+                        <ScaleTransform x:Name="PauseBarsScale" ScaleX="0.4" ScaleY="0.4" CenterX="0" CenterY="0" />
+                    </Path.RenderTransform>
+                </Path>
+
+                <!-- 3. Outer Broken Ring + Orbiting Dot (CjQmJf) — spins fast on Loading, smoothly orbits on Playing -->
+                <Canvas x:Name="OrbitGroup">
+                    <Canvas.RenderTransform>
+                        <RotateTransform x:Name="OrbitRotate" Angle="0" CenterX="0" CenterY="0" />
+                    </Canvas.RenderTransform>
+
+                    <!-- Qfrpne: Broken circle r=9.0625, stroke=2, WPF dash units = SVG px / strokeWidth -->
+                    <Path x:Name="BrokenRingPath"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                          StrokeThickness="2"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round"
+                          StrokeDashCap="Round"
+                          StrokeDashArray="24.488, 3.986"
+                          StrokeDashOffset="-3.986"
+                          Data="M -0.364563,-9.427063 C -5.369644,-9.427063 -9.427063,-5.369644 -9.427063,-0.364563 C -9.427063,4.640518 -5.369644,8.697937 -0.364563,8.697937 C 4.640518,8.697937 8.697937,4.640518 8.697937,-0.364563 C 8.697937,-5.369644 4.640518,-9.427063 -0.364563,-9.427063 Z">
+                        <Path.RenderTransform>
+                            <TranslateTransform X="0.36457" Y="0.36457" />
+                        </Path.RenderTransform>
+                    </Path>
+
+                    <!-- OLQnJe: Orbiting dot r=1.5 inside the gap (rotated 20 deg) -->
+                    <Path x:Name="OrbitDotPath"
+                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                          Data="M -5.000214,-6.500107 C -5.000214,-5.672104 -5.672211,-5.000107 -6.500214,-5.000107 C -7.328217,-5.000107 -8.000214,-5.672104 -8.000214,-6.500107 C -8.000214,-7.328079 -7.328217,-8.000107 -6.500214,-8.000107 C -5.672211,-8.000107 -5.000214,-7.328079 -5.000214,-6.500107 Z">
+                        <Path.RenderTransform>
+                            <RotateTransform Angle="20" CenterX="0" CenterY="0" />
+                        </Path.RenderTransform>
+                    </Path>
+                </Canvas>
+            </Canvas>
+        </Canvas>
+    </Viewbox>
+</UserControl>
