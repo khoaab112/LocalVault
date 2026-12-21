@@ -311,7 +311,7 @@ public sealed class VaultRepository
 
         if (!string.IsNullOrWhiteSpace(searchQuery))
         {
-            clauses.Add("(m.original_file_name LIKE $q OR COALESCE(m.description, '') LIKE $q OR COALESCE(m.camera_model, '') LIKE $q OR COALESCE(m.date_taken_utc, '') LIKE $q)");
+            clauses.Add("(m.original_file_name LIKE $q OR COALESCE(m.description, '') LIKE $q OR COALESCE(m.camera_model, '') LIKE $q OR COALESCE(m.date_taken_utc, '') LIKE $q OR COALESCE(m.place_city, '') LIKE $q OR COALESCE(m.place_country, '') LIKE $q)");
             cmd.Parameters.AddWithValue("$q", "%" + searchQuery.Trim() + "%");
         }
 

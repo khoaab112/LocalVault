@@ -846,6 +846,7 @@
                                                         Cursor="Hand"
                                                         ToolTip="{Binding ToolTipText}"
                                                         Loaded="TimelineTile_Loaded"
+                                                        Unloaded="TimelineTile_Unloaded"
                                                         MouseLeftButtonUp="TimelineTile_MouseLeftButtonUp">
                                                     <Grid>
                                                         <!-- Inner Media Frame (shrinks cleanly inside #E8F0FE blue mat when selected!) -->
@@ -1730,6 +1731,33 @@
                                 <CheckBox x:Name="AutoScanAiCheckBox"
                                           Checked="AutoScanAiCheckBox_Changed" Unchecked="AutoScanAiCheckBox_Changed" Margin="0,2,0,0">
                                     <TextBlock Text="Chủ động tự quét AI Local (People &amp; Pets) cho ảnh/video mới sau khi nhập xong (tự tạm nhường ổ HDD khi có đợt import mới)"
+                                               TextWrapping="Wrap" />
+                                </CheckBox>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Rolling Google Takeout Inbox Watcher Card -->
+                        <Border Padding="18" CornerRadius="10" Margin="0,14,0,0"
+                                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                            <StackPanel>
+                                <TextBlock Text="Tự động nhập Google Takeout (takeout_inbox/)" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                <TextBlock FontSize="12.5" Opacity="0.72" TextWrapping="Wrap" Margin="0,0,0,10"
+                                           Text="Đặt thư mục tải xuống của trình duyệt vào takeout_inbox/ bên dưới. Ứng dụng tự bỏ qua tệp .crdownload/.part đang tải dở và chỉ xếp vào Hàng đợi khi gói .zip đã tải xong 100%." />
+
+                                <TextBox x:Name="TakeoutInboxPathBox" IsReadOnly="True" FontSize="12" Margin="0,0,0,10" />
+
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                    <ui:Button Content="Mở thư mục takeout_inbox" Icon="{ui:SymbolIcon FolderOpen20}"
+                                               Padding="12,6" CornerRadius="7" Margin="0,0,8,0" Click="OnOpenTakeoutInboxClick" />
+                                    <ui:Button Content="Quét ngay" Icon="{ui:SymbolIcon ArrowClockwise16}"
+                                               Padding="12,6" CornerRadius="7" Click="OnScanTakeoutInboxNowClick" />
+                                </StackPanel>
+
+                                <CheckBox x:Name="AutoDeleteTakeoutZipCheckBox"
+                                          Checked="AutoDeleteTakeoutZipCheckBox_Changed"
+                                          Unchecked="AutoDeleteTakeoutZipCheckBox_Changed">
+                                    <TextBlock Text="Tự xóa gói .zip trong takeout_inbox/ sau khi đã nhập xong 0 lỗi và xác minh SHA-256 thành công 100% (mặc định tắt để an toàn)"
                                                TextWrapping="Wrap" />
                                 </CheckBox>
                             </StackPanel>

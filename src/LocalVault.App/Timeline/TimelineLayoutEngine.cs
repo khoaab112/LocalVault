@@ -21,7 +21,8 @@ public sealed class TimelineTileViewModel : INotifyPropertyChanged
     private static readonly Brush SelectedOuterBrush = CreateFrozenBrush(232, 240, 254); // Google Photos #E8F0FE
 
     private BitmapImage? _thumbnailImage;
-    private bool _thumbRequested;
+    private volatile bool _thumbRequested;
+    private volatile bool _isInViewport;
     private bool _isSelected;
     private bool _isSelectionModeActive;
 
@@ -93,12 +94,33 @@ public sealed class TimelineTileViewModel : INotifyPropertyChanged
         return brush;
     }
 
+    public bool IsInViewport => _isInViewport;
+
     public bool TryMarkThumbRequested()
     {
+        _isInViewport = true;
         if (_thumbRequested || _thumbnailImage is not null)
             return false;
         _thumbRequested = true;
         return true;
+    }
+
+    /// <summary>
+    /// Hủy yêu cầu tải & giải phóng tham chiếu thumbnail khi ô ảnh cuộn ra khỏi màn hình (tiết kiệm RAM cho kho 100.000+ ảnh).
+    /// </summary>
+    public void ReleaseThumbnail()
+    {
+        _isInViewport = false;
+        _thumbRequested = false;
+        if (_thumbnailImage is not null)
+        {
+            ThumbnailImage = null;
+        }
+    }
+
+    public void ClearPendingRequestFlag()
+    {
+        _thumbRequested = false;
     }
 
     public Visibility VideoBadgeVisibility => Item.MediaType == MediaKind.Video ? Visibility.Visible : Visibility.Collapsed;

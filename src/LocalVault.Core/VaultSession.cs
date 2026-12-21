@@ -23,6 +23,7 @@ public sealed class VaultSession : IDisposable
     public OfflineGeocoderService Geocoder { get; }
     public VaultImportService ImportService { get; }
     public ImportQueueService ImportQueue { get; }
+    public TakeoutInboxWatcherService TakeoutInboxWatcher { get; }
     public DuplicateManagerService DuplicateManager { get; }
     public TrashCleanupService TrashCleanup { get; }
     public LocalAiScanService AiScanner { get; }
@@ -49,6 +50,7 @@ public sealed class VaultSession : IDisposable
         Geocoder = new OfflineGeocoderService(Paths.GeoDatabasePath);
         ImportService = new VaultImportService(Paths, Config, Repository, MediaInspector, Thumbnails, Geocoder);
         ImportQueue = new ImportQueueService(ImportService, ConnectionFactory, Paths.QueueStatePath);
+        TakeoutInboxWatcher = new TakeoutInboxWatcherService(Paths, Config, ImportQueue);
         DuplicateManager = new DuplicateManagerService(Paths, Repository, Thumbnails);
         TrashCleanup = new TrashCleanupService(Paths, Repository);
         AiScanner = new LocalAiScanService(Paths, Repository);
@@ -153,6 +155,7 @@ public sealed class VaultSession : IDisposable
 
         try
         {
+            TakeoutInboxWatcher.Dispose();
             AiScanner.Dispose();
             ImportQueue.Dispose();
             ConnectionFactory.CheckpointAndFlush();

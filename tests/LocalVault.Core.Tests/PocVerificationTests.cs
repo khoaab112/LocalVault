@@ -995,4 +995,64 @@ public sealed class PocVerificationTests : IDisposable
         var placeMedia = session.Repository.QueryMediaByPlace(placeGroups[0].PlaceKey);
         Assert.Equal(2, placeMedia.Count);
     }
+
+    [Fact]
+    public async Task TakeoutInboxWatcher_IgnoresTempDownloads_EnqueuesValidZip_AndAutoDeletesOnlyWhenEnabled()
+    {
+        string vaultDir = Path.Combine(_testRoot, "InboxWatcherVault");
+        using var session = VaultSession.Open(vaultDir);
+        string inbox = session.TakeoutInboxWatcher.InboxDirectory;
+        Directory.CreateDirectory(inbox);
+
+        // 1. Tạo file tải dở (.crdownload) và file ZIP giả/hỏng -> PHẢI bỏ qua hoàn toàn
+        File.WriteAllBytes(Path.Combine(inbox, "takeout-001.zip.crdownload"), new byte[] { 1, 2, 3, 4 });
+        File.WriteAllText(Path.Combine(inbox, "corrupt.zip"), "not a valid zip");
+
+        // 2. Tạo 1 gói ZIP Takeout hợp lệ chứa ảnh thật
+        string sampleImg = Path.Combine(_testRoot, "inbox_sample.jpg");
+        CreateSampleImage(sampleImg, MagickColors.Teal, MagickFormat.Jpeg, 140, 100);
+        string validZip = Path.Combine(inbox, "takeout-2026-001.zip");
+        using (var za = System.IO.Compression.ZipFile.Open(validZip, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            za.CreateEntryFromFile(sampleImg, "Takeout/Google Photos/Photos from 2026/inbox_sample.jpg");
+        }
+
+        var doneTcs = new TaskCompletionSource<QueuedImportTask>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.ImportQueue.TaskFinished += t => doneTcs.TrySetResult(t);
+
+        // Mặc định AutoDeleteVerifiedTakeoutZip = false -> giữ nguyên ZIP sau khi nhập xong
+        Assert.False(session.Config.AutoDeleteVerifiedTakeoutZip);
+        int enqueued = session.TakeoutInboxWatcher.ScanNow(requireTwoCycleStability: false);
+        Assert.Equal(1, enqueued);
+
+        var finished = await doneTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(QueueTaskStatus.Completed, finished.Status);
+        Assert.Equal(1, finished.Report?.ImportedCount);
+        Assert.True(File.Exists(validZip));
+        // Quét lại lần 2 không xếp trùng ZIP đã xử lý
+        Assert.Equal(0, session.TakeoutInboxWatcher.ScanNow(requireTwoCycleStability: false));
+
+        // 3. Khi bật AutoDeleteVerifiedTakeoutZip = true -> ZIP hợp lệ thứ 2 tự xóa sau khi xác minh SHA-256 0 lỗi
+        session.Config.AutoDeleteVerifiedTakeoutZip = true;
+        string sampleImg2 = Path.Combine(_testRoot, "inbox_sample2.jpg");
+        CreateSampleImage(sampleImg2, MagickColors.Orange, MagickFormat.Jpeg, 160, 110);
+        string validZip2 = Path.Combine(inbox, "takeout-2026-002.zip");
+        using (var za = System.IO.Compression.ZipFile.Open(validZip2, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            za.CreateEntryFromFile(sampleImg2, "Takeout/Google Photos/Photos from 2026/inbox_sample2.jpg");
+        }
+
+        var doneTcs2 = new TaskCompletionSource<QueuedImportTask>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.ImportQueue.TaskFinished += t =>
+        {
+            if (t.Title.Contains("takeout-2026-002.zip"))
+                doneTcs2.TrySetResult(t);
+        };
+
+        Assert.Equal(1, session.TakeoutInboxWatcher.ScanNow(requireTwoCycleStability: false));
+        var finished2 = await doneTcs2.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(QueueTaskStatus.Completed, finished2.Status);
+        Assert.Equal(1, finished2.Report?.ImportedCount);
+        Assert.False(File.Exists(validZip2));
+    }
 }

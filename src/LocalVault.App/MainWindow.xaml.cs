@@ -219,8 +219,10 @@ public partial class MainWindow : FluentWindow
     private string _dupSortMode = "size_desc";
     private readonly ObservableCollection<Album> _albums = new();
     private readonly ObservableCollection<QueueTaskRowViewModel> _queueRows = new();
-    private readonly Dictionary<string, BitmapImage> _thumbCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly SemaphoreSlim _thumbLoadConcurrency = new(3, 3);
+    private readonly LruThumbnailCache _thumbCache = new(capacity: 600);
+    private readonly SemaphoreSlim _thumbLoadConcurrency = new(2, 2); // 2 luồng đọc tuần tự nhẹ nhàng cho HDD cơ
+    private int _mediaLoadVersion;
+    private int _timelineGeneration;
     private string _lastScrubberLabelText = string.Empty;
 
     private List<MediaItem> _currentMediaItems = new();
@@ -353,6 +355,7 @@ public partial class MainWindow : FluentWindow
         _session.ImportQueue.TaskFinished += OnImportTaskFinished;
         _session.AiScanner.ProgressChanged += OnAiProgressChanged;
         _session.AiScanner.ScanCompleted += OnAiScanCompleted;
+        _session.TakeoutInboxWatcher.StatusMessage += OnInboxWatcherStatusMessage;
 
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
@@ -363,6 +366,7 @@ public partial class MainWindow : FluentWindow
     {
         EnsureWindowChromeDragAndResize();
         RefreshCurrentView();
+        _session.TakeoutInboxWatcher.Start();
 
         // Khởi tạo sẵn LibVLC âm thầm ở background ngay khi mở app -> mở video đầu tiên chạy tức thì!
         _ = EnsureLibVlcAsync();
@@ -526,6 +530,8 @@ public partial class MainWindow : FluentWindow
         _session.ImportQueue.TaskFinished -= OnImportTaskFinished;
         _session.AiScanner.ProgressChanged -= OnAiProgressChanged;
         _session.AiScanner.ScanCompleted -= OnAiScanCompleted;
+        _session.TakeoutInboxWatcher.StatusMessage -= OnInboxWatcherStatusMessage;
+        _session.TakeoutInboxWatcher.Stop();
         Interlocked.Increment(ref _viewerOpenVersion);
         DisposeVlcOnClosing();
         CleanupTempLivePreview();
@@ -629,6 +635,8 @@ public partial class MainWindow : FluentWindow
         ProtectReadOnlyCheckBox.IsChecked = _session.Config.ProtectOriginalMediaReadOnly;
         AutoTrashCheckBox.IsChecked = _session.Config.AutoEmptyTrashAfter30Days;
         AutoScanAiCheckBox.IsChecked = _session.Config.AutoScanAiAfterImport;
+        AutoDeleteTakeoutZipCheckBox.IsChecked = _session.Config.AutoDeleteVerifiedTakeoutZip;
+        TakeoutInboxPathBox.Text = _session.TakeoutInboxWatcher.InboxDirectory;
 
         // Khôi phục trạng thái Đóng / Mở mục KHÁM PHÁ đã lưu cục bộ trong config/settings.json
         bool exploreExpanded = _session.Config.IsExploreExpanded;
@@ -1584,62 +1592,94 @@ public partial class MainWindow : FluentWindow
 
     private void LoadMediaGrid()
     {
+        string section = _currentSection;
         string? query = string.IsNullOrWhiteSpace(SearchBox.Text) ? null : SearchBox.Text.Trim();
+        long? albumId = _selectedAlbumId;
+        long? personId = _selectedPersonId;
+        string? placeKey = _selectedPlaceKey;
+        string petKind = _selectedPetKind;
+        string quickFilter = _quickFilter;
+        int loadVersion = Interlocked.Increment(ref _mediaLoadVersion);
 
-        _currentMediaItems = _currentSection switch
-        {
-            "favorites" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: true, limit: 2000),
-            "recent" => _session.Repository.QueryMedia(searchQuery: query, sortByImportedAt: true, limit: 2000),
-            "photos_only" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.Image, limit: 2000),
-            "videos" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.Video, limit: 2000),
-            "livephotos" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.LivePhoto, limit: 2000),
-            "screenshots" => _session.Repository.QueryMedia(searchQuery: query, onlyScreenshotsHeuristic: true, limit: 2000),
-            "places" => !string.IsNullOrEmpty(_selectedPlaceKey)
-                ? _session.Repository.QueryMediaByPlace(_selectedPlaceKey, searchQuery: query, limit: 2000)
-                : _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, limit: 2000),
-            "people" => _selectedPersonId.HasValue
-                ? _session.Repository.QueryMediaByPerson(_selectedPersonId.Value, searchQuery: query, limit: 2000)
-                : new List<MediaItem>(),
-            "pets" => _session.Repository.QueryMediaByPets(_selectedPetKind, searchQuery: query, limit: 2000),
-            "documents" => new List<MediaItem>(),
-            "archive" => _session.Repository.QueryMedia(searchQuery: query, onlyArchived: true, limit: 2000),
-            "locked" => _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, limit: 2000),
-            "trash" => _session.Repository.QueryMedia(searchQuery: query, onlyTrashed: true, limit: 2000),
-            "albums" => _selectedAlbumId.HasValue
-                ? _session.Repository.QueryMedia(searchQuery: query, albumId: _selectedAlbumId, limit: 2000)
-                : new List<MediaItem>(),
-            _ => _session.Repository.QueryMedia(searchQuery: query, limit: 2000)
-        };
+        // Chịu tải tới 100.000+ mục, truy vấn SQLite trên luồng nền (không đơ UI khi đổi tab hay gõ tìm kiếm!)
+        const int maxItems = 100_000;
 
-        // Áp dụng bộ lọc nhanh nếu người dùng đang chọn
-        if (_quickFilter != "all")
+        _ = Task.Run(() =>
         {
-            _currentMediaItems = _quickFilter switch
+            var items = section switch
             {
-                "image" => _currentMediaItems.Where(m => m.MediaType == MediaKind.Image).ToList(),
-                "video" => _currentMediaItems.Where(m => m.MediaType == MediaKind.Video).ToList(),
-                "live" => _currentMediaItems.Where(m => m.MediaType == MediaKind.LivePhoto).ToList(),
-                "fav" => _currentMediaItems.Where(m => m.IsFavorite).ToList(),
-                _ => _currentMediaItems
+                "favorites" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: true, limit: maxItems),
+                "recent" => _session.Repository.QueryMedia(searchQuery: query, sortByImportedAt: true, limit: maxItems),
+                "photos_only" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.Image, limit: maxItems),
+                "videos" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.Video, limit: maxItems),
+                "livephotos" => _session.Repository.QueryMedia(searchQuery: query, kindFilter: MediaKind.LivePhoto, limit: maxItems),
+                "screenshots" => _session.Repository.QueryMedia(searchQuery: query, onlyScreenshotsHeuristic: true, limit: maxItems),
+                "places" => !string.IsNullOrEmpty(placeKey)
+                    ? _session.Repository.QueryMediaByPlace(placeKey, searchQuery: query, limit: maxItems)
+                    : _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, limit: maxItems),
+                "people" => personId.HasValue
+                    ? _session.Repository.QueryMediaByPerson(personId.Value, searchQuery: query, limit: maxItems)
+                    : new List<MediaItem>(),
+                "pets" => _session.Repository.QueryMediaByPets(petKind, searchQuery: query, limit: maxItems),
+                "documents" => new List<MediaItem>(),
+                "archive" => _session.Repository.QueryMedia(searchQuery: query, onlyArchived: true, limit: maxItems),
+                "locked" => _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, limit: maxItems),
+                "trash" => _session.Repository.QueryMedia(searchQuery: query, onlyTrashed: true, limit: maxItems),
+                "albums" => albumId.HasValue
+                    ? _session.Repository.QueryMedia(searchQuery: query, albumId: albumId, limit: maxItems)
+                    : new List<MediaItem>(),
+                _ => _session.Repository.QueryMedia(searchQuery: query, limit: maxItems)
             };
-        }
 
-        SectionCountLabel.Text = Strings.T($"{_currentMediaItems.Count} mục", $"{_currentMediaItems.Count} items");
-        bool showBreakdown = _currentSection is not ("photos_only" or "videos" or "livephotos") && _currentMediaItems.Count > 0;
-        SectionBreakdownPanel.Visibility = showBreakdown ? Visibility.Visible : Visibility.Collapsed;
-        if (showBreakdown)
+            if (quickFilter != "all")
+            {
+                items = quickFilter switch
+                {
+                    "image" => items.Where(m => m.MediaType == MediaKind.Image).ToList(),
+                    "video" => items.Where(m => m.MediaType == MediaKind.Video).ToList(),
+                    "live" => items.Where(m => m.MediaType == MediaKind.LivePhoto).ToList(),
+                    "fav" => items.Where(m => m.IsFavorite).ToList(),
+                    _ => items
+                };
+            }
+
+            return items;
+        }).ContinueWith(t =>
         {
-            int imgCount = _currentMediaItems.Count(m => m.MediaType == MediaKind.Image);
-            int liveCount = _currentMediaItems.Count(m => m.MediaType == MediaKind.LivePhoto);
-            int vidCount = _currentMediaItems.Count(m => m.MediaType == MediaKind.Video);
+            if (!t.IsCompletedSuccessfully)
+                return;
 
-            CountPhotosText.Text = Strings.T($"{imgCount} ảnh", $"{imgCount} photos");
-            CountLiveText.Text = $"{liveCount} Live Photos";
-            CountVideosText.Text = Strings.T($"{vidCount} video", $"{vidCount} videos");
-        }
-        ConfigureEmptyStatePanel();
-        EmptyStatePanel.Visibility = _currentMediaItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        RebuildTimelineLayout();
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (loadVersion != _mediaLoadVersion || _currentSection != section)
+                    return;
+
+                _currentMediaItems = t.Result;
+                SectionCountLabel.Text = Strings.T($"{_currentMediaItems.Count:N0} mục", $"{_currentMediaItems.Count:N0} items");
+                bool showBreakdown = _currentSection is not ("photos_only" or "videos" or "livephotos") && _currentMediaItems.Count > 0;
+                SectionBreakdownPanel.Visibility = showBreakdown ? Visibility.Visible : Visibility.Collapsed;
+                if (showBreakdown)
+                {
+                    int imgCount = _currentMediaItems.Count(m => m.MediaType == MediaKind.Image);
+                    int liveCount = _currentMediaItems.Count(m => m.MediaType == MediaKind.LivePhoto);
+                    int vidCount = _currentMediaItems.Count(m => m.MediaType == MediaKind.Video);
+
+                    CountPhotosText.Text = Strings.T($"{imgCount:N0} ảnh", $"{imgCount:N0} photos");
+                    CountLiveText.Text = $"{liveCount:N0} Live Photos";
+                    CountVideosText.Text = Strings.T($"{vidCount:N0} video", $"{vidCount:N0} videos");
+                }
+
+                if (_currentSection == "trash")
+                {
+                    TrashNoticeBanner.Visibility = _currentMediaItems.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                }
+
+                ConfigureEmptyStatePanel();
+                EmptyStatePanel.Visibility = _currentMediaItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+                Interlocked.Increment(ref _timelineGeneration);
+                RebuildTimelineLayout();
+            });
+        }, TaskScheduler.Default);
     }
 
     private void ConfigureEmptyStatePanel()
@@ -2072,28 +2112,54 @@ public partial class MainWindow : FluentWindow
         if (string.IsNullOrWhiteSpace(relPath))
             return;
 
-        if (_thumbCache.TryGetValue(relPath, out var cached))
+        if (_thumbCache.TryGet(relPath, out var cached) && cached is not null)
         {
             tile.ThumbnailImage = cached;
             return;
         }
 
+        int gen = _timelineGeneration;
         string fullPath = _session.Paths.ToFullPath(relPath);
         _ = Task.Run(async () =>
         {
+            if (gen != _timelineGeneration)
+            {
+                tile.ClearPendingRequestFlag();
+                return;
+            }
+
             await _thumbLoadConcurrency.WaitAsync();
             try
             {
+                // Bỏ qua ngay nếu người dùng đã chuyển tab hoặc cuộn nhanh qua khỏi màn hình (thread-safe!)
+                if (gen != _timelineGeneration || !tile.IsInViewport)
+                {
+                    tile.ClearPendingRequestFlag();
+                    return;
+                }
+
                 var bmp = LoadThumbnailFromDiskFast(fullPath, decodePixelHeight: 260);
                 if (bmp is not null)
                 {
-                    await Dispatcher.BeginInvoke(() =>
+                    _thumbCache.Set(relPath, bmp);
+                    if (gen == _timelineGeneration && tile.IsInViewport)
                     {
-                        if (_thumbCache.Count > 2500)
-                            _thumbCache.Clear();
-                        _thumbCache[relPath] = bmp;
-                        tile.ThumbnailImage = bmp;
-                    }, DispatcherPriority.Background);
+                        await Dispatcher.BeginInvoke(() =>
+                        {
+                            if (gen == _timelineGeneration && tile.IsInViewport)
+                                tile.ThumbnailImage = bmp;
+                            else
+                                tile.ClearPendingRequestFlag();
+                        }, DispatcherPriority.Background);
+                    }
+                    else
+                    {
+                        tile.ClearPendingRequestFlag();
+                    }
+                }
+                else
+                {
+                    tile.ClearPendingRequestFlag();
                 }
             }
             finally
@@ -2101,6 +2167,14 @@ public partial class MainWindow : FluentWindow
                 _thumbLoadConcurrency.Release();
             }
         });
+    }
+
+    private void TimelineTile_Unloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.DataContext is TimelineTileViewModel tile)
+        {
+            tile.ReleaseThumbnail();
+        }
     }
 
     // --- Google Photos Multi-Select & Bulk Actions ---
@@ -2659,7 +2733,7 @@ public partial class MainWindow : FluentWindow
     {
         if (string.IsNullOrWhiteSpace(relPath))
             return null;
-        return _thumbCache.TryGetValue(relPath, out var cached) ? cached : null;
+        return _thumbCache.TryGet(relPath, out var cached) ? cached : null;
     }
 
     private static BitmapImage? LoadThumbnailFromDiskFast(string fullPath, int decodePixelHeight)
@@ -2691,16 +2765,13 @@ public partial class MainWindow : FluentWindow
         if (string.IsNullOrWhiteSpace(relPath))
             return null;
 
-        if (_thumbCache.TryGetValue(relPath, out var cached))
+        if (_thumbCache.TryGet(relPath, out var cached) && cached is not null)
             return cached;
 
         var loaded = LoadThumbnailBitmap(relPath);
         if (loaded is not null)
         {
-            // Giữ cache RAM giới hạn ~1500 thumbnail gần nhất để không tốn RAM trên thư viện lớn
-            if (_thumbCache.Count > 1500)
-                _thumbCache.Clear();
-            _thumbCache[relPath] = loaded;
+            _thumbCache.Set(relPath, loaded);
         }
         return loaded;
     }
@@ -5485,6 +5556,40 @@ public partial class MainWindow : FluentWindow
         _session.SaveConfig();
         if (_session.Config.AutoScanAiAfterImport)
             ScheduleProactiveAiAutoScan(delayMs: 1200);
+    }
+
+    private void AutoDeleteTakeoutZipCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_initializingSettings) return;
+        _session.Config.AutoDeleteVerifiedTakeoutZip = AutoDeleteTakeoutZipCheckBox.IsChecked == true;
+        _session.SaveConfig();
+    }
+
+    private void OnOpenTakeoutInboxClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string dir = _session.TakeoutInboxWatcher.InboxDirectory;
+            Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = Strings.T($"Không thể mở thư mục takeout_inbox: {ex.Message}", $"Could not open takeout_inbox: {ex.Message}");
+        }
+    }
+
+    private void OnScanTakeoutInboxNowClick(object sender, RoutedEventArgs e)
+    {
+        int added = _session.TakeoutInboxWatcher.ScanNow(requireTwoCycleStability: false);
+        StatusText.Text = added > 0
+            ? Strings.T($"Đã phát hiện và xếp {added} gói Takeout .zip từ takeout_inbox/ vào Hàng đợi.", $"Queued {added} Takeout .zip file(s) from takeout_inbox/.")
+            : Strings.T("Chưa có gói .zip hoàn chỉnh mới nào trong takeout_inbox/.", "No new completed .zip files found in takeout_inbox/.");
+    }
+
+    private void OnInboxWatcherStatusMessage(string message)
+    {
+        Dispatcher.BeginInvoke(() => StatusText.Text = message, DispatcherPriority.Background);
     }
 
     // --- Helpers ---
