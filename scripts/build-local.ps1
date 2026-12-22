@@ -1,8 +1,9 @@
-param(
+﻿param(
     [string]$OutputDir = "publish\release"
 )
 
 $ErrorActionPreference = "Stop"
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $FullOut = Join-Path $RepoRoot $OutputDir
 
@@ -14,8 +15,8 @@ $InstallerDir = Join-Path $FullOut "LocalVault-Setup-v$appVersion"
 $PayloadDir = Join-Path $InstallerDir "payload"
 $PayloadAppDir = Join-Path $PayloadDir "app"
 
-Write-Output "=== [1/4] Cleaning output: $FullOut ==="
-if (Test-Path $FullOut) { Remove-Item -Recurse -Force $FullOut }
+Write-Output "=== [1/4] Cleaning installer folder: $InstallerDir ==="
+if (Test-Path $InstallerDir) { Remove-Item -Recurse -Force $InstallerDir }
 New-Item -ItemType Directory -Path $PayloadAppDir -Force | Out-Null
 
 Write-Output "=== [2/4] Publishing LocalVault.App (self-contained win-x64) ==="
@@ -34,7 +35,7 @@ foreach ($unusedArch in @("win-x86", "win-arm64")) {
     }
 }
 
-Write-Output "=== [2b/4] Writing app version.json & bundling FFmpeg/ffprobe ==="
+Write-Output "=== [2b/4] Writing app version.json & bundling FFmpeg/ffprobe + AI models ==="
 $verJson = @{ version = $appVersion; builtAtUtc = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json
 Set-Content -Path (Join-Path $PayloadAppDir "version.json") -Value $verJson -Encoding UTF8
 Write-Output "Wrote version.json (v$appVersion)"
@@ -97,20 +98,7 @@ if ($LASTEXITCODE -ne 0) { throw "Publish LocalVault.Setup failed." }
 # Dọn sạch mọi file .pdb / .lib thừa trong thư mục bộ cài (chỉ còn đúng LocalVault.Setup.exe + payload\)
 Get-ChildItem -Path $InstallerDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in ".pdb", ".lib" } | Remove-Item -Force -ErrorAction SilentlyContinue
 
-Write-Output "=== [4b/4] Creating lightweight GitHub Release update zip ==="
-$UpdateZipName = "LocalVault-v$appVersion-update.zip"
-$UpdateZipPath = Join-Path $FullOut $UpdateZipName
-$UpdateStageDir = Join-Path $FullOut "_update_stage"
-if (Test-Path $UpdateStageDir) { Remove-Item -Recurse -Force $UpdateStageDir }
-New-Item -ItemType Directory -Path $UpdateStageDir -Force | Out-Null
-Copy-Item $PayloadAppDir (Join-Path $UpdateStageDir "app") -Recurse -Force
-Copy-Item $launcherOut (Join-Path $UpdateStageDir "LocalVault.exe") -Force
-if (Test-Path $UpdateZipPath) { Remove-Item -Force $UpdateZipPath }
-Compress-Archive -Path (Join-Path $UpdateStageDir "*") -DestinationPath $UpdateZipPath -CompressionLevel Optimal
-Remove-Item -Recurse -Force $UpdateStageDir
-
-Write-Output "=== DONE ==="
+Write-Output "=== DONE (LOCAL BUILD) ==="
 Write-Output "Installer Folder: $InstallerDir"
 Write-Output "Setup Deployer  : $(Join-Path $InstallerDir 'LocalVault.Setup.exe')"
 Write-Output "Portable Payload: $PayloadDir"
-Write-Output "Update Package  : $UpdateZipPath"

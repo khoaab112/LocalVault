@@ -164,7 +164,7 @@ public partial class MainWindow : FluentWindow
         if (!Directory.Exists(payloadDir))
         {
             MessageBox.Show(
-                $"Không tìm thấy gói ứng dụng tại:\n{payloadDir}\n\nHãy chạy scripts\\publish-portable.ps1 để tạo gói phát hành đầy đủ.",
+                $"Không tìm thấy gói ứng dụng tại:\n{payloadDir}\n\nHãy chạy scripts\\build-local.ps1 để tạo gói phát hành đầy đủ.",
                 "Cài đặt LocalVault", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
         }

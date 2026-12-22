@@ -23,11 +23,8 @@ public sealed class LivePhotoBackfillService
 
     public int RunForUnindexedLegacyItems()
     {
-        var legacyItems = _repo.GetItemsMissingLivePairKey();
-        if (legacyItems.Count == 0)
-            return 0;
-
         int upgradedCount = 0;
+        var legacyItems = _repo.GetItemsMissingLivePairKey();
 
         // Pass 1: Gán live_pair_key & phát hiện Motion Photo nhúng cho tất cả ảnh cũ
         foreach (var item in legacyItems)
@@ -48,22 +45,20 @@ public sealed class LivePhotoBackfillService
             }
         }
 
-        // Pass 2: Ghép cặp Apple Live Photo (ảnh thường + video ngắn .mov/.mp4 cùng live_pair_key)
-        var shortVideos = legacyItems
-            .Where(v => v.MediaType == MediaKind.Video &&
-                        v.TrashedAtUtc is null &&
-                        (v.Extension.Equals(".mov", StringComparison.OrdinalIgnoreCase) ||
-                         v.Extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase)) &&
-                        ((v.DurationMs.HasValue && v.DurationMs.Value > 0 && v.DurationMs.Value <= 6500) ||
-                         (!v.DurationMs.HasValue && v.Extension.Equals(".mov", StringComparison.OrdinalIgnoreCase) && v.FileSize < 25L * 1024 * 1024)))
-            .ToList();
+        // Pass 2: Ghép cặp mọi video ngắn (.mov/.mp4 <= 6.5s) còn đứng lẻ với ảnh/Motion Photo cùng live_pair_key
+        var shortVideos = _repo.FindOrphanedShortVideosWithMatchingImage(maxDurationMs: 6500);
 
         foreach (var vid in shortVideos)
         {
             if (string.IsNullOrWhiteSpace(vid.LivePairKey))
                 continue;
 
-            var candidateImages = _repo.FindPairingCandidateImages(vid.LivePairKey);
+            bool validShort = (vid.DurationMs.HasValue && vid.DurationMs.Value > 0 && vid.DurationMs.Value <= 6500)
+                || (!vid.DurationMs.HasValue && vid.Extension.Equals(".mov", StringComparison.OrdinalIgnoreCase) && vid.FileSize < 25L * 1024 * 1024);
+            if (!validShort)
+                continue;
+
+            var candidateImages = _repo.FindPairingCandidateImages(vid.LivePairKey, isLocked: vid.IsLocked);
             MediaItem? matchedImg = null;
 
             foreach (var img in candidateImages)
@@ -90,10 +85,11 @@ public sealed class LivePhotoBackfillService
                 string imgStem = Path.GetFileNameWithoutExtension(imgFull);
                 string targetLiveFull = EnsureUnique(Path.Combine(imgDir, $"{imgStem}_live{vid.Extension}"));
 
+                ClearReadOnlySafe(vidFull);
                 File.Move(vidFull, targetLiveFull, overwrite: false);
                 string liveRel = _paths.ToRelativePosixPath(targetLiveFull);
 
-                _repo.AttachLiveVideoToImage(matchedImg.Id, liveRel, vid.DurationMs);
+                _repo.AttachLiveVideoToImage(matchedImg.Id, liveRel, vid.DurationMs, vid.Sha256, vid.FileSize);
                 _repo.DeleteMediaRecordPermanently(vid.Id);
                 upgradedCount++;
             }
@@ -106,15 +102,19 @@ public sealed class LivePhotoBackfillService
         return upgradedCount;
     }
 
+    private static void ClearReadOnlySafe(string path)
+    {
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+        }
+        catch { }
+    }
+
     private static bool IsMotionPhotoFile(string fullPath, string originalFileName)
     {
-        if (originalFileName.StartsWith("MVIMG_", StringComparison.OrdinalIgnoreCase) ||
-            originalFileName.Contains(".MP.", StringComparison.OrdinalIgnoreCase) ||
-            originalFileName.Contains("_LIVE", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
         string ext = Path.GetExtension(originalFileName);
         if (!ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) &&
             !ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))

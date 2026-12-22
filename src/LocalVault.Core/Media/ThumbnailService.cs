@@ -68,7 +68,16 @@ public sealed class ThumbnailService
 
     private static bool GenerateImageThumbnail(string sourceFullPath, string tempOutputPath)
     {
-        using var image = new MagickImage(sourceFullPath);
+        var readSettings = new MagickReadSettings();
+        string ext = Path.GetExtension(sourceFullPath);
+        if (ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+            ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
+        {
+            // Bật DCT downsampling của libjpeg: giải mã nhanh gấp 5-8x và tốn ít RAM hơn 10x cho ảnh 12-50MP
+            readSettings.SetDefine(MagickFormat.Jpeg, "size", $"{MaxThumbEdge * 2}x{MaxThumbEdge * 2}");
+        }
+
+        using var image = new MagickImage(sourceFullPath, readSettings);
         image.AutoOrient();
 
         if (image.Width > MaxThumbEdge || image.Height > MaxThumbEdge)
@@ -93,12 +102,36 @@ public sealed class ThumbnailService
         if (string.IsNullOrEmpty(ffmpeg))
             return false;
 
+        // Ưu tiên xuất trực tiếp sang WebP bằng FFmpeg (1 lượt duy nhất, không ghi JPG tạm và không qua Magick.NET)
+        string tempWebp = tempOutputPath + ".webp";
+        try
+        {
+            await RunFfmpegWebpFrameExtractAsync(ffmpeg, "00:00:00.500", sourceFullPath, tempWebp, ct).ConfigureAwait(false);
+            if (!File.Exists(tempWebp) || new FileInfo(tempWebp).Length == 0)
+            {
+                await RunFfmpegWebpFrameExtractAsync(ffmpeg, "00:00:00", sourceFullPath, tempWebp, ct).ConfigureAwait(false);
+            }
+
+            if (File.Exists(tempWebp) && new FileInfo(tempWebp).Length > 0)
+            {
+                File.Move(tempWebp, tempOutputPath, overwrite: true);
+                return true;
+            }
+        }
+        finally
+        {
+            if (File.Exists(tempWebp))
+            {
+                try { File.Delete(tempWebp); } catch { }
+            }
+        }
+
+        // Fallback sang JPG + Magick.NET nếu bản ffmpeg không có encoder libwebp
         string tempJpg = tempOutputPath + ".jpg";
         try
         {
             await RunFfmpegFrameExtractAsync(ffmpeg, "00:00:00.500", sourceFullPath, tempJpg, ct).ConfigureAwait(false);
 
-            // Nếu video ngắn hơn 0.5s, thử lấy frame đầu tiên ở 0s
             if (!File.Exists(tempJpg))
             {
                 await RunFfmpegFrameExtractAsync(ffmpeg, "00:00:00", sourceFullPath, tempJpg, ct).ConfigureAwait(false);
@@ -116,6 +149,43 @@ public sealed class ThumbnailService
                 try { File.Delete(tempJpg); } catch { }
             }
         }
+    }
+
+    private static async Task RunFfmpegWebpFrameExtractAsync(
+        string ffmpegPath,
+        string seekTime,
+        string sourceFullPath,
+        string outputWebpPath,
+        CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = ffmpegPath,
+            ArgumentList =
+            {
+                "-nostdin",
+                "-loglevel", "error",
+                "-y",
+                "-ss", seekTime,
+                "-i", sourceFullPath,
+                "-vframes", "1",
+                "-vf", $"scale='min({MaxThumbEdge},iw)':'min({MaxThumbEdge},ih)':force_original_aspect_ratio=decrease",
+                "-c:v", "libwebp",
+                "-quality", "80",
+                outputWebpPath
+            },
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        using var proc = Process.Start(psi);
+        if (proc is null) return;
+
+        var outTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var errTask = proc.StandardError.ReadToEndAsync(ct);
+        await Task.WhenAll(outTask, errTask, proc.WaitForExitAsync(ct)).ConfigureAwait(false);
     }
 
     private static async Task RunFfmpegFrameExtractAsync(

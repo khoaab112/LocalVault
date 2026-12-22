@@ -1,10 +1,11 @@
+using System.Buffers;
 using System.Security.Cryptography;
 
 namespace LocalVault.Core.Media;
 
 public static class Sha256Hasher
 {
-    private const int BufferSize = 1024 * 128; // 128 KB tối ưu đọc tuần tự HDD
+    private const int BufferSize = 1024 * 512; // 512 KB tối ưu đọc/ghi tuần tự tốc độ cao trên USB 3.0 / HDD
     public const long PartialHashThresholdBytes = 16L * 1024 * 1024; // >= 16 MB dùng kiểm tra 2 tầng
     private const int PartialChunkSize = 64 * 1024; // 64 KB đầu + 64 KB giữa + 64 KB cuối = 192 KB
 
@@ -82,26 +83,34 @@ public static class Sha256Hasher
             Directory.CreateDirectory(dir);
 
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        byte[] buffer = new byte[BufferSize];
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
         long total = 0;
 
-        await using (var dest = new FileStream(
-            destinationFilePath,
-            FileMode.Create,
-            FileAccess.Write,
-            FileShare.None,
-            BufferSize,
-            FileOptions.Asynchronous))
+        try
         {
-            int read;
-            while ((read = await sourceStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+            await using (var dest = new FileStream(
+                destinationFilePath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                BufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
-                hasher.AppendData(buffer, 0, read);
-                await dest.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                total += read;
+                int read;
+                while ((read = await sourceStream.ReadAsync(buffer.AsMemory(0, BufferSize), ct).ConfigureAwait(false)) > 0)
+                {
+                    hasher.AppendData(buffer, 0, read);
+                    await dest.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    total += read;
+                }
+                // Không gọi Flush(flushToDisk: true) trên từng tệp nhỏ để tránh ép đĩa cơ HDD USB xả cache liên tục;
+                // tệp vẫn được ghi vào .part và đổi tên atomic + kiểm tra kích thước trước khi commit DB.
+                await dest.FlushAsync(ct).ConfigureAwait(false);
             }
-            await dest.FlushAsync(ct).ConfigureAwait(false);
-            dest.Flush(flushToDisk: true);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
 
         string sha = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();

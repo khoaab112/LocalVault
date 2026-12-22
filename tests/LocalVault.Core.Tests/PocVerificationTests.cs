@@ -515,6 +515,77 @@ public sealed class PocVerificationTests : IDisposable
     }
 
     [Fact]
+    public void VaultPaths_NormalizeRootPath_PreservesDriveRootAndFixesDriveRelative()
+    {
+        Assert.Equal(@"E:\", VaultPaths.NormalizeRootPath(@"E:\"));
+        Assert.Equal(@"E:\", VaultPaths.NormalizeRootPath("E:"));
+        Assert.Equal(@"E:\", VaultPaths.ResolveVaultRoot(new[] { "--vault-root", "E:" }, @"E:\app"));
+        Assert.Equal(@"E:\", VaultPaths.ResolveVaultRoot(Array.Empty<string>(), @"E:\app"));
+
+        var vp = new VaultPaths(@"E:\");
+        Assert.Equal(@"E:\", vp.VaultRoot);
+        Assert.Equal(@"E:\media\2026\Q3\a.jpg", vp.ToFullPath("media/2026/Q3/a.jpg"));
+        Assert.Equal(@"E:\models", vp.ModelsDirectory);
+    }
+
+    [Fact]
+    public void LivePhotoPairing_FindPairingCandidateImages_MatchesEmbeddedLivePhotoWithoutExternalVideo()
+    {
+        string vaultDir = Path.Combine(_testRoot, "MvimgPairVault");
+        using var session = VaultSession.Open(vaultDir);
+
+        string jpgPath = Path.Combine(vaultDir, "media", "2026", "Q3", "mvimg_test.jpg");
+        string mp4Path = Path.Combine(vaultDir, "media", "2026", "Q3", "mvimg_test.mp4");
+        Directory.CreateDirectory(Path.GetDirectoryName(jpgPath)!);
+        CreateSampleImage(jpgPath, MagickColors.MediumPurple, MagickFormat.Jpeg, 100, 100);
+        File.WriteAllBytes(mp4Path, new byte[2048]);
+
+        var nowUtc = new DateTime(2026, 8, 13, 4, 37, 56, DateTimeKind.Utc);
+        string key = VaultImportService.ComputeLivePairKey("MVIMG_20260813_113756.jpg");
+        Assert.Equal("mvimg_20260813_113756", key);
+        Assert.Equal("pxl_20260813_113756", VaultImportService.ComputeLivePairKey("PXL_20260813_113756.MP.jpg"));
+
+        // Giả lập MVIMG_*.jpg (media_type=2, live_video_relative_path=null) + MVIMG_*.MP4 rời (media_type=1)
+        session.Repository.InsertMedia(new MediaItem
+        {
+            Sha256 = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222",
+            RelativePath = "media/2026/Q3/mvimg_test.jpg",
+            OriginalFileName = "MVIMG_20260813_113756.jpg",
+            Extension = ".jpg",
+            MediaType = MediaKind.LivePhoto,
+            FileSize = new FileInfo(jpgPath).Length,
+            DateTakenUtc = nowUtc,
+            ImportedAtUtc = nowUtc,
+            LivePairKey = key
+        });
+        session.Repository.InsertMedia(new MediaItem
+        {
+            Sha256 = "1111aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff1111aaaa2222bbbb",
+            RelativePath = "media/2026/Q3/mvimg_test.mp4",
+            OriginalFileName = "MVIMG_20260813_113756.MP4",
+            Extension = ".mp4",
+            MediaType = MediaKind.Video,
+            FileSize = 2048,
+            DurationMs = 1900,
+            DateTakenUtc = nowUtc.AddSeconds(2),
+            ImportedAtUtc = nowUtc,
+            LivePairKey = key
+        });
+
+        var candidates = session.Repository.FindPairingCandidateImages(key);
+        Assert.Single(candidates);
+
+        var backfill = new LivePhotoBackfillService(session.Paths, session.Repository);
+        int repaired = backfill.RunForUnindexedLegacyItems();
+        Assert.Equal(1, repaired);
+
+        Assert.Empty(session.Repository.QueryMedia(kindFilter: MediaKind.Video));
+        var lives = session.Repository.QueryMedia(kindFilter: MediaKind.LivePhoto);
+        Assert.Single(lives);
+        Assert.False(string.IsNullOrWhiteSpace(lives[0].LiveVideoRelativePath));
+    }
+
+    [Fact]
     public void DeployPlan_EnforcesVersionCheck_BlocksSameOrLowerVersionAndAllowsHigher()
     {
         string payload010 = Path.Combine(_testRoot, "payload_010");

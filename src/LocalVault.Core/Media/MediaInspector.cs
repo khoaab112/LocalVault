@@ -132,18 +132,18 @@ public sealed class MediaInspector
                 ? Path.GetFileName(originalFileName)
                 : Path.GetFileName(filePath);
 
-            if (name.StartsWith("MVIMG_", StringComparison.OrdinalIgnoreCase) ||
-                name.Contains(".MP.", StringComparison.OrdinalIgnoreCase) ||
-                name.Contains("_LIVE", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
             string ext = Path.GetExtension(name);
             if (!ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) &&
                 !ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
+            }
+
+            if (name.StartsWith("MVIMG_", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains(".MP.", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("_LIVE", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
             }
 
             // 1. Kiểm tra nhanh XMP MotionPhoto / MicroVideo

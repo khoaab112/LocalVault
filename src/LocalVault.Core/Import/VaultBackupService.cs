@@ -325,11 +325,14 @@ public sealed class VaultBackupService
         string targetFolder,
         BackupOutputFormat format = BackupOutputFormat.Folder)
     {
-        string fullTarget = Path.GetFullPath(targetFolder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        string vaultRoot = Path.GetFullPath(_paths.VaultRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string fullTarget = VaultPaths.NormalizeRootPath(targetFolder);
+        string vaultRoot = VaultPaths.NormalizeRootPath(_paths.VaultRoot);
+        string vaultRootWithSep = vaultRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? vaultRoot
+            : vaultRoot + Path.DirectorySeparatorChar;
 
         bool isInsideActiveVault = string.Equals(fullTarget, vaultRoot, StringComparison.OrdinalIgnoreCase)
-            || fullTarget.StartsWith(vaultRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            || fullTarget.StartsWith(vaultRootWithSep, StringComparison.OrdinalIgnoreCase);
 
         string? srcRoot = Path.GetPathRoot(vaultRoot);
         string? dstRoot = Path.GetPathRoot(fullTarget);

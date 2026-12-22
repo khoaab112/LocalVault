@@ -69,14 +69,17 @@ dotnet test LocalVault.slnx --no-build
 # 3. Chạy trực tiếp bản Debug (chỉ định thư mục kho tùy ý)
 dotnet run --project src\LocalVault.App\LocalVault.App.csproj -- --vault-root D:\LocalVault_Dev
 
-# 4. Đóng gói bản phát hành đầy đủ (self-contained win-x64 -> publish\release\)
-.\scripts\publish-portable.ps1
+# 4a. Build nhanh trên máy (không nén .zip -> chạy trực tiếp LocalVault.Setup.exe)
+.\scripts\build-local.ps1
+
+# 4b. Đóng gói cả 2 tệp .zip để đăng GitHub Release (thêm -SkipBuild nếu vừa chạy 4a)
+.\scripts\build-release-zip.ps1
 ```
 
-Sau bước 4, toàn bộ gói phát hành nằm trong `publish\release\`:
-- `publish\release\LocalVault-Setup-v<version>\LocalVault.Setup.exe` — Trình cài đặt / cập nhật an toàn lên ổ đĩa.
-- `publish\release\LocalVault-Setup-v<version>\payload\` — Gói chạy độc lập gồm `LocalVault.exe`, `app/`, và `models/`.
-- `publish\release\LocalVault-v<version>-update.zip` — Gói cập nhật nhẹ (gồm `app/` + `LocalVault.exe`) dùng để đăng lên **GitHub Releases**.
+Sau khi chạy, toàn bộ gói phát hành nằm trong `publish\release\`:
+- `publish\release\LocalVault-Setup-v<version>\` — Thư mục bộ cài chạy trực tiếp ngay trên máy (`build-local.ps1`).
+- `publish\release\LocalVault-Setup-v<version>.zip` — Gói bộ cài đầy đủ cho người dùng cài mới lần đầu (`build-release-zip.ps1`).
+- `publish\release\LocalVault-v<version>-update.zip` — Gói cập nhật nhẹ cho tính năng tự cập nhật trong app qua **GitHub Releases** (`build-release-zip.ps1`).
 
 ---
 
@@ -85,15 +88,15 @@ Sau bước 4, toàn bộ gói phát hành nằm trong `publish\release\`:
 Chỉ `git push` code thì app **không** báo cập nhật — app kiểm tra phiên bản qua **GitHub Releases** (`khoaab112/LocalVault`, yêu cầu repo ở chế độ **Public**).
 
 1. **Tăng phiên bản** trong [Directory.Build.props](Directory.Build.props) (ví dụ `0.5.0` → `0.6.0`).
-2. **Đóng gói phát hành:**
+2. **Đóng gói phát hành (tạo cả 2 file `.zip`):**
    ```powershell
-   .\scripts\publish-portable.ps1
+   .\scripts\build-release-zip.ps1
    ```
-   Script sẽ tự tạo file `publish\release\LocalVault-v0.6.0-update.zip` (kèm FFmpeg/ffprobe, tự dò cả `PATH` lẫn WinGet).
+   Script sẽ tự tạo cả **`LocalVault-v0.6.0-update.zip`** (tự cập nhật trong app) và **`LocalVault-Setup-v0.6.0.zip`** (bộ cài đầy đủ cho người dùng mới, kèm FFmpeg/ffprobe & AI models).
 3. **Tạo Release mới trên GitHub:**
    - Vào **Releases → Draft a new release**.
    - **Tag:** `v0.6.0` (đúng định dạng `vX.Y.Z`).
-   - Đính kèm file **`LocalVault-v0.6.0-update.zip`**, viết ngắn gọn ghi chú thay đổi rồi bấm **Publish release**.
+   - Đính kèm cả 2 file **`LocalVault-v0.6.0-update.zip`** và **`LocalVault-Setup-v0.6.0.zip`**, viết ngắn gọn ghi chú thay đổi rồi bấm **Publish release**.
 4. **Phía người dùng:**
    - Mở app (khi có mạng) hoặc vào **Cài đặt → Kiểm tra cập nhật** → nút xanh **`↑ v0.6.0`** sẽ hiện ngay cạnh tên `LocalVault`.
    - Bấm vào để tải, kiểm tra `SHA-256`, tự sao lưu `vault.db`, thay thư mục `app/` an toàn và tự mở lại app (giữ nguyên 100% ảnh, video và dữ liệu).
@@ -114,6 +117,7 @@ LocalVault/
 ├── tests/
 │   └── LocalVault.Core.Tests/  # Kiểm thử tự động xUnit
 ├── scripts/
-│   └── publish-portable.ps1    # Script đóng gói phát hành win-x64
+│   ├── build-local.ps1         # Build nhanh thư mục bộ cài chạy trực tiếp trên máy
+│   └── build-release-zip.ps1   # Đóng gói cả 2 file .zip (Setup + Update) để đăng GitHub Release
 └── assets/                     # Logo & icon ứng dụng
 ```

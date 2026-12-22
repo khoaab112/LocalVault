@@ -220,7 +220,7 @@ public sealed class VaultRepository
         cmd.CommandText = """
             SELECT * FROM media_items
             WHERE live_pair_key = $key
-              AND media_type = 0
+              AND media_type IN (0, 2)
               AND live_video_relative_path IS NULL
               AND trashed_at_utc IS NULL
               AND COALESCE(is_locked, 0) = $locked
@@ -228,6 +228,41 @@ public sealed class VaultRepository
             """;
         cmd.Parameters.AddWithValue("$key", livePairKey);
         cmd.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
+
+        var list = new List<MediaItem>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add(MapMediaItem(reader));
+        return list;
+    }
+
+    /// <summary>
+    /// Tìm nhanh các video ngắn (.mov/.mp4 &lt;= 6.5s) còn đứng độc lập (media_type = 1)
+    /// nhưng đã có ảnh/Motion Photo cùng live_pair_key (chưa gắn live_video_relative_path) để tự ghép cặp lại.
+    /// </summary>
+    public List<MediaItem> FindOrphanedShortVideosWithMatchingImage(long maxDurationMs = 6500)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT v.* FROM media_items v
+            WHERE v.media_type = 1
+              AND v.trashed_at_utc IS NULL
+              AND v.live_pair_key IS NOT NULL
+              AND v.live_pair_key != ''
+              AND LOWER(v.extension) IN ('.mov', '.mp4')
+              AND (v.duration_ms IS NULL OR (v.duration_ms > 0 AND v.duration_ms <= $maxDur))
+              AND EXISTS (
+                  SELECT 1 FROM media_items img
+                  WHERE img.live_pair_key = v.live_pair_key
+                    AND img.media_type IN (0, 2)
+                    AND img.live_video_relative_path IS NULL
+                    AND img.trashed_at_utc IS NULL
+                    AND COALESCE(img.is_locked, 0) = COALESCE(v.is_locked, 0)
+              )
+            ORDER BY v.id ASC;
+            """;
+        cmd.Parameters.AddWithValue("$maxDur", maxDurationMs);
 
         var list = new List<MediaItem>();
         using var reader = cmd.ExecuteReader();

@@ -13,8 +13,13 @@ namespace LocalVault.Launcher
         {
             try
             {
-                string vaultRoot = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(
-                    Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string root = Path.GetPathRoot(baseDir);
+                string trimmed = baseDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string vaultRoot = (!string.IsNullOrEmpty(root) &&
+                    string.Equals(trimmed + Path.DirectorySeparatorChar, root, StringComparison.OrdinalIgnoreCase))
+                    ? root
+                    : trimmed;
                 string appExe = Path.Combine(vaultRoot, "app", "LocalVault.App.exe");
 
                 if (!File.Exists(appExe))
@@ -67,7 +72,36 @@ namespace LocalVault.Launcher
         {
             if (string.IsNullOrEmpty(arg))
                 return "\"\"";
-            return "\"" + arg.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+
+            var sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            foreach (char c in arg)
+            {
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0)
+                sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
     }
 }

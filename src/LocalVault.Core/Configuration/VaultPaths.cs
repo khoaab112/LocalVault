@@ -41,8 +41,28 @@ public sealed class VaultPaths
         if (string.IsNullOrWhiteSpace(vaultRoot))
             throw new ArgumentException("VaultRoot không được để trống.", nameof(vaultRoot));
 
-        VaultRoot = Path.GetFullPath(vaultRoot)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        VaultRoot = NormalizeRootPath(vaultRoot);
+    }
+
+    public static string NormalizeRootPath(string path)
+    {
+        string trimmed = path.Trim();
+        // Ngăn lỗi đường dẫn tương đối theo ổ đĩa của Windows ("E:" -> tự nhảy vào CWD như "E:\app")
+        if (trimmed.Length == 2 && trimmed[1] == ':' && char.IsLetter(trimmed[0]))
+            trimmed += Path.DirectorySeparatorChar;
+
+        string full = Path.GetFullPath(trimmed);
+        string? root = Path.GetPathRoot(full);
+        if (!string.IsNullOrEmpty(root) &&
+            string.Equals(
+                full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar,
+                root,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return root;
+        }
+
+        return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
     public static string ResolveVaultRoot(string[] args, string baseDirectory)
@@ -52,17 +72,16 @@ public sealed class VaultPaths
             if (string.Equals(args[i], "--vault-root", StringComparison.OrdinalIgnoreCase) &&
                 !string.IsNullOrWhiteSpace(args[i + 1]))
             {
-                return Path.GetFullPath(args[i + 1]);
+                return NormalizeRootPath(args[i + 1]);
             }
         }
 
-        string fullBase = Path.GetFullPath(baseDirectory)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string fullBase = NormalizeRootPath(baseDirectory);
         var dirInfo = new DirectoryInfo(fullBase);
 
         if (string.Equals(dirInfo.Name, "app", StringComparison.OrdinalIgnoreCase) && dirInfo.Parent is not null)
         {
-            return dirInfo.Parent.FullName;
+            return NormalizeRootPath(dirInfo.Parent.FullName);
         }
 
         return fullBase;
@@ -108,7 +127,9 @@ public sealed class VaultPaths
         string normalized = relativePosixPath.Replace('/', Path.DirectorySeparatorChar);
         string full = Path.GetFullPath(Path.Combine(VaultRoot, normalized));
 
-        string rootWithSep = VaultRoot + Path.DirectorySeparatorChar;
+        string rootWithSep = VaultRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? VaultRoot
+            : VaultRoot + Path.DirectorySeparatorChar;
         if (!full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(full, VaultRoot, StringComparison.OrdinalIgnoreCase))
         {
