@@ -18,6 +18,9 @@ public sealed class VaultConfig
     public bool AutoScanAiAfterImport { get; set; } = true; // Chủ động tự quét AI cục bộ (People & Pets) cho ảnh mới khi hàng đợi rảnh
     public int TrashRetentionDays { get; set; } = 30;
     public bool AutoDeleteVerifiedTakeoutZip { get; set; } = false;
+    public bool EnableMemoriesReminder { get; set; } = true; // Hiện chấm số & hiệu ứng sáng nút Kỷ niệm khi có ảnh ngày này năm xưa
+    public bool AutoCheckUpdatesOnStartup { get; set; } = true; // Tự kiểm tra bản mới qua GitHub Releases khi có mạng (offline tự bỏ qua)
+    public string UpdateRepository { get; set; } = "khoaab112/LocalVault";
     public long MinimumFreeSpaceReserveBytes { get; set; } = 2L * 1024 * 1024 * 1024; // 2 GB mặc định an toàn tối thiểu
 
     public static VaultConfig Load(string configPath)

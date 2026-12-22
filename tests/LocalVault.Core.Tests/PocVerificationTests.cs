@@ -1605,28 +1605,305 @@ public sealed class PocVerificationTests : IDisposable
     }
 
     [Fact]
-    public async Task VaultSession_ExportBackupToExternalFolder_CreatesReadableSqliteCopy()
+    public async Task VaultBackupService_FullAndPartialRangeBackups_AreSelfContainedAndSetupRepairable()
     {
-        string srcDir = Path.Combine(_testRoot, "ext_bak_src");
-        string vaultDir = Path.Combine(_testRoot, "ExtBakVault");
-        string extDir = Path.Combine(_testRoot, "ExternalDriveBackup");
+        string vaultDir = Path.Combine(_testRoot, "FullBakVault");
+        string fullBakDir = Path.Combine(_testRoot, "ExternalDrive_FullBak");
+        string partialBakDir = Path.Combine(_testRoot, "ExternalDrive_PartialBak");
+        string srcDir = Path.Combine(_testRoot, "full_bak_src");
         Directory.CreateDirectory(srcDir);
 
-        string sample = Path.Combine(srcDir, "keep_safe.jpg");
-        CreateSampleImage(sample, MagickColors.CornflowerBlue, MagickFormat.Jpeg);
+        string imgOld = Path.Combine(srcDir, "old_2022.jpg");
+        string imgRecent = Path.Combine(srcDir, "recent_2026.jpg");
+        CreateSampleImage(imgOld, MagickColors.CornflowerBlue, MagickFormat.Jpeg);
+        CreateSampleImage(imgRecent, MagickColors.SeaGreen, MagickFormat.Jpeg);
 
         using var session = VaultSession.Open(vaultDir);
-        await session.ImportService.ImportDroppedPathsAsync(new[] { sample });
+        await session.ImportService.ImportDroppedPathsAsync(new[] { imgOld, imgRecent });
 
-        string exportedDb = session.ExportBackupToFolder(extDir);
-        Assert.True(File.Exists(exportedDb));
-        Assert.True(new FileInfo(exportedDb).Length > 0);
+        var items = session.Repository.QueryMedia();
+        var oldItem = items.Single(m => m.OriginalFileName == "old_2022.jpg");
+        var recentItem = items.Single(m => m.OriginalFileName == "recent_2026.jpg");
 
-        // Mở đọc trực tiếp bản backup xuất ra ổ ngoài để xác minh chứa đúng bản ghi
-        var bakFactory = new LocalVault.Core.Data.SqliteConnectionFactory(exportedDb);
-        var bakRepo = new LocalVault.Core.Data.VaultRepository(bakFactory);
-        Assert.Single(bakRepo.QueryMedia());
-        LocalVault.Core.Data.SqliteConnectionFactory.ClearAllPools();
+        // Set explicit dates: oldItem in 2022-05-10, recentItem in 2026-11-20
+        oldItem.DateTakenUtc = new DateTime(2022, 5, 10, 10, 0, 0, DateTimeKind.Utc);
+        recentItem.DateTakenUtc = new DateTime(2026, 11, 20, 10, 0, 0, DateTimeKind.Utc);
+        session.Repository.UpdateMediaAfterDeferredTakeout(oldItem);
+        session.Repository.UpdateMediaAfterDeferredTakeout(recentItem);
+
+        // 1. Block backing up inside active vault
+        var insideCheck = session.BackupService.CheckDestination(
+            session.BackupService.BuildPreview(new VaultBackupRequest(BackupScopeMode.FullVault)),
+            Path.Combine(vaultDir, "sub_backup"));
+        Assert.True(insideCheck.IsInsideActiveVault);
+
+        // 2. Full Vault Backup -> copies both photos, thumbnails, vault.db & config.json (no app/models/cache/logs)
+        var fullPreview = session.BackupService.BuildPreview(new VaultBackupRequest(BackupScopeMode.FullVault));
+        Assert.Equal(2, fullPreview.PhotoCount);
+        Assert.Equal(2, fullPreview.TotalMediaCount);
+
+        var fullResult = await session.BackupService.ExecuteBackupAsync(fullPreview, fullBakDir);
+        Assert.False(fullResult.WasCancelled);
+        Assert.True(File.Exists(Path.Combine(fullBakDir, "data", "vault.db")));
+        Assert.True(File.Exists(Path.Combine(fullBakDir, "data", "config.json")));
+        Assert.False(Directory.Exists(Path.Combine(fullBakDir, "app")));
+
+        // Verify Setup detects the backup folder as RepairRequired (install app without overwriting data!)
+        string fakePayloadApp = Path.Combine(_testRoot, "FakePayloadForBak", "app");
+        Directory.CreateDirectory(fakePayloadApp);
+        File.WriteAllText(Path.Combine(fakePayloadApp, "version.json"), """{"version":"0.5.0"}""");
+        var plan = PortableDeployerService.InspectDeploymentPlan(fakePayloadApp, fullBakDir);
+        Assert.Equal(DeployPlanKind.RepairRequired, plan.Kind);
+
+        // Re-running full backup is incremental -> skips existing synced files
+        var fullResult2 = await session.BackupService.ExecuteBackupAsync(fullPreview, fullBakDir);
+        Assert.Equal(0, fullResult2.FilesCopied);
+        Assert.True(fullResult2.FilesSkippedUpToDate >= 2);
+
+        // Open full backup directly as a vault -> both items healthy with SHA-256!
+        using (var restoredFull = VaultSession.Open(fullBakDir))
+        {
+            Assert.Equal(2, restoredFull.Repository.QueryMedia().Count);
+            var check = await restoredFull.IntegrityService.RunCheckAsync(verifySha256: true);
+            Assert.True(check.IsHealthy);
+        }
+
+        // 3. Partial Backup (Recent 3 months from 2026-12-22 = Oct, Nov, Dec 2026!) -> ONLY recent_2026.jpg + pruned DB!
+        var simNow = new DateTime(2026, 12, 22, 12, 0, 0, DateTimeKind.Local);
+        var (yStart, yEnd, yDispStart, yDispEnd) = new VaultBackupRequest(BackupScopeMode.RecentYears, Amount: 1).ResolveRange(simNow);
+        Assert.Equal(new DateTime(2026, 1, 1), yDispStart);
+        Assert.Equal(new DateTime(2026, 12, 31), yDispEnd);
+
+        var partialPreview = session.BackupService.BuildPreview(
+            new VaultBackupRequest(BackupScopeMode.RecentMonths, Amount: 3),
+            localNowOverride: simNow);
+        Assert.Equal(new DateTime(2026, 10, 1), partialPreview.StartLocal);
+        Assert.Equal(new DateTime(2026, 12, 31), partialPreview.EndLocal);
+        Assert.Equal(1, partialPreview.PhotoCount);
+        Assert.Equal(1, partialPreview.TotalMediaCount);
+
+        var partialResult = await session.BackupService.ExecuteBackupAsync(partialPreview, partialBakDir);
+        Assert.False(partialResult.WasCancelled);
+
+        // Live vault MUST still have both items!
+        Assert.Equal(2, session.Repository.QueryMedia().Count);
+
+        // Partial backup MUST open cleanly with 1 item and 0 missing files!
+        using (var restoredPartial = VaultSession.Open(partialBakDir))
+        {
+            var pItems = restoredPartial.Repository.QueryMedia();
+            Assert.Single(pItems);
+            Assert.Equal("recent_2026.jpg", pItems[0].OriginalFileName);
+            var pCheck = await restoredPartial.IntegrityService.RunCheckAsync(verifySha256: true);
+            Assert.True(pCheck.IsHealthy);
+        }
+
+        // 4. Custom Range Backup preview matches 2022 only
+        var customPreview = session.BackupService.BuildPreview(
+            new VaultBackupRequest(
+                BackupScopeMode.CustomRange,
+                StartDateLocal: new DateTime(2022, 1, 1),
+                EndDateLocal: new DateTime(2022, 12, 31)));
+        Assert.Equal(1, customPreview.PhotoCount);
+        Assert.Contains(oldItem.Id, customPreview.IncludedMediaIds);
+
+        // 5. ZIP Backup mode keeps exact folder structure inside archive & restores cleanly
+        string zipOutDir = Path.Combine(_testRoot, "ExternalDrive_ZipBak");
+        string zipExtractDir = Path.Combine(_testRoot, "ExternalDrive_ZipExtracted");
+        var zipResult = await session.BackupService.ExecuteBackupAsync(fullPreview, zipOutDir, BackupOutputFormat.Zip);
+        Assert.False(zipResult.WasCancelled);
+        Assert.Equal(BackupOutputFormat.Zip, zipResult.OutputFormat);
+        Assert.False(string.IsNullOrEmpty(zipResult.OutputZipPath));
+        Assert.True(File.Exists(zipResult.OutputZipPath!));
+        Assert.True(zipResult.TotalBackupBytes > 0);
+
+        using (var archive = ZipFile.OpenRead(zipResult.OutputZipPath!))
+        {
+            var names = archive.Entries.Select(e => e.FullName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("data/vault.db", names);
+            Assert.Contains("data/config.json", names);
+            Assert.Contains(names, n => n.StartsWith("media/", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(names, n => n.StartsWith("app/", StringComparison.OrdinalIgnoreCase));
+        }
+
+        ZipFile.ExtractToDirectory(zipResult.OutputZipPath!, zipExtractDir);
+        using (var restoredZip = VaultSession.Open(zipExtractDir))
+        {
+            Assert.Equal(2, restoredZip.Repository.QueryMedia().Count);
+            var zCheck = await restoredZip.IntegrityService.RunCheckAsync(verifySha256: true);
+            Assert.True(zCheck.IsHealthy);
+        }
+
+        // Also check partial ZIP backup (only recent_2026.jpg)
+        string partialZipOutDir = Path.Combine(_testRoot, "ExternalDrive_PartialZipBak");
+        string partialZipExtractDir = Path.Combine(_testRoot, "ExternalDrive_PartialZipExtracted");
+        var partialZipResult = await session.BackupService.ExecuteBackupAsync(partialPreview, partialZipOutDir, BackupOutputFormat.Zip);
+        Assert.False(partialZipResult.WasCancelled);
+        Assert.True(File.Exists(partialZipResult.OutputZipPath!));
+
+        ZipFile.ExtractToDirectory(partialZipResult.OutputZipPath!, partialZipExtractDir);
+        using (var restoredPartialZip = VaultSession.Open(partialZipExtractDir))
+        {
+            var pzItems = restoredPartialZip.Repository.QueryMedia();
+            Assert.Single(pzItems);
+            Assert.Equal("recent_2026.jpg", pzItems[0].OriginalFileName);
+            var pzCheck = await restoredPartialZip.IntegrityService.RunCheckAsync(verifySha256: true);
+            Assert.True(pzCheck.IsHealthy);
+        }
+    }
+
+    [Fact]
+    public async Task VaultRestoreService_HandlesIdempotencyOverlapHealLockedConflictAndTakeoutGuard()
+    {
+        string srcVaultDir = Path.Combine(_testRoot, "RstSrcVault");
+        string dstVaultDir = Path.Combine(_testRoot, "RstDstVault");
+        string zipADir = Path.Combine(_testRoot, "RstZipA");
+        string zipBDir = Path.Combine(_testRoot, "RstZipB");
+        string imgDir = Path.Combine(_testRoot, "RstImgs");
+        Directory.CreateDirectory(imgDir);
+
+        string p1 = Path.Combine(imgDir, "p1.jpg");
+        string p2 = Path.Combine(imgDir, "p2.jpg");
+        string p3 = Path.Combine(imgDir, "p3.jpg");
+        CreateSampleImage(p1, MagickColors.Crimson, MagickFormat.Jpeg);
+        CreateSampleImage(p2, MagickColors.Goldenrod, MagickFormat.Jpeg);
+        CreateSampleImage(p3, MagickColors.RoyalBlue, MagickFormat.Jpeg);
+
+        string zipAPath;
+        string zipBPath;
+        using (var src = VaultSession.Open(srcVaultDir))
+        {
+            await src.ImportService.ImportDroppedPathsAsync(new[] { p1, p2 });
+            var itemsA = src.Repository.QueryMedia();
+            var m1 = itemsA.Single(m => m.OriginalFileName == "p1.jpg");
+            var m2 = itemsA.Single(m => m.OriginalFileName == "p2.jpg");
+            m1.DateTakenUtc = new DateTime(2025, 1, 10, 10, 0, 0, DateTimeKind.Utc);
+            m2.DateTakenUtc = new DateTime(2025, 6, 15, 10, 0, 0, DateTimeKind.Utc);
+            src.Repository.UpdateMediaAfterDeferredTakeout(m1);
+            src.Repository.UpdateMediaAfterDeferredTakeout(m2);
+            src.Repository.UpdateDescription(m2.Id, "Old desc in A");
+            long pubHoliday = src.Repository.GetOrCreateAlbum("Holiday", isLocked: false);
+            src.Repository.AddMediaToAlbum(pubHoliday, m1.Id);
+
+            // Create ZIP A (2025: p1 + p2)
+            var prevA = src.BackupService.BuildPreview(new VaultBackupRequest(
+                BackupScopeMode.CustomRange,
+                StartDateLocal: new DateTime(2025, 1, 1),
+                EndDateLocal: new DateTime(2025, 12, 31)));
+            var resA = await src.BackupService.ExecuteBackupAsync(prevA, zipADir, BackupOutputFormat.Zip);
+            zipAPath = resA.OutputZipPath!;
+
+            // Verify manifest written into ZIP A
+            using (var arch = ZipFile.OpenRead(zipAPath))
+                Assert.NotNull(arch.GetEntry("data/backup_manifest.json"));
+
+            // Advance time briefly so ZIP B manifest has a strictly newer timestamp, update p2 metadata & add p3
+            await Task.Delay(50);
+            src.Repository.UpdateDescription(m2.Id, "Updated desc in B");
+            src.Repository.SetFavorite(m2.Id, true);
+            await src.ImportService.ImportDroppedPathsAsync(new[] { p3 });
+            var m3 = src.Repository.QueryMedia().Single(m => m.OriginalFileName == "p3.jpg");
+            m3.DateTakenUtc = new DateTime(2026, 2, 10, 10, 0, 0, DateTimeKind.Utc);
+            src.Repository.UpdateMediaAfterDeferredTakeout(m3);
+
+            // Create ZIP B (2025-06 -> 2026-12: overlaps p2 + adds p3)
+            var prevB = src.BackupService.BuildPreview(new VaultBackupRequest(
+                BackupScopeMode.CustomRange,
+                StartDateLocal: new DateTime(2025, 6, 1),
+                EndDateLocal: new DateTime(2026, 12, 31)));
+            var resB = await src.BackupService.ExecuteBackupAsync(prevB, zipBDir, BackupOutputFormat.Zip);
+            zipBPath = resB.OutputZipPath!;
+        }
+
+        // Create a fake Google Takeout ZIP and verify guard rejects it cleanly
+        string fakeTakeoutZip = Path.Combine(_testRoot, "takeout-fake.zip");
+        using (var fs = File.Create(fakeTakeoutZip))
+        using (var arch = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            var e = arch.CreateEntry("Takeout/Google Photos/Photos from 2025/a.jpg.supplemental-metadata.json");
+            using var w = new StreamWriter(e.Open());
+            w.Write("{}");
+        }
+
+        using var dst = VaultSession.Open(dstVaultDir);
+
+        var takeoutPlan = await dst.RestoreService.InspectZipFilesAsync(new[] { fakeTakeoutZip });
+        Assert.Equal(BackupZipValidationKind.LooksLikeTakeout, takeoutPlan.ZipInspections[0].ValidationKind);
+        Assert.False(takeoutPlan.CanRestore);
+
+        // Pre-create a Locked album named "Holiday" in dst to verify Locked scope isolation
+        long lockedHolidayId = dst.Repository.GetOrCreateAlbum("Holiday", isLocked: true);
+
+        // 1. Restore overlapping ZIP A + ZIP B together (passed intentionally out of order: B then A)
+        var planAB = await dst.RestoreService.InspectZipFilesAsync(new[] { zipBPath, zipAPath });
+        Assert.Equal(2, planAB.ValidZipsOldestFirst.Count);
+        Assert.Equal(3, planAB.TotalNewMediaCount); // p1, p2 (deduplicated!), p3
+        Assert.Equal(1, planAB.LockedAlbumConflictCount);
+
+        var execAB = await dst.RestoreService.ExecuteRestoreAsync(planAB, RestoreConflictPolicy.PreferNewerBackup);
+        Assert.False(execAB.WasCancelled);
+        Assert.Equal(3, execAB.TotalNewAdded);
+        Assert.Equal(1, execAB.LockedAlbumConflicts);
+        Assert.True(File.Exists(execAB.PreRestoreDbBackupPath!));
+
+        // Ensure p1 was NOT cross-linked into Locked album "Holiday"
+        using (var conn = dst.ConnectionFactory.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT COUNT(*) FROM album_media WHERE album_id = $aid;";
+            cmd.Parameters.AddWithValue("$aid", lockedHolidayId);
+            Assert.Equal(0L, Convert.ToInt64(cmd.ExecuteScalar()));
+        }
+
+        var dstP2 = dst.Repository.QueryMedia().Single(m => m.OriginalFileName == "p2.jpg");
+        Assert.Equal("Updated desc in B", dstP2.Description);
+        Assert.True(dstP2.IsFavorite);
+
+        // 2. Re-importing ZIP A + ZIP B again is completely idempotent & detected via restore_history.txt
+        var planRepeat = await dst.RestoreService.InspectZipFilesAsync(new[] { zipAPath, zipBPath });
+        Assert.Equal(2, planRepeat.AlreadyRestoredZipCount);
+        Assert.Equal(0, planRepeat.TotalNewMediaCount);
+        Assert.Equal(3, planRepeat.AlreadyPresentCount);
+
+        // 3. Preserve Trash & Locked state even under PreferNewerBackup
+        dst.Repository.SetLocked(dstP2.Id, true);
+        dst.Repository.MoveToTrash(dstP2.Id);
+        var planPreserve = await dst.RestoreService.InspectZipFilesAsync(new[] { zipBPath });
+        Assert.Equal(1, planPreserve.ExistingInTrashCount);
+        Assert.Equal(1, planPreserve.ExistingLockedCount);
+        await dst.RestoreService.ExecuteRestoreAsync(planPreserve, RestoreConflictPolicy.PreferNewerBackup);
+        var dstP2After = dst.Repository.GetAllMediaForBackup()
+            .Single(m => m.OriginalFileName == "p2.jpg");
+        Assert.True(dstP2After.IsLocked);
+        Assert.NotNull(dstP2After.TrashedAtUtc);
+
+        // 4. Heal a 1-byte-corrupted file on disk using ZIP A
+        var dstP1 = dst.Repository.GetAllMediaForBackup()
+            .Single(m => m.OriginalFileName == "p1.jpg");
+        string dstP1Full = dst.Paths.ToFullPath(dstP1.RelativePath);
+        ClearReadOnlyForTest(dstP1Full);
+        byte[] bytes = File.ReadAllBytes(dstP1Full);
+        bytes[0] ^= 0xFF;
+        File.WriteAllBytes(dstP1Full, bytes);
+
+        var brokenCheck = await dst.IntegrityService.RunCheckAsync(verifySha256: true);
+        Assert.False(brokenCheck.IsHealthy);
+
+        var healRes = await dst.RestoreService.ExecuteRestoreAsync(
+            await dst.RestoreService.InspectZipFilesAsync(new[] { zipAPath }),
+            RestoreConflictPolicy.KeepExisting,
+            verifyExistingHashes: true);
+        Assert.Equal(1, healRes.FilesHealed);
+
+        var healedCheck = await dst.IntegrityService.RunCheckAsync(verifySha256: true);
+        Assert.True(healedCheck.IsHealthy);
+    }
+
+    private static void ClearReadOnlyForTest(string path)
+    {
+        var attrs = File.GetAttributes(path);
+        if ((attrs & FileAttributes.ReadOnly) != 0)
+            File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
     }
 
     [Fact]
@@ -1673,7 +1950,8 @@ public sealed class PocVerificationTests : IDisposable
             img.Write(invoiceImg, MagickFormat.Png);
         }
 
-        // Tạo directory junction trỏ tới models/semantic (không cần quyền Admin, không tốn copy 360MB)
+        // Tạo directory junction trỏ tới models/semantic (không tốn copy 360MB);
+        // nếu Windows chặn untrusted mount point trong %TEMP%, tự chuyển sang copy tạm trong vòng đời test.
         Directory.CreateDirectory(Path.Combine(vaultDir, "models"));
         string semanticLink = Path.Combine(vaultDir, "models", "semantic");
         using (var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
@@ -1685,6 +1963,15 @@ public sealed class PocVerificationTests : IDisposable
         }))
         {
             proc?.WaitForExit();
+        }
+
+        if (!File.Exists(Path.Combine(semanticLink, "vision_model_int8.onnx")))
+        {
+            if (Directory.Exists(semanticLink))
+                Directory.Delete(semanticLink, recursive: false);
+            Directory.CreateDirectory(semanticLink);
+            foreach (string name in new[] { "vision_model_int8.onnx", "text_model_int8.onnx", "tokenizer.model" })
+                File.Copy(Path.Combine(semanticModelDir, name), Path.Combine(semanticLink, name), overwrite: true);
         }
 
         using var session = VaultSession.Open(vaultDir);
@@ -2522,5 +2809,43 @@ public sealed class PocVerificationTests : IDisposable
         string exportedJson = await File.ReadAllTextAsync(exportOut + ".json");
         Assert.Contains("Trip note", exportedJson);
         Assert.Contains("1704067200", exportedJson);
+    }
+
+    [Fact]
+    public void AppUpdateService_ParsesReleaseJson_PrefersUpdateZipAndDigest()
+    {
+        const string sampleJson = """
+            {
+              "tag_name": "v0.6.0",
+              "name": "LocalVault v0.6.0",
+              "body": "- Full backup dialog\n- Self update",
+              "html_url": "https://github.com/khoaab112/LocalVault/releases/tag/v0.6.0",
+              "published_at": "2026-12-22T05:00:00Z",
+              "assets": [
+                {
+                  "name": "LocalVault-full-v0.6.0.zip",
+                  "browser_download_url": "https://example.com/full.zip",
+                  "size": 900000000
+                },
+                {
+                  "name": "LocalVault-v0.6.0-update.zip",
+                  "browser_download_url": "https://example.com/update.zip",
+                  "size": 85000000,
+                  "digest": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                }
+              ]
+            }
+            """;
+
+        var current = new Version(0, 5, 0);
+        var info = LocalVault.Core.Updates.AppUpdateService.ParseReleaseJson(sampleJson, current);
+        Assert.NotNull(info);
+        Assert.Equal(new Version(0, 6, 0), info!.LatestVersion);
+        Assert.Equal("LocalVault-v0.6.0-update.zip", info.DownloadAssetName);
+        Assert.Equal("https://example.com/update.zip", info.DownloadUrl);
+        Assert.Equal(85_000_000, info.DownloadSizeBytes);
+        Assert.Equal("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", info.ExpectedSha256);
+        Assert.True(LocalVault.Core.Updates.AppUpdateService.CompareThreePart(info.LatestVersion, current) > 0);
+        Assert.True(LocalVault.Core.Updates.AppUpdateService.CompareThreePart(current, new Version(0, 5, 0)) == 0);
     }
 }

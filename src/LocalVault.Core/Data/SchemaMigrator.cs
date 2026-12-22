@@ -4,6 +4,8 @@ namespace LocalVault.Core.Data;
 
 public static class SchemaMigrator
 {
+    public const int LatestSchemaVersion = 9;
+
     public static void EnsureSchema(SqliteConnectionFactory factory)
     {
         using var conn = factory.OpenConnection();

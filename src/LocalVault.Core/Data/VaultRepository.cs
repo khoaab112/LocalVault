@@ -1359,6 +1359,142 @@ public sealed class VaultRepository
         return result;
     }
 
+    public sealed record MemoriesDateSummary(
+        DateTime SelectedDateLocal,
+        int MonthTotalCount,
+        int? NearestMonth,
+        int? NearestDay,
+        int NearestCount,
+        List<int> NearestYears,
+        Dictionary<int, int> MonthDayCounts);
+
+    /// <summary>
+    /// Lấy ảnh/video công khai chụp trong cùng tháng của các năm trước.
+    /// </summary>
+    public List<MediaItem> QueryMemoriesInMonth(int month, int? filterYear = null, int? maxYearExclusive = null)
+    {
+        int cutoffYear = maxYearExclusive ?? DateTime.Now.Year;
+        int prevMonth = month == 1 ? 12 : month - 1;
+        int nextMonth = month == 12 ? 1 : month + 1;
+        string mPrev = prevMonth.ToString("00");
+        string mCurr = month.ToString("00");
+        string mNext = nextMonth.ToString("00");
+
+        var candidates = new List<MediaItem>();
+        using (var conn = _factory.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT * FROM media_items
+                WHERE trashed_at_utc IS NULL
+                  AND COALESCE(is_locked, 0) = 0
+                  AND is_archived = 0
+                  AND substr(COALESCE(date_taken_utc, imported_at_utc), 6, 2) IN ($mPrev, $mCurr, $mNext)
+                ORDER BY COALESCE(date_taken_utc, imported_at_utc) DESC, id DESC;
+                """;
+            cmd.Parameters.AddWithValue("$mPrev", mPrev);
+            cmd.Parameters.AddWithValue("$mCurr", mCurr);
+            cmd.Parameters.AddWithValue("$mNext", mNext);
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                candidates.Add(MapMediaItem(r));
+        }
+
+        var result = new List<MediaItem>();
+        foreach (var m in candidates)
+        {
+            DateTime localDt = (m.DateTakenUtc ?? m.ImportedAtUtc).ToLocalTime();
+            if (localDt.Year < cutoffYear && localDt.Month == month)
+            {
+                if (!filterYear.HasValue || localDt.Year == filterYear.Value)
+                    result.Add(m);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Tổng hợp nhanh số lượng kỷ niệm theo từng ngày của tháng đang xem và tìm ngày gần nhất có kỷ niệm.
+    /// </summary>
+    public MemoriesDateSummary GetMemoriesSummaryForDate(DateTime selectedDateLocal, int? referenceCurrentYear = null)
+    {
+        DateTime sel = selectedDateLocal.Date;
+        int currentYear = referenceCurrentYear ?? DateTime.Now.Year;
+
+        var countsByMmDd = new Dictionary<(int Month, int Day), (int Count, HashSet<int> Years)>();
+        using (var conn = _factory.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT COALESCE(date_taken_utc, imported_at_utc)
+                FROM media_items
+                WHERE trashed_at_utc IS NULL
+                  AND COALESCE(is_locked, 0) = 0
+                  AND is_archived = 0;
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (r.IsDBNull(0)) continue;
+                if (!DateTime.TryParse(r.GetString(0), null, System.Globalization.DateTimeStyles.RoundtripKind, out var utcDt))
+                    continue;
+                var localDt = DateTime.SpecifyKind(utcDt, DateTimeKind.Utc).ToLocalTime();
+                if (localDt.Year >= currentYear)
+                    continue;
+
+                var key = (localDt.Month, localDt.Day);
+                if (!countsByMmDd.TryGetValue(key, out var bucket))
+                    countsByMmDd[key] = bucket = (0, new HashSet<int>());
+                countsByMmDd[key] = (bucket.Count + 1, bucket.Years);
+                bucket.Years.Add(localDt.Year);
+            }
+        }
+
+        int monthTotal = 0;
+        var monthDayCounts = new Dictionary<int, int>();
+        foreach (var kv in countsByMmDd)
+        {
+            if (kv.Key.Month == sel.Month)
+            {
+                monthTotal += kv.Value.Count;
+                monthDayCounts[kv.Key.Day] = kv.Value.Count;
+            }
+        }
+
+        int? bestM = null, bestD = null;
+        int bestCount = 0;
+        int bestDist = int.MaxValue;
+        List<int> bestYears = new();
+
+        int selDayOfYear = sel.DayOfYear;
+        foreach (var kv in countsByMmDd)
+        {
+            if (kv.Key.Month == sel.Month && kv.Key.Day == sel.Day)
+                continue;
+
+            DateTime probe;
+            try
+            {
+                probe = new DateTime(2024, kv.Key.Month, kv.Key.Day); // leap-year safe for 29/02
+            }
+            catch { continue; }
+
+            int diff = Math.Abs(probe.DayOfYear - selDayOfYear);
+            int circDist = Math.Min(diff, 366 - diff);
+            if (circDist < bestDist || (circDist == bestDist && kv.Value.Count > bestCount))
+            {
+                bestDist = circDist;
+                bestM = kv.Key.Month;
+                bestD = kv.Key.Day;
+                bestCount = kv.Value.Count;
+                bestYears = kv.Value.Years.OrderByDescending(y => y).ToList();
+            }
+        }
+
+        return new MemoriesDateSummary(sel, monthTotal, bestM, bestD, bestCount, bestYears, monthDayCounts);
+    }
+
     public List<MediaItem> GetAllActiveMediaForIntegrityCheck()
     {
         var list = new List<MediaItem>();
@@ -2385,6 +2521,18 @@ public sealed class VaultRepository
             """;
         cmd.Parameters.AddWithValue("$limit", limit);
 
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(MapMediaItem(r));
+        return list;
+    }
+
+    public List<MediaItem> GetAllMediaForBackup()
+    {
+        var list = new List<MediaItem>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM media_items ORDER BY id ASC;";
         using var r = cmd.ExecuteReader();
         while (r.Read())
             list.Add(MapMediaItem(r));

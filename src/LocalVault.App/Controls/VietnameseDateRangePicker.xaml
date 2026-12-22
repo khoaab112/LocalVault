@@ -1,0 +1,137 @@
+<UserControl x:Class="LocalVault.App.Controls.VietnameseDateRangePicker"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml">
+
+    <Border CornerRadius="10"
+            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+            BorderBrush="{DynamicResource ControlElevationBorderBrush}"
+            BorderThickness="1">
+        <StackPanel>
+            <!-- Top Selected Range Bar: symmetrically balanced above Left & Right calendars -->
+            <Border x:Name="HeaderToggleBorder" Padding="14,9" Cursor="Hand"
+                    Background="Transparent" CornerRadius="10"
+                    MouseLeftButtonDown="OnHeaderToggleClick">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left: Start Date -->
+                    <StackPanel Grid.Column="0" HorizontalAlignment="Center">
+                        <TextBlock x:Name="LblFromTitle" Text="TỪ NGÀY"
+                                   FontSize="9.5" FontWeight="SemiBold" Opacity="0.58"
+                                   HorizontalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" Margin="0,2,0,0" VerticalAlignment="Center" HorizontalAlignment="Center">
+                            <ui:SymbolIcon Symbol="CalendarLtr20" FontSize="15" Foreground="#1A73E8"
+                                           Margin="0,0,6,0" VerticalAlignment="Center" />
+                            <TextBlock x:Name="TxtStartSummary" Text="—" FontSize="14" FontWeight="Bold"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <!-- Center arrow -->
+                    <TextBlock Grid.Column="1" Text="→" FontSize="16" FontWeight="SemiBold" Opacity="0.5"
+                               VerticalAlignment="Center" Margin="10,8,10,0" />
+
+                    <!-- Right: End Date -->
+                    <StackPanel Grid.Column="2" HorizontalAlignment="Center">
+                        <TextBlock x:Name="LblToTitle" Text="ĐẾN NGÀY"
+                                   FontSize="9.5" FontWeight="SemiBold" Opacity="0.58"
+                                   HorizontalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" Margin="0,2,0,0" VerticalAlignment="Center" HorizontalAlignment="Center">
+                            <ui:SymbolIcon Symbol="CalendarLtr20" FontSize="15" Foreground="#1A73E8"
+                                           Margin="0,0,6,0" VerticalAlignment="Center" />
+                            <TextBlock x:Name="TxtEndSummary" Text="—" FontSize="14" FontWeight="Bold"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <!-- Expand/Collapse chevron -->
+                    <ui:SymbolIcon x:Name="ChevronIcon" Grid.Column="3"
+                                   Symbol="ChevronDown20" FontSize="15" Opacity="0.7"
+                                   VerticalAlignment="Center" Margin="6,0,0,0" />
+                </Grid>
+            </Border>
+
+            <!-- Collapsible Dual-Month Calendar Panel -->
+            <Border x:Name="CalendarPopupPanel" Visibility="Collapsed"
+                    BorderBrush="{DynamicResource ControlElevationBorderBrush}"
+                    BorderThickness="0,1,0,0" Padding="12,10,12,10">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="18" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Left Month: [<] + [Month Dropdown] [Year Dropdown] -->
+                        <StackPanel Grid.Column="0">
+                            <Grid Height="30" Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <ui:Button x:Name="BtnPrevMonth" Grid.Column="0"
+                                           Icon="{ui:SymbolIcon ChevronLeft20}"
+                                           Appearance="Transparent" BorderThickness="0"
+                                           Padding="4,3" CornerRadius="6" VerticalAlignment="Center"
+                                           ToolTip="Tháng trước" Click="OnPrevMonthClick" />
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <ComboBox x:Name="LeftMonthCombo" MinWidth="92" Height="28"
+                                              Padding="8,2" FontSize="12.5" FontWeight="SemiBold"
+                                              Margin="0,0,6,0" VerticalContentAlignment="Center"
+                                              SelectionChanged="OnLeftMonthComboChanged" />
+                                    <ComboBox x:Name="LeftYearCombo" MinWidth="74" Height="28"
+                                              Padding="8,2" FontSize="12.5" FontWeight="SemiBold"
+                                              VerticalContentAlignment="Center"
+                                              SelectionChanged="OnLeftYearComboChanged" />
+                                </StackPanel>
+                            </Grid>
+
+                            <UniformGrid x:Name="LeftWeekdaysGrid" Columns="7" Margin="0,0,0,4" />
+                            <UniformGrid x:Name="LeftDaysGrid" Columns="7" Rows="6" />
+                        </StackPanel>
+
+                        <!-- Right Month: [Month Dropdown] [Year Dropdown] + [>] (exact mirror of Left!) -->
+                        <StackPanel Grid.Column="2">
+                            <Grid Height="30" Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <ComboBox x:Name="RightMonthCombo" MinWidth="92" Height="28"
+                                              Padding="8,2" FontSize="12.5" FontWeight="SemiBold"
+                                              Margin="0,0,6,0" VerticalContentAlignment="Center"
+                                              SelectionChanged="OnRightMonthComboChanged" />
+                                    <ComboBox x:Name="RightYearCombo" MinWidth="74" Height="28"
+                                              Padding="8,2" FontSize="12.5" FontWeight="SemiBold"
+                                              VerticalContentAlignment="Center"
+                                              SelectionChanged="OnRightYearComboChanged" />
+                                </StackPanel>
+                                <ui:Button x:Name="BtnNextMonth" Grid.Column="1"
+                                           Icon="{ui:SymbolIcon ChevronRight20}"
+                                           Appearance="Transparent" BorderThickness="0"
+                                           Padding="4,3" CornerRadius="6" VerticalAlignment="Center"
+                                           ToolTip="Tháng sau" Click="OnNextMonthClick" />
+                            </Grid>
+
+                            <UniformGrid x:Name="RightWeekdaysGrid" Columns="7" Margin="0,0,0,4" />
+                            <UniformGrid x:Name="RightDaysGrid" Columns="7" Rows="6" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Clean footer hint -->
+                    <TextBlock x:Name="TxtHintFooter" Margin="4,8,4,0" HorizontalAlignment="Center"
+                               Text="Chọn ngày bắt đầu, sau đó chọn ngày kết thúc"
+                               FontSize="11.5" Opacity="0.68" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </Border>
+</UserControl>

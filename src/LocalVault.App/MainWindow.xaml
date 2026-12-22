@@ -152,13 +152,46 @@
                     BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="0,0,1,0"
                     Padding="14,12,2,12">
                 <DockPanel>
-                    <!-- Brand Header -->
-                    <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="4,2,12,18">
-                        <Image Source="pack://application:,,,/Assets/logo.png"
-                               Width="28" Height="28" Margin="0,0,10,0"
-                               RenderOptions.BitmapScalingMode="HighQuality" />
-                        <TextBlock Text="LocalVault" FontSize="18" FontWeight="Bold" VerticalAlignment="Center" />
-                    </StackPanel>
+                    <!-- Brand Header + Compact Update Available Pill (exact slot right of LocalVault) -->
+                    <DockPanel DockPanel.Dock="Top" Margin="4,2,10,18">
+                        <Button x:Name="BtnUpdatePill" DockPanel.Dock="Right" Visibility="Collapsed"
+                                Cursor="Hand" VerticalAlignment="Center" Margin="6,0,0,0"
+                                ToolTip="Có phiên bản mới — Bấm để xem và cập nhật"
+                                Click="OnUpdatePillClick">
+                            <Button.RenderTransform>
+                                <ScaleTransform x:Name="UpdatePillScale" ScaleX="1" ScaleY="1" CenterX="34" CenterY="12" />
+                            </Button.RenderTransform>
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="PillBg" Padding="8,4" CornerRadius="11"
+                                            Background="#10B981" BorderBrush="#FFFFFF" BorderThickness="1">
+                                        <Border.Effect>
+                                            <DropShadowEffect Color="#10B981" BlurRadius="10" ShadowDepth="0" Opacity="0.38" />
+                                        </Border.Effect>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ui:SymbolIcon Symbol="ArrowUp16" FontSize="12" Foreground="#FFFFFF"
+                                                           Margin="0,0,3,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="{TemplateBinding Content}"
+                                                       FontSize="11" FontWeight="Bold" Foreground="#FFFFFF"
+                                                       VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="PillBg" Property="Background" Value="#059669" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Image Source="pack://application:,,,/Assets/logo.png"
+                                   Width="28" Height="28" Margin="0,0,9,0"
+                                   RenderOptions.BitmapScalingMode="HighQuality" />
+                            <TextBlock Text="LocalVault" FontSize="18" FontWeight="Bold" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </DockPanel>
 
                     <!-- Bottom Vault Mini Storage Card (Click to open Storage Management) -->
                     <Border x:Name="SidebarVaultCard" DockPanel.Dock="Bottom" Margin="0,10,12,0"
@@ -738,6 +771,78 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- Contextual Memories Date Picker Pill (shown only in Memories view) -->
+                            <Grid x:Name="MemoriesDatePickerHost" Margin="10,1,0,0" Visibility="Collapsed" VerticalAlignment="Center">
+                                <ui:Button x:Name="BtnMemoriesDatePicker"
+                                           Padding="10,5" CornerRadius="8"
+                                           ToolTip="Chọn ngày hoặc tháng khác để xem kỷ niệm"
+                                           Click="OnMemoriesDatePickerClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="CalendarLtr20" FontSize="14" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtMemoriesDatePicker" Text="22/12" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <ui:SymbolIcon Symbol="ChevronDown12" FontSize="11" Opacity="0.72" Margin="5,1,0,0" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </ui:Button>
+
+                                <Popup x:Name="MemoriesDatePickerPopup" PlacementTarget="{Binding ElementName=BtnMemoriesDatePicker}"
+                                       Placement="Bottom" VerticalOffset="6" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+                                    <Border Width="282" Margin="8,4,8,12" Padding="14"
+                                            CornerRadius="12"
+                                            Background="{DynamicResource ApplicationBackgroundBrush}"
+                                            BorderBrush="{DynamicResource ControlElevationBorderBrush}"
+                                            BorderThickness="1">
+                                        <Border.Effect>
+                                            <DropShadowEffect BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.2" Color="#000000" />
+                                        </Border.Effect>
+                                        <StackPanel>
+                                            <!-- Month Navigation -->
+                                            <DockPanel Margin="0,0,0,10">
+                                                <ui:Button DockPanel.Dock="Left" Icon="{ui:SymbolIcon ChevronLeft12}"
+                                                           Appearance="Transparent" Padding="6" CornerRadius="6"
+                                                           Click="OnMemoriesPickerPrevMonthClick" />
+                                                <ui:Button DockPanel.Dock="Right" Icon="{ui:SymbolIcon ChevronRight12}"
+                                                           Appearance="Transparent" Padding="6" CornerRadius="6"
+                                                           Click="OnMemoriesPickerNextMonthClick" />
+                                                <TextBlock x:Name="MemoriesPickerMonthTitle" Text="Tháng 12"
+                                                           FontSize="13.5" FontWeight="SemiBold"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            </DockPanel>
+
+                                            <!-- Weekday Headers -->
+                                            <UniformGrid Columns="7" Margin="0,0,0,4">
+                                                <TextBlock Text="CN" FontSize="10.5" FontWeight="SemiBold" Opacity="0.55" HorizontalAlignment="Center" />
+                                                <TextBlock Text="T2" FontSize="10.5" FontWeight="SemiBold" Opacity="0.55" HorizontalAlignment="Center" />
+                                                <TextBlock Text="T3" FontSize="10.5" FontWeight="SemiBold" Opacity="0.55" HorizontalAlignment="Center" />
+                                                <TextBlock Text="T4" FontSize="10.5" FontWeight="SemiBold" Opacity="0.55" HorizontalAlignment="Center" />
+                                                <TextBlock Text="T5" FontSize="10.5" FontWeight="SemiBold" Opacity="0.55" HorizontalAlignment="Center" />
+                                                <TextBlock Text="T6" FontSize="10.5" FontWeight="SemiBold" Opacity="0.55" HorizontalAlignment="Center" />
+                                                <TextBlock Text="T7" FontSize="10.5" FontWeight="SemiBold" Opacity="0.55" HorizontalAlignment="Center" />
+                                            </UniformGrid>
+
+                                            <!-- Days Grid (populated in code-behind with dots for days that have memories!) -->
+                                            <UniformGrid x:Name="MemoriesPickerDaysGrid" Columns="7" />
+
+                                            <!-- Legend & Quick Actions -->
+                                            <Border Height="1" Background="{DynamicResource ControlElevationBorderBrush}" Margin="0,10,0,8" Opacity="0.6" />
+                                            <DockPanel>
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                                    <ui:Button x:Name="BtnMemoriesPickerToday" Content="Hôm nay"
+                                                               Appearance="Transparent" Padding="8,4" FontSize="11.5"
+                                                               Margin="0,0,4,0" Click="OnMemoriesPickerTodayClick" />
+                                                    <ui:Button x:Name="BtnMemoriesPickerWholeMonth" Content="Cả tháng"
+                                                               Appearance="Secondary" Padding="9,4" FontSize="11.5" CornerRadius="6"
+                                                               Click="OnMemoriesPickerWholeMonthClick" />
+                                                </StackPanel>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Ellipse Width="6" Height="6" Fill="#F59E0B" Margin="0,0,5,0" />
+                                                    <TextBlock x:Name="MemoriesPickerLegend" Text="Có ảnh" FontSize="11" Opacity="0.68" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </Popup>
+                            </Grid>
+
                             <ui:Button x:Name="BtnAlbumSort" Content="Sắp xếp: Mới tạo ↓"
                                        Icon="{ui:SymbolIcon ArrowSort20}"
                                        Padding="11,6" CornerRadius="8" Margin="12,1,0,0"
@@ -1289,6 +1394,126 @@
                                    FontSize="12" Opacity="0.56" TextWrapping="Wrap" TextAlignment="Center"
                                    HorizontalAlignment="Center" />
                     </StackPanel>
+
+                    <!-- Dedicated Warm Illustrated Empty State for Memories (adapts cleanly to Light & Dark Mode) -->
+                    <ScrollViewer x:Name="MemoriesEmptyStatePanel" Grid.ColumnSpan="2" Visibility="Collapsed"
+                                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center"
+                                    MaxWidth="780" Margin="24,18,24,28">
+
+                            <!-- Warm Cozy Illustration (transparent PNG, floats cleanly on both Light & Dark themes) -->
+                            <Grid Width="264" Height="196" HorizontalAlignment="Center" Margin="0,0,0,10">
+                                <Ellipse Width="220" Height="150" Fill="#1AF59E0B" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                <Image Source="pack://application:,,,/Assets/memories_empty.png"
+                                       Stretch="Uniform" Width="244"
+                                       RenderOptions.BitmapScalingMode="HighQuality"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Grid>
+
+                            <TextBlock x:Name="MemoriesEmptyTitle"
+                                       Text="Chưa có kỷ niệm nào cho ngày 22 tháng 12"
+                                       FontSize="20" FontWeight="Bold"
+                                       HorizontalAlignment="Center" TextAlignment="Center"
+                                       Margin="0,0,0,6" />
+
+                            <TextBlock x:Name="MemoriesEmptySubtitle"
+                                       Text="LocalVault chưa tìm thấy ảnh hoặc video được chụp vào ngày 22/12 trong các năm trước."
+                                       FontSize="13.5" Opacity="0.72" TextWrapping="Wrap"
+                                       HorizontalAlignment="Center" TextAlignment="Center"
+                                       Margin="0,0,0,18" />
+
+                            <!-- 2 Clear Primary/Secondary Actions (no duplication!) -->
+                            <WrapPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,28">
+                                <ui:Button x:Name="BtnMemEmptyPrimary"
+                                           Content="Xem kỷ niệm tháng 12"
+                                           Icon="{ui:SymbolIcon CalendarLtr20}"
+                                           Appearance="Primary"
+                                           Padding="18,9" CornerRadius="8" FontSize="13.5" FontWeight="SemiBold"
+                                           Margin="0,0,10,6"
+                                           Click="OnMemoriesEmptyPrimaryClick" />
+
+                                <ui:Button x:Name="BtnMemEmptyImport"
+                                           Content="Nhập ảnh mới"
+                                           Icon="{ui:SymbolIcon ImageAdd20}"
+                                           Appearance="Secondary"
+                                           Padding="16,9" CornerRadius="8" FontSize="13.5" FontWeight="Medium"
+                                           Margin="0,0,0,6"
+                                           Click="OnImportFolderClick" />
+                            </WrapPanel>
+
+                            <!-- 3 Live-Data Action Cards -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="12" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="12" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <!-- Card 1: Current Month Memories (live count) -->
+                                <Border x:Name="CardMemThisMonth" Grid.Column="0" Padding="15,13" CornerRadius="12"
+                                        Cursor="Hand"
+                                        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                        BorderBrush="{DynamicResource ControlElevationBorderBrush}"
+                                        BorderThickness="1"
+                                        MouseLeftButtonUp="OnMemoriesCardMonthClick">
+                                    <StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                            <ui:SymbolIcon Symbol="CalendarMonth20" FontSize="15" Foreground="#1A73E8" Margin="0,0,6,0" />
+                                            <TextBlock x:Name="LblMemCardMonthTag" Text="Trong tháng này" FontSize="11.5" FontWeight="SemiBold" Foreground="#1A73E8" />
+                                        </StackPanel>
+                                        <TextBlock x:Name="TxtMemCardMonthTitle" Text="Kỷ niệm tháng 12" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <TextBlock x:Name="TxtMemCardMonthDesc"
+                                                   Text="Xem các ảnh &amp; video tháng 12 từ những năm trước."
+                                                   FontSize="12" Opacity="0.7" TextWrapping="Wrap" LineHeight="17" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Card 2: Nearest Date With Memories (live jump!) -->
+                                <Border x:Name="CardMemNearestDay" Grid.Column="2" Padding="15,13" CornerRadius="12"
+                                        Cursor="Hand"
+                                        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                        BorderBrush="{DynamicResource ControlElevationBorderBrush}"
+                                        BorderThickness="1"
+                                        MouseLeftButtonUp="OnMemoriesCardNearestClick">
+                                    <StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                            <ui:SymbolIcon Symbol="History20" FontSize="15" Foreground="#D97706" Margin="0,0,6,0" />
+                                            <TextBlock x:Name="LblMemCardNearestTag" Text="Ngày gần nhất" FontSize="11.5" FontWeight="SemiBold" Foreground="#D97706" />
+                                        </StackPanel>
+                                        <TextBlock x:Name="TxtMemCardNearestTitle" Text="Khám phá ngày khác" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <TextBlock x:Name="TxtMemCardNearestDesc"
+                                                   Text="Nhảy nhanh tới ngày có ảnh kỷ niệm gần nhất."
+                                                   FontSize="12" Opacity="0.7" TextWrapping="Wrap" LineHeight="17" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Card 3: On-This-Day Reminder Toggle -->
+                                <Border Grid.Column="4" Padding="15,13" CornerRadius="12"
+                                        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                        BorderBrush="{DynamicResource ControlElevationBorderBrush}"
+                                        BorderThickness="1">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,6">
+                                            <ui:ToggleSwitch x:Name="ToggleMemoriesReminder" DockPanel.Dock="Right"
+                                                             IsChecked="True" Margin="6,-2,0,0"
+                                                             Checked="OnMemoriesReminderToggled"
+                                                             Unchecked="OnMemoriesReminderToggled" />
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="Sparkle20" FontSize="15" Foreground="#10B981" Margin="0,0,6,0" />
+                                                <TextBlock x:Name="LblMemCardReminderTag" Text="Nhắc nhở" FontSize="11.5" FontWeight="SemiBold" Foreground="#10B981" />
+                                            </StackPanel>
+                                        </DockPanel>
+                                        <TextBlock x:Name="TxtMemCardReminderTitle" Text="Hôm nay năm xưa" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <TextBlock x:Name="TxtMemCardReminderDesc"
+                                                   Text="Tự làm sáng nút Kỷ niệm ở thanh trên khi hôm nay có ảnh cũ."
+                                                   FontSize="12" Opacity="0.7" TextWrapping="Wrap" LineHeight="17" />
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+                        </StackPanel>
+                    </ScrollViewer>
                 </Grid>
 
                 <!-- View 2: Modern Duplicates Side-by-Side Review + Bulk Actions & Similar Scan -->
@@ -1852,17 +2077,17 @@
                                            FontSize="14.5" FontWeight="SemiBold" Margin="0,0,0,12" />
 
                                 <WrapPanel Orientation="Horizontal">
-                                    <ui:Button x:Name="BtnBackupNow" Content="Sao lưu dữ liệu"
-                                               Icon="{ui:SymbolIcon Database20}" Appearance="Primary"
-                                               Padding="13,7" CornerRadius="8" Margin="0,0,10,6"
-                                               ToolTip="Tạo bản sao lưu danh sách thư viện &amp; album vào thư mục backups"
-                                               Click="OnBackupNowClick" />
+                                    <ui:Button x:Name="BtnFullVaultBackup" Content="Sao lưu"
+                                               Icon="{ui:SymbolIcon FolderSync20}" Appearance="Primary"
+                                               Padding="14,7" CornerRadius="8" Margin="0,0,10,6"
+                                               ToolTip="Sao lưu ảnh, video và dữ liệu (toàn bộ hoặc theo thời gian) sang ổ đĩa khác"
+                                               Click="OnFullVaultBackupClick" />
 
-                                    <ui:Button x:Name="BtnBackupExternal" Content="Sao lưu sang ổ khác..."
-                                               Icon="{ui:SymbolIcon FolderOpen20}"
+                                    <ui:Button x:Name="BtnRestoreFromZip" Content="Khôi phục từ .zip"
+                                               Icon="{ui:SymbolIcon ArrowSync20}"
                                                Padding="13,7" CornerRadius="8" Margin="0,0,10,6"
-                                               ToolTip="Xuất bản sao lưu cơ sở dữ liệu sang ổ đĩa dự phòng thứ 2"
-                                               Click="OnBackupExternalClick" />
+                                               ToolTip="Khôi phục &amp; gộp thông minh từ một hoặc nhiều tệp sao lưu .zip"
+                                               Click="OnRestoreFromZipClick" />
 
                                     <ui:Button x:Name="BtnStorageOpenDuplicates" Content="Xem ảnh trùng (0)"
                                                Icon="{ui:SymbolIcon Copy16}"
@@ -2217,6 +2442,37 @@
                                     <ui:Button x:Name="BtnSemanticIndexToggle" Content="Lập chỉ mục tìm kiếm AI"
                                                Icon="{ui:SymbolIcon Sparkle20}" Appearance="Primary"
                                                Padding="13,7" CornerRadius="8" Click="OnSemanticIndexToggleClick" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- App Update Card -->
+                        <Border Padding="18" CornerRadius="10" Margin="0,14,0,0"
+                                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,6">
+                                    <Border DockPanel.Dock="Right" Padding="9,3" CornerRadius="10"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" VerticalAlignment="Center">
+                                        <TextBlock x:Name="SettingsCurrentVersionBadge" Text="v0.5.0" FontSize="11.5" FontWeight="SemiBold" />
+                                    </Border>
+                                    <TextBlock x:Name="SettingsUpdateCardTitle" Text="Cập nhật ứng dụng" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </DockPanel>
+                                <TextBlock x:Name="SettingsUpdateStatusText" FontSize="12.5" Opacity="0.74" TextWrapping="Wrap" Margin="0,0,0,10"
+                                           Text="Khi có mạng và phát hành bản mới, nút cập nhật sẽ hiện ngay cạnh tên LocalVault ở góc trên trái." />
+                                <CheckBox x:Name="AutoCheckUpdatesCheckBox" Margin="0,0,0,10"
+                                          Checked="AutoCheckUpdatesCheckBox_Changed" Unchecked="AutoCheckUpdatesCheckBox_Changed">
+                                    <TextBlock x:Name="TxtAutoCheckUpdates" Text="Tự kiểm tra cập nhật khi mở ứng dụng (khi không có mạng sẽ tự bỏ qua)"
+                                               TextWrapping="Wrap" />
+                                </CheckBox>
+                                <StackPanel Orientation="Horizontal">
+                                    <ui:Button x:Name="BtnCheckUpdatesNow" Content="Kiểm tra cập nhật"
+                                               Icon="{ui:SymbolIcon ArrowSync20}" Padding="12,6" CornerRadius="7"
+                                               Click="OnCheckUpdatesNowClick" />
+                                    <ui:Button x:Name="BtnOpenUpdateFromSettings" Content="Cập nhật ngay"
+                                               Icon="{ui:SymbolIcon ArrowCircleUp20}" Appearance="Primary"
+                                               Padding="12,6" CornerRadius="7" Margin="8,0,0,0"
+                                               Visibility="Collapsed" Click="OnUpdatePillClick" />
                                 </StackPanel>
                             </StackPanel>
                         </Border>

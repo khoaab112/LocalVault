@@ -36,16 +36,28 @@ $verJson = @{ version = $appVersion; builtAtUtc = (Get-Date).ToUniversalTime().T
 Set-Content -Path (Join-Path $PayloadAppDir "version.json") -Value $verJson -Encoding UTF8
 Write-Output "Wrote version.json (v$appVersion)"
 
-$ffmpegCmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
-$ffprobeCmd = Get-Command ffprobe -ErrorAction SilentlyContinue
-if ($ffmpegCmd -and $ffprobeCmd) {
+$ffmpegPath = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
+$ffprobePath = (Get-Command ffprobe -ErrorAction SilentlyContinue).Source
+if (-not $ffmpegPath -or -not $ffprobePath) {
+    $wingetRoot = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet"
+    if (Test-Path $wingetRoot) {
+        if (-not $ffmpegPath) {
+            $ffmpegPath = (Get-ChildItem $wingetRoot -Filter "ffmpeg.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+        }
+        if (-not $ffprobePath) {
+            $ffprobePath = (Get-ChildItem $wingetRoot -Filter "ffprobe.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+        }
+    }
+}
+
+if ($ffmpegPath -and $ffprobePath -and (Test-Path $ffmpegPath) -and (Test-Path $ffprobePath)) {
     $ffmpegOut = Join-Path $PayloadAppDir "tools\ffmpeg"
     New-Item -ItemType Directory -Path $ffmpegOut -Force | Out-Null
-    Copy-Item $ffmpegCmd.Source (Join-Path $ffmpegOut "ffmpeg.exe") -Force
-    Copy-Item $ffprobeCmd.Source (Join-Path $ffmpegOut "ffprobe.exe") -Force
+    Copy-Item $ffmpegPath (Join-Path $ffmpegOut "ffmpeg.exe") -Force
+    Copy-Item $ffprobePath (Join-Path $ffmpegOut "ffprobe.exe") -Force
     Write-Output "Bundled ffmpeg.exe & ffprobe.exe into $ffmpegOut"
 } else {
-    Write-Warning "FFmpeg/ffprobe not found in PATH; skipped bundling."
+    Write-Warning "FFmpeg/ffprobe not found in PATH or WinGet; skipped bundling."
 }
 
 $localModelsDir = Join-Path $RepoRoot "models"
@@ -75,6 +87,19 @@ dotnet publish (Join-Path $RepoRoot "src\LocalVault.Setup\LocalVault.Setup.cspro
     -o $FullOut
 if ($LASTEXITCODE -ne 0) { throw "Publish LocalVault.Setup failed." }
 
+Write-Output "=== [4b/4] Creating lightweight GitHub Release update zip ==="
+$UpdateZipName = "LocalVault-v$appVersion-update.zip"
+$UpdateZipPath = Join-Path $FullOut $UpdateZipName
+$UpdateStageDir = Join-Path $FullOut "_update_stage"
+if (Test-Path $UpdateStageDir) { Remove-Item -Recurse -Force $UpdateStageDir }
+New-Item -ItemType Directory -Path $UpdateStageDir -Force | Out-Null
+Copy-Item $PayloadAppDir (Join-Path $UpdateStageDir "app") -Recurse -Force
+Copy-Item $launcherOut (Join-Path $UpdateStageDir "LocalVault.exe") -Force
+if (Test-Path $UpdateZipPath) { Remove-Item -Force $UpdateZipPath }
+Compress-Archive -Path (Join-Path $UpdateStageDir "*") -DestinationPath $UpdateZipPath -CompressionLevel Optimal
+Remove-Item -Recurse -Force $UpdateStageDir
+
 Write-Output "=== DONE ==="
 Write-Output "Setup Deployer : $(Join-Path $FullOut 'LocalVault.Setup.exe')"
 Write-Output "Portable Payload: $PayloadDir"
+Write-Output "Update Package : $UpdateZipPath"

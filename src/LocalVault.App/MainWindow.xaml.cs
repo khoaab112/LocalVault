@@ -21,6 +21,7 @@ using LocalVault.Core;
 using LocalVault.Core.Import;
 using LocalVault.Core.Media;
 using LocalVault.Core.Models;
+using LocalVault.Core.Updates;
 using Microsoft.Win32;
 using Wpf.Ui.Appearance;
 using Wpf.Ui.Controls;
@@ -282,9 +283,18 @@ public partial class MainWindow : FluentWindow
     private long? _selectedAlbumId;
     private long? _selectedLockedAlbumId;
     private int? _selectedMemoryYear;
+    private DateTime _selectedMemoryDate = DateTime.Today;
+    private bool _memoriesWholeMonthMode;
+    private int _memoriesPickerMonth = DateTime.Today.Month;
+    private LocalVault.Core.Data.VaultRepository.MemoriesDateSummary? _cachedMemoriesSummary;
+    private int _memoriesSummaryVersion;
+    private bool _updatingMemoriesReminderToggle;
     private List<MediaItem> _cachedTodayMemories = new();
+    private List<MediaItem> _cachedCurrentMemoriesAllYears = new();
     private int _memoriesBadgeVersion;
     private bool _isMemoriesPulseRunning;
+    private AppUpdateInfo? _availableUpdate;
+    private bool _isUpdatePillPulseRunning;
     private string _albumSortMode = "newest";
     private MediaItem? _viewingMedia;
     private string? _viewingDirectPathOverride;
@@ -421,6 +431,10 @@ public partial class MainWindow : FluentWindow
 
         // Khởi tạo sẵn LibVLC âm thầm ở background ngay khi mở app -> mở video đầu tiên chạy tức thì!
         _ = EnsureLibVlcAsync();
+
+        // Tự động kiểm tra bản cập nhật mới âm thầm trên luồng nền (offline tự bỏ qua)
+        if (_session.Config.AutoCheckUpdatesOnStartup)
+            _ = CheckForAppUpdateAsync(manual: false);
 
         // Báo cáo nếu có Crash Recovery vừa chạy lúc mở kho
         var rec = _session.StartupRecoveryReport;
@@ -703,6 +717,8 @@ public partial class MainWindow : FluentWindow
         AutoTrashCheckBox.IsChecked = _session.Config.AutoEmptyTrashAfter30Days;
         AutoScanAiCheckBox.IsChecked = _session.Config.AutoScanAiAfterImport;
         AutoDeleteTakeoutZipCheckBox.IsChecked = _session.Config.AutoDeleteVerifiedTakeoutZip;
+        AutoCheckUpdatesCheckBox.IsChecked = _session.Config.AutoCheckUpdatesOnStartup;
+        SettingsCurrentVersionBadge.Text = $"v{_session.UpdateService.GetCurrentVersion().ToString(3)}";
         TakeoutInboxPathBox.Text = _session.TakeoutInboxWatcher.InboxDirectory;
 
         // Khôi phục trạng thái Đóng / Mở mục KHÁM PHÁ đã lưu cục bộ trong config/settings.json
@@ -912,7 +928,7 @@ public partial class MainWindow : FluentWindow
 
                     _cachedTodayMemories = list;
                     ApplyMemoriesButtonVisualState(list);
-                    if (_currentSection == "memories")
+                    if (_currentSection == "memories" && _selectedMemoryDate.Date == DateTime.Today && !_memoriesWholeMonthMode)
                         BuildMemoriesYearChips(list);
                 }, DispatcherPriority.Background);
             }, TaskScheduler.Default);
@@ -924,7 +940,7 @@ public partial class MainWindow : FluentWindow
         bool isActive = _currentSection == "memories";
         bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
 
-        if (count > 0)
+        if (count > 0 && _session.Config.EnableMemoriesReminder)
         {
             MemoriesCountBadge.Visibility = Visibility.Visible;
             MemoriesCountBadgeText.Text = count > 99 ? "99+" : count.ToString();
@@ -1067,28 +1083,374 @@ public partial class MainWindow : FluentWindow
         _selectedPlaceKey = null;
         _selectedPetKind = "all";
         _selectedMemoryYear = null;
+        _selectedMemoryDate = DateTime.Today;
+        _memoriesWholeMonthMode = false;
+        _memoriesPickerMonth = DateTime.Today.Month;
         RefreshCurrentView();
     }
 
-    private void BuildMemoriesYearChips(List<MediaItem> allTodayMemories)
+    private void UpdateMemoriesHeaderText()
+    {
+        TxtMemoriesDatePicker.Text = _memoriesWholeMonthMode
+            ? Strings.T($"Thg {_selectedMemoryDate.Month}", $"{_selectedMemoryDate:MMM}")
+            : _selectedMemoryDate.ToString("dd/MM");
+
+        SectionTitle.Text = _memoriesWholeMonthMode
+            ? Strings.T(
+                $"Kỷ niệm — Tháng {_selectedMemoryDate.Month} các năm trước",
+                $"Memories — {_selectedMemoryDate:MMMM} in past years")
+            : Strings.T(
+                $"Kỷ niệm — Ngày {_selectedMemoryDate.Day} tháng {_selectedMemoryDate.Month}",
+                $"Memories — {_selectedMemoryDate:MMM dd}");
+    }
+
+    private void RefreshMemoriesSummaryAsync()
+    {
+        int ver = Interlocked.Increment(ref _memoriesSummaryVersion);
+        var selDate = _selectedMemoryDate;
+        _ = Task.Run(() => _session.Repository.GetMemoriesSummaryForDate(selDate))
+            .ContinueWith(t =>
+            {
+                if (!t.IsCompletedSuccessfully || ver != _memoriesSummaryVersion)
+                    return;
+
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (ver != _memoriesSummaryVersion || _currentSection != "memories")
+                        return;
+
+                    _cachedMemoriesSummary = t.Result;
+                    ApplyMemoriesEmptyStateContent();
+                    if (MemoriesDatePickerPopup.IsOpen && _memoriesPickerMonth == selDate.Month)
+                        RenderMemoriesPickerDaysGrid(_memoriesPickerMonth, t.Result.MonthDayCounts);
+                });
+            }, TaskScheduler.Default);
+    }
+
+    private void ApplyMemoriesEmptyStateContent()
+    {
+        if (_currentSection != "memories")
+            return;
+
+        int day = _selectedMemoryDate.Day;
+        int month = _selectedMemoryDate.Month;
+        var summary = _cachedMemoriesSummary;
+
+        _updatingMemoriesReminderToggle = true;
+        ToggleMemoriesReminder.IsChecked = _session.Config.EnableMemoriesReminder;
+        _updatingMemoriesReminderToggle = false;
+
+        if (_memoriesWholeMonthMode)
+        {
+            MemoriesEmptyTitle.Text = Strings.T(
+                $"Chưa có kỷ niệm nào trong tháng {month}",
+                $"No memories in {_selectedMemoryDate:MMMM} yet");
+            MemoriesEmptySubtitle.Text = Strings.T(
+                $"LocalVault chưa tìm thấy ảnh hoặc video chụp trong tháng {month} của các năm trước.",
+                $"No photos or videos from {_selectedMemoryDate:MMMM} in past years were found.");
+        }
+        else
+        {
+            MemoriesEmptyTitle.Text = Strings.T(
+                $"Chưa có kỷ niệm nào cho ngày {day} tháng {month}",
+                $"No memories for {_selectedMemoryDate:MMM dd} yet");
+            MemoriesEmptySubtitle.Text = Strings.T(
+                $"LocalVault chưa tìm thấy ảnh hoặc video được chụp vào ngày {day:00}/{month:00} trong các năm trước.",
+                $"No photos or videos taken on {day:00}/{month:00} in past years were found.");
+        }
+
+        int monthCount = summary?.MonthTotalCount ?? 0;
+        bool hasNearest = summary is { NearestMonth: not null, NearestDay: not null, NearestCount: > 0 };
+
+        // Primary CTA (no duplicate actions!)
+        if (!_memoriesWholeMonthMode && monthCount > 0)
+        {
+            BtnMemEmptyPrimary.Content = Strings.T(
+                $"Xem kỷ niệm tháng {month} ({monthCount})",
+                $"View {_selectedMemoryDate:MMM} memories ({monthCount})");
+            BtnMemEmptyPrimary.Icon = new SymbolIcon(SymbolRegular.CalendarMonth20);
+        }
+        else if (hasNearest)
+        {
+            BtnMemEmptyPrimary.Content = Strings.T(
+                $"Xem ngày gần nhất ({summary!.NearestDay:00}/{summary.NearestMonth:00})",
+                $"Jump to {summary!.NearestDay:00}/{summary.NearestMonth:00}");
+            BtnMemEmptyPrimary.Icon = new SymbolIcon(SymbolRegular.History20);
+        }
+        else
+        {
+            BtnMemEmptyPrimary.Content = Strings.T("Khám phá ngày khác", "Explore another date");
+            BtnMemEmptyPrimary.Icon = new SymbolIcon(SymbolRegular.CalendarLtr20);
+        }
+
+        BtnMemEmptyImport.Content = Strings.T("Nhập ảnh mới", "Import photos");
+
+        // Card 1: Current Month
+        LblMemCardMonthTag.Text = Strings.T("Trong tháng này", "This month");
+        TxtMemCardMonthTitle.Text = Strings.T($"Kỷ niệm tháng {month}", $"{_selectedMemoryDate:MMMM} memories");
+        TxtMemCardMonthDesc.Text = monthCount > 0
+            ? Strings.T(
+                $"Có {monthCount:N0} ảnh & video từ những năm trước. Bấm để xem toàn bộ.",
+                $"{monthCount:N0} photos & videos from past years. Click to view all.")
+            : Strings.T(
+                $"Tháng {month} chưa có ảnh từ năm trước. Bấm để mở lịch chọn tháng khác.",
+                $"No past-year memories in {_selectedMemoryDate:MMMM}. Click to pick another month.");
+
+        // Card 2: Nearest Date
+        LblMemCardNearestTag.Text = Strings.T("Ngày gần nhất", "Nearest day");
+        if (hasNearest)
+        {
+            string yearsStr = summary!.NearestYears.Count > 0
+                ? string.Join(", ", summary.NearestYears.Take(3))
+                : string.Empty;
+            TxtMemCardNearestTitle.Text = $"{summary.NearestDay:00}/{summary.NearestMonth:00} ({summary.NearestCount:N0})";
+            TxtMemCardNearestDesc.Text = string.IsNullOrEmpty(yearsStr)
+                ? Strings.T("Bấm để nhảy nhanh tới ngày có kỷ niệm gần nhất.", "Click to jump to the nearest day with memories.")
+                : Strings.T($"Có ảnh năm {yearsStr}. Bấm để xem ngay.", $"From {yearsStr}. Click to view now.");
+        }
+        else
+        {
+            TxtMemCardNearestTitle.Text = Strings.T("Khám phá ngày khác", "Browse other dates");
+            TxtMemCardNearestDesc.Text = Strings.T(
+                "Khi kho có ảnh từ các năm trước, ngày gần nhất sẽ hiện ở đây.",
+                "Once your vault has past-year photos, the nearest date appears here.");
+        }
+
+        // Card 3: Reminder toggle
+        LblMemCardReminderTag.Text = Strings.T("Nhắc nhở", "Reminder");
+        TxtMemCardReminderTitle.Text = Strings.T("Hôm nay năm xưa", "On this day");
+        TxtMemCardReminderDesc.Text = Strings.T(
+            "Tự làm sáng nút Kỷ niệm ở thanh trên khi hôm nay có ảnh cũ.",
+            "Highlights the top Memories button whenever today has past-year photos.");
+    }
+
+    private void OnMemoriesEmptyPrimaryClick(object sender, RoutedEventArgs e)
+    {
+        var summary = _cachedMemoriesSummary;
+        if (!_memoriesWholeMonthMode && summary is { MonthTotalCount: > 0 })
+        {
+            SwitchMemoriesToMonth(_selectedMemoryDate.Month);
+            return;
+        }
+        if (summary is { NearestMonth: not null, NearestDay: not null, NearestCount: > 0 })
+        {
+            JumpMemoriesToMonthDay(summary.NearestMonth.Value, summary.NearestDay.Value);
+            return;
+        }
+        OpenMemoriesDatePicker();
+    }
+
+    private void OnMemoriesCardMonthClick(object sender, MouseButtonEventArgs e)
+    {
+        if (_cachedMemoriesSummary is { MonthTotalCount: > 0 })
+            SwitchMemoriesToMonth(_selectedMemoryDate.Month);
+        else
+            OpenMemoriesDatePicker();
+    }
+
+    private void OnMemoriesCardNearestClick(object sender, MouseButtonEventArgs e)
+    {
+        if (_cachedMemoriesSummary is { NearestMonth: not null, NearestDay: not null, NearestCount: > 0 })
+            JumpMemoriesToMonthDay(_cachedMemoriesSummary.NearestMonth.Value, _cachedMemoriesSummary.NearestDay.Value);
+        else
+            OpenMemoriesDatePicker();
+    }
+
+    private void OnMemoriesReminderToggled(object sender, RoutedEventArgs e)
+    {
+        if (_updatingMemoriesReminderToggle || !IsLoaded)
+            return;
+
+        _session.Config.EnableMemoriesReminder = ToggleMemoriesReminder.IsChecked == true;
+        ApplyMemoriesButtonVisualState(_cachedTodayMemories);
+        _ = Task.Run(() => { try { _session.SaveConfig(); } catch { } });
+    }
+
+    private void SwitchMemoriesToMonth(int month)
+    {
+        _memoriesWholeMonthMode = true;
+        _selectedMemoryYear = null;
+        _selectedMemoryDate = new DateTime(DateTime.Today.Year, Math.Clamp(month, 1, 12), 1);
+        _memoriesPickerMonth = _selectedMemoryDate.Month;
+        MemoriesDatePickerPopup.IsOpen = false;
+        ClearSelection();
+        UpdateMemoriesHeaderText();
+        RefreshMemoriesSummaryAsync();
+        LoadMediaGrid();
+    }
+
+    private void JumpMemoriesToMonthDay(int month, int day)
+    {
+        int year = DateTime.Today.Year;
+        int maxDay = DateTime.DaysInMonth(year, month);
+        _selectedMemoryDate = new DateTime(year, Math.Clamp(month, 1, 12), Math.Clamp(day, 1, maxDay));
+        _memoriesWholeMonthMode = false;
+        _selectedMemoryYear = null;
+        _memoriesPickerMonth = _selectedMemoryDate.Month;
+        MemoriesDatePickerPopup.IsOpen = false;
+        ClearSelection();
+        UpdateMemoriesHeaderText();
+        RefreshMemoriesSummaryAsync();
+        LoadMediaGrid();
+    }
+
+    private void OnMemoriesDatePickerClick(object sender, RoutedEventArgs e) => OpenMemoriesDatePicker();
+
+    private void OpenMemoriesDatePicker()
+    {
+        _memoriesPickerMonth = _selectedMemoryDate.Month;
+        BtnMemoriesPickerToday.Content = Strings.T("Hôm nay", "Today");
+        BtnMemoriesPickerWholeMonth.Content = Strings.T($"Cả tháng {_memoriesPickerMonth}", $"All {new DateTime(2024, _memoriesPickerMonth, 1):MMM}");
+        MemoriesPickerLegend.Text = Strings.T("Có ảnh", "Has memories");
+        MemoriesDatePickerPopup.IsOpen = true;
+        LoadMemoriesPickerMonth(_memoriesPickerMonth);
+    }
+
+    private void OnMemoriesPickerPrevMonthClick(object sender, RoutedEventArgs e)
+    {
+        _memoriesPickerMonth = _memoriesPickerMonth == 1 ? 12 : _memoriesPickerMonth - 1;
+        LoadMemoriesPickerMonth(_memoriesPickerMonth);
+    }
+
+    private void OnMemoriesPickerNextMonthClick(object sender, RoutedEventArgs e)
+    {
+        _memoriesPickerMonth = _memoriesPickerMonth == 12 ? 1 : _memoriesPickerMonth + 1;
+        LoadMemoriesPickerMonth(_memoriesPickerMonth);
+    }
+
+    private void OnMemoriesPickerTodayClick(object sender, RoutedEventArgs e)
+    {
+        JumpMemoriesToMonthDay(DateTime.Today.Month, DateTime.Today.Day);
+    }
+
+    private void OnMemoriesPickerWholeMonthClick(object sender, RoutedEventArgs e)
+    {
+        SwitchMemoriesToMonth(_memoriesPickerMonth);
+    }
+
+    private void LoadMemoriesPickerMonth(int month)
+    {
+        MemoriesPickerMonthTitle.Text = Strings.T($"Tháng {month}", new DateTime(2024, month, 1).ToString("MMMM"));
+        BtnMemoriesPickerWholeMonth.Content = Strings.T($"Cả tháng {month}", $"All {new DateTime(2024, month, 1):MMM}");
+        RenderMemoriesPickerDaysGrid(month, null);
+
+        _ = Task.Run(() => _session.Repository.GetMemoriesSummaryForDate(new DateTime(2024, month, 1)))
+            .ContinueWith(t =>
+            {
+                if (!t.IsCompletedSuccessfully) return;
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (MemoriesDatePickerPopup.IsOpen && _memoriesPickerMonth == month)
+                        RenderMemoriesPickerDaysGrid(month, t.Result.MonthDayCounts);
+                });
+            }, TaskScheduler.Default);
+    }
+
+    private void RenderMemoriesPickerDaysGrid(int month, Dictionary<int, int>? dayCounts)
+    {
+        MemoriesPickerDaysGrid.Children.Clear();
+        int displayYear = DateTime.Today.Year;
+        int daysInMonth = DateTime.DaysInMonth(displayYear, month);
+        int startOffset = (int)new DateTime(displayYear, month, 1).DayOfWeek; // Sunday = 0
+
+        for (int i = 0; i < startOffset; i++)
+            MemoriesPickerDaysGrid.Children.Add(new System.Windows.Controls.Border());
+
+        for (int day = 1; day <= daysInMonth; day++)
+        {
+            int d = day;
+            int count = dayCounts is not null && dayCounts.TryGetValue(d, out int c) ? c : 0;
+            bool isSelected = !_memoriesWholeMonthMode && _selectedMemoryDate.Month == month && _selectedMemoryDate.Day == d;
+            bool isToday = DateTime.Today.Month == month && DateTime.Today.Day == d;
+
+            var cell = new System.Windows.Controls.Border
+            {
+                Height = 32,
+                Margin = new Thickness(1.5),
+                CornerRadius = new CornerRadius(7),
+                Cursor = Cursors.Hand,
+                Background = isSelected
+                    ? CreateFrozenBrush(26, 115, 232)
+                    : isToday
+                        ? CreateFrozenBrush(Color.FromArgb(30, 26, 115, 232))
+                        : Brushes.Transparent,
+                ToolTip = count > 0
+                    ? Strings.T($"{d:00}/{month:00}: {count} kỷ niệm", $"{d:00}/{month:00}: {count} memories")
+                    : $"{d:00}/{month:00}"
+            };
+
+            var sp = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            sp.Children.Add(new System.Windows.Controls.TextBlock
+            {
+                Text = d.ToString(),
+                FontSize = 12,
+                FontWeight = (isSelected || count > 0 || isToday) ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = isSelected ? Brushes.White : Foreground,
+                Opacity = (isSelected || count > 0 || isToday) ? 1.0 : 0.72,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+
+            if (count > 0)
+            {
+                sp.Children.Add(new System.Windows.Shapes.Ellipse
+                {
+                    Width = 4.5,
+                    Height = 4.5,
+                    Margin = new Thickness(0, 1, 0, 0),
+                    Fill = isSelected ? Brushes.White : CreateFrozenBrush(245, 158, 11),
+                    HorizontalAlignment = HorizontalAlignment.Center
+                });
+            }
+
+            cell.Child = sp;
+            cell.MouseLeftButtonUp += (_, _) => JumpMemoriesToMonthDay(month, d);
+            MemoriesPickerDaysGrid.Children.Add(cell);
+        }
+    }
+
+    private void BuildMemoriesYearChips(List<MediaItem> allMemories)
     {
         PetsFilterChipsPanel.Children.Clear();
-        if (allTodayMemories.Count == 0)
+        bool isOtherView = _memoriesWholeMonthMode || _selectedMemoryDate.Date != DateTime.Today;
+        if (allMemories.Count == 0 && !isOtherView)
         {
             PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
             return;
         }
 
+        PetsFilterChipsPanel.Visibility = Visibility.Visible;
+
+        if (isOtherView)
+        {
+            var backBtn = new Wpf.Ui.Controls.Button
+            {
+                Content = Strings.T($"← Về hôm nay ({DateTime.Today:dd/MM})", $"← Today ({DateTime.Today:MMM dd})"),
+                Padding = new Thickness(11, 5, 11, 5),
+                CornerRadius = new CornerRadius(14),
+                Margin = new Thickness(0, 0, 8, 4),
+                FontSize = 12,
+                Appearance = ControlAppearance.Secondary
+            };
+            backBtn.Click += (_, _) => JumpMemoriesToMonthDay(DateTime.Today.Month, DateTime.Today.Day);
+            PetsFilterChipsPanel.Children.Add(backBtn);
+        }
+
+        if (allMemories.Count == 0)
+            return;
+
         int currentYear = DateTime.Now.Year;
-        var yearGroups = allTodayMemories
+        var yearGroups = allMemories
             .GroupBy(m => (m.DateTakenUtc ?? m.ImportedAtUtc).ToLocalTime().Year)
             .OrderByDescending(g => g.Key)
             .ToList();
 
-        PetsFilterChipsPanel.Visibility = Visibility.Visible;
         AddMemoryYearChip(
             null,
-            Strings.T($"Tất cả các năm ({allTodayMemories.Count})", $"All years ({allTodayMemories.Count})"));
+            Strings.T($"Tất cả các năm ({allMemories.Count})", $"All years ({allMemories.Count})"));
 
         foreach (var group in yearGroups)
         {
@@ -1119,7 +1481,7 @@ public partial class MainWindow : FluentWindow
         {
             _selectedMemoryYear = year;
             ClearSelection();
-            BuildMemoriesYearChips(_cachedTodayMemories);
+            BuildMemoriesYearChips(_cachedCurrentMemoriesAllYears);
             LoadMediaGrid();
         };
         PetsFilterChipsPanel.Children.Add(btn);
@@ -1396,6 +1758,8 @@ public partial class MainWindow : FluentWindow
                     : Strings.T("Quay lại danh sách Album", "Back to Albums");
         BtnAlbumSort.Visibility = Visibility.Collapsed;
         BtnAddFromLibrary.Visibility = Visibility.Collapsed;
+        MemoriesDatePickerHost.Visibility = _currentSection == "memories" ? Visibility.Visible : Visibility.Collapsed;
+        MemoriesEmptyStatePanel.Visibility = Visibility.Collapsed;
         if (!isTimelineView)
             QuickFilterBar.Visibility = Visibility.Collapsed;
 
@@ -1585,11 +1949,10 @@ public partial class MainWindow : FluentWindow
             }
 
             case "memories":
-                SectionTitle.Text = Strings.T(
-                    $"Kỷ niệm — Ngày {DateTime.Now:dd/MM}",
-                    $"Memories — {DateTime.Now:MMM dd}");
+                UpdateMemoriesHeaderText();
                 MediaGridPanel.Visibility = Visibility.Visible;
-                BuildMemoriesYearChips(_cachedTodayMemories);
+                RefreshMemoriesSummaryAsync();
+                BuildMemoriesYearChips(_selectedMemoryDate.Date == DateTime.Today && !_memoriesWholeMonthMode ? _cachedTodayMemories : new List<MediaItem>());
                 LoadMediaGrid();
                 break;
 
@@ -2295,6 +2658,8 @@ public partial class MainWindow : FluentWindow
         string petKind = _selectedPetKind;
         string docFilterMode = _selectedDocFilter;
         int? selectedMemoryYear = _selectedMemoryYear;
+        DateTime selectedMemoryDate = _selectedMemoryDate;
+        bool memoriesWholeMonthMode = _memoriesWholeMonthMode;
         string quickFilter = _quickFilter;
         int? filterYear = _filterYear;
         string? filterCamera = _filterCamera;
@@ -2319,7 +2684,9 @@ public partial class MainWindow : FluentWindow
 
             var items = section switch
             {
-                "memories" => _session.Repository.QueryMemoriesOnThisDay(filterYear: selectedMemoryYear),
+                "memories" => memoriesWholeMonthMode
+                    ? _session.Repository.QueryMemoriesInMonth(selectedMemoryDate.Month, filterYear: selectedMemoryYear)
+                    : _session.Repository.QueryMemoriesOnThisDay(localNowOverride: selectedMemoryDate, filterYear: selectedMemoryYear),
                 "favorites" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: true, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
                 "recent" => _session.Repository.QueryMedia(searchQuery: query, sortByImportedAt: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
                 "photos_only" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.Image, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
@@ -2436,12 +2803,13 @@ public partial class MainWindow : FluentWindow
                     && string.IsNullOrWhiteSpace(filterCamera)
                     && string.IsNullOrWhiteSpace(filterPlace))
                 {
-                    _cachedTodayMemories = _currentMediaItems;
-                    ApplyMemoriesButtonVisualState(_cachedTodayMemories);
-        UpdatePlacesViewModeToggleUi();
-        if (_placesMapReady && PlacesMapPanel.Visibility == Visibility.Visible)
-            _ = PushPlacesMapDataAsync(fitBounds: false);
-                    BuildMemoriesYearChips(_cachedTodayMemories);
+                    _cachedCurrentMemoriesAllYears = _currentMediaItems;
+                    if (selectedMemoryDate.Date == DateTime.Today && !memoriesWholeMonthMode)
+                    {
+                        _cachedTodayMemories = _currentMediaItems;
+                        ApplyMemoriesButtonVisualState(_cachedTodayMemories);
+                    }
+                    BuildMemoriesYearChips(_cachedCurrentMemoriesAllYears);
                 }
 
                 SectionCountLabel.Text = Strings.T($"{_currentMediaItems.Count:N0} mục", $"{_currentMediaItems.Count:N0} items");
@@ -2463,8 +2831,21 @@ public partial class MainWindow : FluentWindow
                     TrashNoticeBanner.Visibility = _currentMediaItems.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
                 }
 
-                ConfigureEmptyStatePanel();
-                EmptyStatePanel.Visibility = _currentMediaItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+                if (_currentSection == "memories")
+                {
+                    bool hasMemItems = _currentMediaItems.Count > 0;
+                    TimelineControlsBar.Visibility = hasMemItems ? Visibility.Visible : Visibility.Collapsed;
+                    EmptyStatePanel.Visibility = Visibility.Collapsed;
+                    MemoriesEmptyStatePanel.Visibility = hasMemItems ? Visibility.Collapsed : Visibility.Visible;
+                    if (!hasMemItems)
+                        ApplyMemoriesEmptyStateContent();
+                }
+                else
+                {
+                    MemoriesEmptyStatePanel.Visibility = Visibility.Collapsed;
+                    ConfigureEmptyStatePanel();
+                    EmptyStatePanel.Visibility = _currentMediaItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+                }
                 Interlocked.Increment(ref _timelineGeneration);
                 RebuildTimelineLayout();
             });
@@ -4883,8 +5264,8 @@ public partial class MainWindow : FluentWindow
 
         // Bottom Card: Compact Plain-Language Utilities
         StorageCardToolsTitle.Text = Strings.T("Tiện ích", "Utilities");
-        BtnBackupNow.Content = Strings.T("Sao lưu dữ liệu", "Backup data");
-        BtnBackupExternal.Content = Strings.T("Sao lưu sang ổ khác...", "Backup to another drive...");
+        BtnFullVaultBackup.Content = Strings.T("Sao lưu", "Back up");
+        BtnRestoreFromZip.Content = Strings.T("Khôi phục từ .zip", "Restore from .zip");
         BtnStorageOpenDuplicates.Content = Strings.T(
             $"Xem ảnh trùng ({s.PendingDuplicateCount})",
             $"Duplicates ({s.PendingDuplicateCount})");
@@ -7357,74 +7738,25 @@ public partial class MainWindow : FluentWindow
 
     // --- Storage, Backup & Trash 30-day Cleanup ---
 
-    private async void OnBackupNowClick(object sender, RoutedEventArgs e)
+    private void OnFullVaultBackupClick(object sender, RoutedEventArgs e)
     {
-        try
+        var dlg = new VaultBackupDialog(_session)
         {
-            StatusText.Text = Strings.T("Đang sao lưu cơ sở dữ liệu (.db)...", "Backing up database (.db)...");
-            string backupPath = await Task.Run(() => _session.CreateManualBackup());
-            StatusText.Text = Strings.T("Đã sao lưu cơ sở dữ liệu xong.", "Database backup completed.");
-            ModernMessageDialog.ShowInfo(
-                owner: this,
-                title: Strings.T("Sao lưu cơ sở dữ liệu (.db)", "Backup Database (.db)"),
-                headline: Strings.T("Đã sao lưu cơ sở dữ liệu thành công!", "Database backup completed!"),
-                bullets: new[]
-                {
-                    new ModernDialogBullet(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), backupPath),
-                    new ModernDialogBullet(SymbolRegular.ShieldError20, Color.FromRgb(217, 119, 6),
-                        Strings.T("Lưu ý: Tệp .db chỉ lưu chỉ mục, album, mô tả & dữ liệu AI — ảnh/video gốc nằm ở thư mục media/ cần sao lưu riêng sang ổ đĩa thứ 2.",
-                            "Note: The .db file stores index, albums, notes & AI data only — original photos/videos in media/ should be backed up separately to a second drive."))
-                },
-                kind: ModernDialogKind.Success,
-                okText: Strings.T("Đóng", "Close"));
-        }
-        catch (Exception ex)
-        {
-            ModernMessageDialog.ShowError(this, ex.Message);
-        }
+            Owner = this
+        };
+        dlg.ShowDialog();
     }
 
-    private async void OnBackupExternalClick(object sender, RoutedEventArgs e)
+    private void OnRestoreFromZipClick(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFolderDialog
+        var dlg = new VaultRestoreDialog(_session)
         {
-            Title = Strings.T("Chọn thư mục trên ổ đĩa thứ 2 để lưu cơ sở dữ liệu (.db)", "Select folder on a second drive for database (.db) backup")
+            Owner = this
         };
-        if (dlg.ShowDialog() != true)
-            return;
-
-        try
+        if (dlg.ShowDialog() == true && dlg.DidModifyVault)
         {
-            string targetFolder = dlg.FolderName;
-            StatusText.Text = Strings.T("Đang xuất bản sao lưu cơ sở dữ liệu (.db)...", "Exporting database (.db) backup...");
-            string backupPath = await Task.Run(() => _session.ExportBackupToFolder(targetFolder));
-            StatusText.Text = Strings.T("Đã xuất bản sao lưu cơ sở dữ liệu xong.", "Database backup exported.");
-            bool sameDrive = _session.DriveScanner.IsSameVolumeAsVault(targetFolder);
-            var bullets = new List<ModernDialogBullet>
-            {
-                new(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), backupPath),
-                new(SymbolRegular.Info20, Color.FromRgb(100, 116, 139),
-                    Strings.T("Tệp .db chứa chỉ mục & album; để phòng hỏng ổ cứng, hãy sao chép thêm thư mục media/ sang ổ đĩa thứ 2.",
-                        "The .db file contains index & albums; copy the media/ folder to a second drive to protect original files."))
-            };
-            if (sameDrive)
-            {
-                bullets.Add(new(SymbolRegular.ShieldError20, Color.FromRgb(217, 119, 6),
-                    Strings.T("Thư mục vừa chọn nằm cùng ổ đĩa với kho. Nên sao lưu thêm sang 1 ổ cứng hoặc máy tính khác để phòng hỏng ổ.",
-                        "Selected folder is on the same drive as the vault. Consider backing up to a different physical drive.")));
-            }
-
-            ModernMessageDialog.ShowInfo(
-                owner: this,
-                title: Strings.T("Sao lưu cơ sở dữ liệu (.db)", "Backup Database (.db)"),
-                headline: Strings.T("Đã xuất bản sao lưu cơ sở dữ liệu thành công!", "Database backup exported!"),
-                bullets: bullets,
-                kind: ModernDialogKind.Success,
-                okText: Strings.T("Đóng", "Close"));
-        }
-        catch (Exception ex)
-        {
-            ModernMessageDialog.ShowError(this, ex.Message);
+            RefreshSidebarStatsAsync();
+            RefreshCurrentView();
         }
     }
 
@@ -7813,6 +8145,117 @@ public partial class MainWindow : FluentWindow
         if (_initializingSettings) return;
         _session.Config.AutoDeleteVerifiedTakeoutZip = AutoDeleteTakeoutZipCheckBox.IsChecked == true;
         _session.SaveConfig();
+    }
+
+    private void AutoCheckUpdatesCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_initializingSettings) return;
+        _session.Config.AutoCheckUpdatesOnStartup = AutoCheckUpdatesCheckBox.IsChecked == true;
+        _session.SaveConfig();
+    }
+
+    private async void OnCheckUpdatesNowClick(object sender, RoutedEventArgs e)
+    {
+        await CheckForAppUpdateAsync(manual: true);
+    }
+
+    private async Task CheckForAppUpdateAsync(bool manual)
+    {
+        if (manual)
+        {
+            BtnCheckUpdatesNow.IsEnabled = false;
+            SettingsUpdateStatusText.Text = Strings.T("Đang kiểm tra bản cập nhật mới...", "Checking for updates...");
+        }
+        else
+        {
+            // Trễ nhẹ để không tranh tài nguyên lúc vừa mở app
+            await Task.Delay(1800);
+        }
+
+        var result = await _session.UpdateService.CheckForUpdateAsync();
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (manual)
+                BtnCheckUpdatesNow.IsEnabled = true;
+
+            SettingsCurrentVersionBadge.Text = $"v{result.CurrentVersion.ToString(3)}";
+
+            if (result.HasUpdate && result.Update is not null)
+            {
+                _availableUpdate = result.Update;
+                string newVer = $"v{result.Update.LatestVersion.ToString(3)}";
+                BtnUpdatePill.Content = newVer;
+                BtnUpdatePill.ToolTip = Strings.T(
+                    $"Có bản mới {newVer} — Bấm để xem chi tiết & cập nhật",
+                    $"New version {newVer} available — Click to view & update");
+                BtnUpdatePill.Visibility = Visibility.Visible;
+                BtnOpenUpdateFromSettings.Visibility = Visibility.Visible;
+                SettingsUpdateStatusText.Text = Strings.T(
+                    $"Đã có phiên bản mới {newVer}! Bấm nút cập nhật để nâng cấp tự động.",
+                    $"Version {newVer} is available! Click Update to upgrade.");
+                StartUpdatePillPulse();
+            }
+            else
+            {
+                _availableUpdate = null;
+                BtnUpdatePill.Visibility = Visibility.Collapsed;
+                BtnOpenUpdateFromSettings.Visibility = Visibility.Collapsed;
+                StopUpdatePillPulse();
+
+                if (manual)
+                {
+                    SettingsUpdateStatusText.Text = result.Succeeded
+                        ? Strings.T(
+                            $"Bạn đang dùng phiên bản mới nhất (v{result.CurrentVersion.ToString(3)}).",
+                            $"You are up to date (v{result.CurrentVersion.ToString(3)}).")
+                        : Strings.T(
+                            $"Chưa thể kiểm tra cập nhật ({result.ErrorMessage ?? "không có kết nối mạng"}).",
+                            $"Could not check for updates ({result.ErrorMessage ?? "offline"}).");
+                }
+            }
+        });
+    }
+
+    private void StartUpdatePillPulse()
+    {
+        if (_isUpdatePillPulseRunning)
+            return;
+
+        _isUpdatePillPulseRunning = true;
+        var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
+        var anim = new DoubleAnimation(1.0, 1.07, TimeSpan.FromMilliseconds(1050))
+        {
+            AutoReverse = true,
+            RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = ease
+        };
+        UpdatePillScale.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
+        UpdatePillScale.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
+    }
+
+    private void StopUpdatePillPulse()
+    {
+        if (!_isUpdatePillPulseRunning)
+            return;
+
+        _isUpdatePillPulseRunning = false;
+        UpdatePillScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        UpdatePillScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        UpdatePillScale.ScaleX = 1.0;
+        UpdatePillScale.ScaleY = 1.0;
+    }
+
+    private void OnUpdatePillClick(object sender, RoutedEventArgs e)
+    {
+        if (_availableUpdate is null)
+            return;
+
+        var dlg = new AppUpdateDialog(_session, _availableUpdate)
+        {
+            Owner = this
+        };
+        dlg.ShowDialog();
     }
 
     private void OnOpenTakeoutInboxClick(object sender, RoutedEventArgs e)

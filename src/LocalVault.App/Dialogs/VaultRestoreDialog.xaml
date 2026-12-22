@@ -1,0 +1,239 @@
+<Window x:Class="LocalVault.App.Dialogs.VaultRestoreDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        SizeToContent="Height"
+        Width="700"
+        WindowStartupLocation="CenterOwner"
+        KeyDown="Window_KeyDown">
+
+    <Border Margin="14" CornerRadius="14"
+            Background="{DynamicResource ApplicationBackgroundBrush}"
+            BorderBrush="{DynamicResource ControlElevationBorderBrush}"
+            BorderThickness="1">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="26" ShadowDepth="6" Direction="270" Opacity="0.24" Color="#000000" />
+        </Border.Effect>
+
+        <Grid ClipToBounds="True">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Draggable Header -->
+            <Border Grid.Row="0" Padding="18,12,10,12" CornerRadius="14,14,0,0"
+                    Background="{DynamicResource CardBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="{DynamicResource ControlElevationBorderBrush}"
+                    BorderThickness="0,0,0,1"
+                    MouseLeftButtonDown="Header_MouseLeftButtonDown">
+                <DockPanel>
+                    <ui:Button x:Name="BtnHeaderClose" DockPanel.Dock="Right"
+                               Icon="{ui:SymbolIcon Dismiss16}" Appearance="Transparent"
+                               BorderThickness="0" Padding="7,6" CornerRadius="6"
+                               Click="OnCloseClick" />
+
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ui:SymbolIcon Symbol="ArrowSync20" FontSize="20" Foreground="#1A73E8" Margin="0,0,10,0" />
+                        <TextBlock x:Name="TitleText" Text="Khôi phục từ .zip"
+                                   FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- Body -->
+            <StackPanel Grid.Row="1" Margin="22,18,22,16">
+
+                <!-- Step 1: Pick 1 or more backup ZIP files -->
+                <DockPanel Margin="0,0,0,10">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <ui:Button x:Name="BtnClearZips" Content="Xóa hết"
+                                   Appearance="Transparent" Padding="10,5" FontSize="12"
+                                   Margin="0,0,6,0" Visibility="Collapsed"
+                                   Click="OnClearZipsClick" />
+                        <ui:Button x:Name="BtnAddZips" Content="Chọn tệp .zip..."
+                                   Icon="{ui:SymbolIcon Archive20}" Appearance="Secondary"
+                                   Padding="12,5" CornerRadius="7" FontSize="12.5"
+                                   Click="OnAddZipsClick" />
+                    </StackPanel>
+                    <TextBlock x:Name="Step1Label" Text="1. Chọn một hoặc nhiều tệp sao lưu .zip"
+                               FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </DockPanel>
+
+                <Border CornerRadius="10" Padding="10"
+                        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                    <Grid MinHeight="64">
+                        <TextBlock x:Name="EmptyZipHint"
+                                   Text="Chưa chọn tệp nào. Bạn có thể chọn nhiều tệp .zip cùng lúc — app sẽ tự gộp &amp; bỏ qua phần trùng."
+                                   FontSize="12.5" Opacity="0.65" TextWrapping="Wrap"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                                   TextAlignment="Center" Margin="16,10" />
+
+                        <ScrollViewer x:Name="ZipListScroll" MaxHeight="148"
+                                      VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                            <StackPanel x:Name="ZipListPanel" />
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+
+                <!-- Step 2: Conflict policy -->
+                <TextBlock x:Name="Step2Label" Text="2. Khi gặp ảnh đã có trong kho"
+                           FontSize="13" FontWeight="SemiBold" Margin="0,16,0,8" />
+
+                <Border Padding="14,10" CornerRadius="10"
+                        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                    <StackPanel>
+                        <RadioButton x:Name="RbKeepExisting" GroupName="RestoreConflict" IsChecked="True"
+                                     Margin="0,0,0,7" Checked="OnPolicyChanged">
+                            <StackPanel>
+                                <TextBlock x:Name="TxtKeepTitle" Text="Giữ bản hiện tại trong kho (Khuyên dùng)"
+                                           FontSize="13" FontWeight="Medium" />
+                                <TextBlock x:Name="TxtKeepDesc"
+                                           Text="Chỉ thêm ảnh mới và tự sửa file thiếu/hỏng. Không ghi đè mô tả, yêu thích hay ngày chụp đang có."
+                                           FontSize="11.5" Opacity="0.68" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </RadioButton>
+
+                        <RadioButton x:Name="RbPreferNewer" GroupName="RestoreConflict"
+                                     Checked="OnPolicyChanged">
+                            <StackPanel>
+                                <TextBlock x:Name="TxtNewerTitle" Text="Ưu tiên bản sao lưu mới hơn"
+                                           FontSize="13" FontWeight="Medium" />
+                                <TextBlock x:Name="TxtNewerDesc"
+                                           Text="Cập nhật mô tả, yêu thích, vị trí, OCR từ tệp .zip mới hơn. Vẫn giữ nguyên trạng thái Khóa và Thùng rác hiện tại."
+                                           FontSize="11.5" Opacity="0.68" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </RadioButton>
+                    </StackPanel>
+                </Border>
+
+                <!-- Step 3: Live preview report -->
+                <DockPanel Margin="0,16,0,8">
+                    <TextBlock x:Name="PreviewStatusText" DockPanel.Dock="Right"
+                               FontSize="12" Opacity="0.72" VerticalAlignment="Center" />
+                    <TextBlock x:Name="Step3Label" Text="3. Báo cáo xem trước"
+                               FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </DockPanel>
+
+                <Border Padding="14,12" CornerRadius="10"
+                        Background="{DynamicResource CardBackgroundFillColorSecondaryBrush}"
+                        BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="8" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="8" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="8" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <!-- New -->
+                            <Border Grid.Column="0" Padding="10,8" CornerRadius="10"
+                                    Background="#1810B981" BorderBrush="#4810B981" BorderThickness="1">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                        <Ellipse Width="7" Height="7" Fill="#10B981" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="LblNew" Text="Thêm mới" FontSize="11.5" FontWeight="Medium" Foreground="#10B981" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="ValNewCount" Text="0 mục" FontSize="15" FontWeight="Bold" />
+                                    <TextBlock x:Name="ValNewDetail" Text="0 MB" FontSize="11" Opacity="0.72" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Healed -->
+                            <Border Grid.Column="2" Padding="10,8" CornerRadius="10"
+                                    Background="#183B82F6" BorderBrush="#483B82F6" BorderThickness="1">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                        <Ellipse Width="7" Height="7" Fill="#3B82F6" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="LblHeal" Text="Tự sửa file" FontSize="11.5" FontWeight="Medium" Foreground="#3B82F6" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="ValHealCount" Text="0 file" FontSize="15" FontWeight="Bold" />
+                                    <TextBlock x:Name="ValHealDetail" Text="Thiếu / hỏng" FontSize="11" Opacity="0.72" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Skipped -->
+                            <Border Grid.Column="4" Padding="10,8" CornerRadius="10"
+                                    Background="#1864748B" BorderBrush="#4864748B" BorderThickness="1">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                        <Ellipse Width="7" Height="7" Fill="#64748B" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="LblSkip" Text="Đã có sẵn" FontSize="11.5" FontWeight="Medium" Opacity="0.82" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="ValSkipCount" Text="0 mục" FontSize="15" FontWeight="Bold" />
+                                    <TextBlock x:Name="ValSkipDetail" Text="Bỏ qua chép" FontSize="11" Opacity="0.72" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Conflicts -->
+                            <Border Grid.Column="6" Padding="10,8" CornerRadius="10"
+                                    Background="#18F59E0B" BorderBrush="#48F59E0B" BorderThickness="1">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                        <Ellipse Width="7" Height="7" Fill="#F59E0B" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="LblConflict" Text="Khác thông tin" FontSize="11.5" FontWeight="Medium" Foreground="#D97706" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="ValConflictCount" Text="0 mục" FontSize="15" FontWeight="Bold" />
+                                    <TextBlock x:Name="ValConflictDetail" Text="Album / mô tả" FontSize="11" Opacity="0.72" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <TextBlock x:Name="PreviewNoteText" FontSize="11.5" Opacity="0.76" TextWrapping="Wrap"
+                                   Text="Trước khi gộp, app sẽ tự lưu 1 bản dự phòng cơ sở dữ liệu (vault.db.pre_restore.bak)." />
+                    </StackPanel>
+                </Border>
+
+                <!-- Step 4: Progress Panel -->
+                <Border x:Name="ProgressPanel" Visibility="Collapsed" Margin="0,14,0,0"
+                        Padding="12,10" CornerRadius="10"
+                        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,6">
+                            <TextBlock x:Name="ProgressPercentText" DockPanel.Dock="Right" Text="0%"
+                                       FontSize="12.5" FontWeight="Bold" Foreground="#1A73E8" />
+                            <TextBlock x:Name="ProgressStageText" Text="Đang chuẩn bị..."
+                                       FontSize="12.5" FontWeight="Medium" />
+                        </DockPanel>
+                        <ProgressBar x:Name="RestoreProgressBar" Height="8" Minimum="0" Maximum="100" Value="0" />
+                        <TextBlock x:Name="ProgressDetailText" FontSize="11.5" Opacity="0.7" Margin="0,5,0,0"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+
+            <!-- Footer -->
+            <Border Grid.Row="2" Padding="20,13" CornerRadius="0,0,14,14"
+                    Background="{DynamicResource CardBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="{DynamicResource ControlElevationBorderBrush}"
+                    BorderThickness="0,1,0,0">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <ui:Button x:Name="BtnCancel" Content="Hủy" Padding="18,7" CornerRadius="8"
+                                   Margin="0,0,10,0" Click="OnCancelOrCloseClick" />
+                        <ui:Button x:Name="BtnStartRestore" Content="Bắt đầu khôi phục"
+                                   Icon="{ui:SymbolIcon ArrowSync20}" Appearance="Primary"
+                                   Padding="18,7" CornerRadius="8" IsEnabled="False"
+                                   Click="OnStartRestoreClick" />
+                    </StackPanel>
+                    <TextBlock x:Name="FooterHintText" FontSize="11.5" Opacity="0.68"
+                               VerticalAlignment="Center" Margin="0,0,14,0" TextWrapping="Wrap"
+                               Text="Kiểm tra kỹ tệp &amp; dung lượng trống trước khi khôi phục." />
+                </DockPanel>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

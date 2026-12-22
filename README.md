@@ -4,10 +4,11 @@
 
 ## Tính năng chính
 
-- **Quản lý thư viện:** Dòng thời gian theo Năm/Quý (`media/YYYY/Q#/`), hỗ trợ `JPG/PNG/WebP/HEIC/AVIF/RAW`, video (`MP4/MOV/MKV...` phát qua LibVLC) và **Live Photo** (Apple & Android).
-- **Nhập dữ liệu an toàn:** Kéo thả tệp/thư mục, nhập trực tiếp **Google Takeout (`.zip`)** dạng streaming (không cần giải nén), hỗ trợ `.rar`, tự động theo dõi `takeout_inbox/`, và **Quét ổ đĩa có sẵn** (Copy hoặc Move cùng ổ có nhật ký).
-- **Chống trùng & Bảo vệ dữ liệu:** Kiểm tra SHA-256 (2 tầng cho video lớn), phát hiện ảnh tương tự (`dHash`), xử lý hàng loạt, khóa chỉ đọc (`Read-Only`), `Locked Folder`, sao lưu ổ thứ 2, kiểm tra toàn vẹn (`Bit-rot Check`).
-- **AI Local (Offline):** Nhận diện **Người** (SCRFD + MobileFaceNet), **Thú cưng** (YOLOv8n), **Tài liệu & OCR Việt–Anh** (Tesseract 5 + FTS5), **Địa điểm** (GeoNames v2), và **Tìm kiếm ngữ nghĩa Việt–Anh** (SigLIP 2 int8).
+- **Quản lý thư viện:** Dòng thời gian theo Năm/Quý (`media/YYYY/Q#/`), hỗ trợ `JPG/PNG/WebP/HEIC/AVIF/RAW`, video (`MP4/MOV/MKV...` phát qua LibVLC), **Live Photo** (Apple & Android) và mục **Kỷ niệm** (ảnh/video ngày này các năm trước).
+- **Nhập dữ liệu an toàn:** Kéo thả tệp/thư mục, nhập trực tiếp **Google Takeout (`.zip`)** dạng streaming (không cần giải nén), hỗ trợ `.rar`, tự động theo dõi `takeout_inbox/`, kiểm tra định dạng/SHA-256 và **Quét ổ đĩa có sẵn** (Copy hoặc Move cùng ổ có nhật ký).
+- **Chống trùng & Bảo vệ dữ liệu:** Kiểm tra SHA-256 (2 tầng cho video lớn), phát hiện ảnh tương tự (`dHash`), xử lý hàng loạt, khóa chỉ đọc (`Read-Only`), `Locked Folder`, **Kiểm tra toàn vẹn (Bit-rot Check)** và **Sao lưu toàn bộ kho** (hoặc theo khoảng tháng/năm/ngày tùy chỉnh) ra thư mục chuẩn để khôi phục sang máy/ổ khác.
+- **AI Local & Bản đồ:** Nhận diện **Người** (SCRFD + MobileFaceNet), **Thú cưng** (YOLOv8n), **Tài liệu & OCR Việt–Anh** (Tesseract 5 + FTS5), **Tìm kiếm ngữ nghĩa Việt–Anh** (SigLIP 2 int8), **Địa điểm offline** (GeoNames v2) kèm **Bản đồ OpenStreetMap** (tự lưu cache cục bộ), **Mini-Map trong bảng Info** và nút mở **Google Maps**.
+- **Tự cập nhật:** Khi có mạng, app tự kiểm tra bản phát hành mới trên **GitHub Releases** và hiện nút **`↑ vX.Y.Z`** cạnh tên `LocalVault` (tự bỏ qua im lặng khi offline).
 
 ---
 
@@ -61,7 +62,7 @@ Mở PowerShell tại thư mục gốc dự án:
 # 1. Build toàn bộ giải pháp
 dotnet build LocalVault.slnx
 
-# 2. Chạy bộ kiểm thử tự động (36/36 xUnit tests)
+# 2. Chạy bộ kiểm thử tự động (57/57 xUnit tests)
 dotnet test LocalVault.slnx --no-build
 
 # 3. Chạy trực tiếp bản Debug (chỉ định thư mục kho tùy ý)
@@ -72,12 +73,35 @@ dotnet run --project src\LocalVault.App\LocalVault.App.csproj -- --vault-root D:
 ```
 
 Sau bước 4, toàn bộ gói phát hành nằm trong `publish\release\`:
-- `publish\release\LocalVault.Setup.exe` — Trình cài đặt / cập nhật an toàn (không làm mất ảnh & tự sao lưu DB).
+- `publish\release\LocalVault.Setup.exe` — Trình cài đặt / cập nhật an toàn (tự nhận kho đã sao lưu để khôi phục phần mềm mà không ghi đè dữ liệu).
 - `publish\release\payload\` — Thư mục chạy trực tiếp gồm `LocalVault.exe`, `app/`, và `models/`.
+- `publish\release\LocalVault-v<version>-update.zip` — Gói cập nhật nhẹ (gồm `app/` + `LocalVault.exe`) dùng để đăng lên **GitHub Releases**.
 
 ---
 
-## 4. Cấu trúc dự án
+## 4. Cách phát hành & cập nhật phiên bản mới
+
+Chỉ `git push` code thì app **không** báo cập nhật — app kiểm tra phiên bản qua **GitHub Releases** (`khoaab112/LocalVault`, yêu cầu repo ở chế độ **Public**).
+
+1. **Tăng phiên bản** trong [Directory.Build.props](Directory.Build.props) (ví dụ `0.5.0` → `0.6.0`).
+2. **Đóng gói phát hành:**
+   ```powershell
+   .\scripts\publish-portable.ps1
+   ```
+   Script sẽ tự tạo file `publish\release\LocalVault-v0.6.0-update.zip` (kèm FFmpeg/ffprobe, tự dò cả `PATH` lẫn WinGet).
+3. **Tạo Release mới trên GitHub:**
+   - Vào **Releases → Draft a new release**.
+   - **Tag:** `v0.6.0` (đúng định dạng `vX.Y.Z`).
+   - Đính kèm file **`LocalVault-v0.6.0-update.zip`**, viết ngắn gọn ghi chú thay đổi rồi bấm **Publish release**.
+4. **Phía người dùng:**
+   - Mở app (khi có mạng) hoặc vào **Cài đặt → Kiểm tra cập nhật** → nút xanh **`↑ v0.6.0`** sẽ hiện ngay cạnh tên `LocalVault`.
+   - Bấm vào để tải, kiểm tra `SHA-256`, tự sao lưu `vault.db`, thay thư mục `app/` an toàn và tự mở lại app (giữ nguyên 100% ảnh, video và dữ liệu).
+
+*(Nếu muốn cập nhật trực tiếp bằng ổ đĩa/USB không cần mạng, chỉ cần chạy `LocalVault.Setup.exe` mới và chọn thư mục kho hiện tại.)*
+
+---
+
+## 5. Cấu trúc dự án
 
 ```text
 LocalVault/

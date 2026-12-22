@@ -4,6 +4,7 @@ using LocalVault.Core.Data;
 using LocalVault.Core.Import;
 using LocalVault.Core.Media;
 using LocalVault.Core.Models;
+using LocalVault.Core.Updates;
 
 namespace LocalVault.Core;
 
@@ -27,6 +28,9 @@ public sealed class VaultSession : IDisposable
     public TakeoutInboxWatcherService TakeoutInboxWatcher { get; }
     public DuplicateManagerService DuplicateManager { get; }
     public VaultIntegrityService IntegrityService { get; }
+    public VaultBackupService BackupService { get; }
+    public VaultRestoreService RestoreService { get; }
+    public AppUpdateService UpdateService { get; }
     public TrashCleanupService TrashCleanup { get; }
     public LocalAiScanService AiScanner { get; }
     public DocumentOcrService DocumentScanner { get; }
@@ -58,6 +62,9 @@ public sealed class VaultSession : IDisposable
         TakeoutInboxWatcher = new TakeoutInboxWatcherService(Paths, Config, ImportQueue, Repository);
         DuplicateManager = new DuplicateManagerService(Paths, Repository, Thumbnails);
         IntegrityService = new VaultIntegrityService(Paths, Repository);
+        BackupService = new VaultBackupService(Paths, Repository);
+        RestoreService = new VaultRestoreService(Paths, ConnectionFactory, Repository);
+        UpdateService = new AppUpdateService(Paths, Config);
         TrashCleanup = new TrashCleanupService(Paths, Repository);
         AiScanner = new LocalAiScanService(Paths, Repository);
         DocumentScanner = new DocumentOcrService(Paths, Repository);
@@ -208,26 +215,6 @@ public sealed class VaultSession : IDisposable
             catch { }
         }
         return total;
-    }
-
-    public string CreateManualBackup()
-    {
-        string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
-        string dest = Path.Combine(Paths.BackupsDirectory, $"manual_backup_{stamp}.db");
-        Repository.BackupDatabaseTo(dest);
-        return dest;
-    }
-
-    public string ExportBackupToFolder(string targetFolder)
-    {
-        if (string.IsNullOrWhiteSpace(targetFolder))
-            throw new ArgumentException("Thư mục đích không được để trống.", nameof(targetFolder));
-
-        Directory.CreateDirectory(targetFolder);
-        string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
-        string dest = Path.Combine(targetFolder, $"LocalVault_backup_{stamp}.db");
-        Repository.BackupDatabaseTo(dest);
-        return dest;
     }
 
     /// <summary>
