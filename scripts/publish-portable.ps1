@@ -5,7 +5,13 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $FullOut = Join-Path $RepoRoot $OutputDir
-$PayloadDir = Join-Path $FullOut "payload"
+
+[xml]$propsXml = Get-Content (Join-Path $RepoRoot "Directory.Build.props")
+$appVersion = $propsXml.Project.PropertyGroup.Version
+if ([string]::IsNullOrWhiteSpace($appVersion)) { $appVersion = "0.1.0" }
+
+$InstallerDir = Join-Path $FullOut "LocalVault-Setup-v$appVersion"
+$PayloadDir = Join-Path $InstallerDir "payload"
 $PayloadAppDir = Join-Path $PayloadDir "app"
 
 Write-Output "=== [1/4] Cleaning output: $FullOut ==="
@@ -29,9 +35,6 @@ foreach ($unusedArch in @("win-x86", "win-arm64")) {
 }
 
 Write-Output "=== [2b/4] Writing app version.json & bundling FFmpeg/ffprobe ==="
-[xml]$propsXml = Get-Content (Join-Path $RepoRoot "Directory.Build.props")
-$appVersion = $propsXml.Project.PropertyGroup.Version
-if ([string]::IsNullOrWhiteSpace($appVersion)) { $appVersion = "0.1.0" }
 $verJson = @{ version = $appVersion; builtAtUtc = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json
 Set-Content -Path (Join-Path $PayloadAppDir "version.json") -Value $verJson -Encoding UTF8
 Write-Output "Wrote version.json (v$appVersion)"
@@ -80,12 +83,19 @@ if (Test-Path $appIcon) {
 }
 if ($LASTEXITCODE -ne 0) { throw "Launcher compilation failed." }
 
-Write-Output "=== [4/4] Publishing LocalVault.Setup (self-contained win-x64) ==="
+Write-Output "=== [4/4] Publishing LocalVault.Setup (single-file self-contained win-x64) ==="
 dotnet publish (Join-Path $RepoRoot "src\LocalVault.Setup\LocalVault.Setup.csproj") `
     -c Release -r win-x64 --self-contained true `
-    -p:PublishSingleFile=false `
-    -o $FullOut
+    -p:PublishSingleFile=true `
+    -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:EnableCompressionInSingleFile=true `
+    -p:DebugType=None `
+    -p:DebugSymbols=false `
+    -o $InstallerDir
 if ($LASTEXITCODE -ne 0) { throw "Publish LocalVault.Setup failed." }
+
+# Dọn sạch mọi file .pdb / .lib thừa trong thư mục bộ cài (chỉ còn đúng LocalVault.Setup.exe + payload\)
+Get-ChildItem -Path $InstallerDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in ".pdb", ".lib" } | Remove-Item -Force -ErrorAction SilentlyContinue
 
 Write-Output "=== [4b/4] Creating lightweight GitHub Release update zip ==="
 $UpdateZipName = "LocalVault-v$appVersion-update.zip"
@@ -100,6 +110,7 @@ Compress-Archive -Path (Join-Path $UpdateStageDir "*") -DestinationPath $UpdateZ
 Remove-Item -Recurse -Force $UpdateStageDir
 
 Write-Output "=== DONE ==="
-Write-Output "Setup Deployer : $(Join-Path $FullOut 'LocalVault.Setup.exe')"
+Write-Output "Installer Folder: $InstallerDir"
+Write-Output "Setup Deployer  : $(Join-Path $InstallerDir 'LocalVault.Setup.exe')"
 Write-Output "Portable Payload: $PayloadDir"
-Write-Output "Update Package : $UpdateZipPath"
+Write-Output "Update Package  : $UpdateZipPath"

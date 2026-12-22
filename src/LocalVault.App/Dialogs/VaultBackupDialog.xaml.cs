@@ -21,7 +21,6 @@ public partial class VaultBackupDialog : Window
     private CancellationTokenSource? _backupCts;
     private bool _isBackingUp;
     private bool _boundsInitialized;
-    private BackupOutputFormat _outputFormat = BackupOutputFormat.Folder;
     private string? _targetFolder;
 
     public VaultBackupDialog(VaultSession session)
@@ -56,17 +55,15 @@ public partial class VaultBackupDialog : Window
         LblPreviewLive.Text = Strings.T("Ảnh động (Live)", "Live Photos");
 
         TargetSectionLabel.Text = Strings.T(
-            "3. Định dạng & thư mục lưu đích",
-            "3. Output format & destination");
-        BtnFormatFolder.Content = Strings.T("Thư mục", "Folder");
-        BtnFormatZip.Content = Strings.T("Tệp .zip", ".zip file");
+            "3. Thư mục lưu tệp sao lưu (.zip)",
+            "3. Destination folder for backup (.zip)");
         TxtTargetFolder.PlaceholderText = Strings.T(
             "Chọn thư mục trên ổ đĩa dự phòng...",
             "Select a folder on a backup drive...");
         BtnBrowseTarget.Content = Strings.T("Chọn thư mục...", "Browse...");
         RestoreHintText.Text = Strings.T(
-            "Sau này mở bộ cài LocalVault trỏ vào thư mục này sẽ tự nhận lại đủ dữ liệu.",
-            "Later, installing LocalVault into this folder automatically restores all data.");
+            "Tệp .zip dùng để khôi phục trực tiếp trong LocalVault (hoặc giải nén khi cài mới).",
+            "Restore this .zip directly inside LocalVault (or extract it for a fresh setup).");
         BtnCancel.Content = Strings.T("Hủy", "Cancel");
         BtnStartBackup.Content = Strings.T("Bắt đầu sao lưu", "Start backup");
     }
@@ -213,34 +210,10 @@ public partial class VaultBackupDialog : Window
         return new VaultBackupRequest(BackupScopeMode.FullVault);
     }
 
-    private void OnOutputFormatClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement fe || fe.Tag is not string tag)
-            return;
-
-        _outputFormat = string.Equals(tag, "zip", StringComparison.OrdinalIgnoreCase)
-            ? BackupOutputFormat.Zip
-            : BackupOutputFormat.Folder;
-
-        bool isZip = _outputFormat == BackupOutputFormat.Zip;
-        BtnFormatFolder.Appearance = isZip ? Wpf.Ui.Controls.ControlAppearance.Transparent : Wpf.Ui.Controls.ControlAppearance.Primary;
-        BtnFormatZip.Appearance = isZip ? Wpf.Ui.Controls.ControlAppearance.Primary : Wpf.Ui.Controls.ControlAppearance.Transparent;
-        RestoreHintText.Text = isZip
-            ? Strings.T(
-                "Tệp .zip chứa đúng các thư mục chuẩn — giải nén rồi mở bộ cài LocalVault là nhận đủ dữ liệu.",
-                "The .zip keeps the exact folder structure — extract it and run LocalVault Setup to restore.")
-            : Strings.T(
-                "Sau này mở bộ cài LocalVault trỏ vào thư mục này sẽ tự nhận lại đủ dữ liệu.",
-                "Later, installing LocalVault into this folder automatically restores all data.");
-
-        RefreshPreviewAsync();
-    }
-
     private void RefreshPreviewAsync()
     {
         int ver = Interlocked.Increment(ref _previewVersion);
         var req = BuildCurrentRequest();
-        var fmt = _outputFormat;
         string? targetFolder = _targetFolder;
 
         PreviewTotalCountText.Text = Strings.T("Đang tính toán...", "Calculating...");
@@ -250,7 +223,7 @@ public partial class VaultBackupDialog : Window
         {
             var preview = _session.BackupService.BuildPreview(req);
             BackupDestinationCheck? destCheck = !string.IsNullOrWhiteSpace(targetFolder)
-                ? _session.BackupService.CheckDestination(preview, targetFolder, fmt)
+                ? _session.BackupService.CheckDestination(preview, targetFolder, BackupOutputFormat.Zip)
                 : null;
             return (preview, destCheck);
         }).ContinueWith(t =>
@@ -290,13 +263,9 @@ public partial class VaultBackupDialog : Window
             : $"{preview.StartLocal:dd/MM/yyyy} → {preview.EndLocal:dd/MM/yyyy}";
 
         PreviewTotalSizeText.Text = VaultBackupService.FormatSize(preview.TotalBytes);
-        PreviewTotalCountText.Text = _outputFormat == BackupOutputFormat.Zip
-            ? Strings.T(
-                $"{preview.TotalMediaCount:N0} mục media • đóng gói thành 1 tệp .zip tiện mang đi",
-                $"{preview.TotalMediaCount:N0} media items • packaged into 1 .zip archive")
-            : Strings.T(
-                $"{preview.TotalMediaCount:N0} mục media • xuất thư mục chuẩn, mở trực tiếp được",
-                $"{preview.TotalMediaCount:N0} media items • standard folder layout");
+        PreviewTotalCountText.Text = Strings.T(
+            $"{preview.TotalMediaCount:N0} mục media • đóng gói thành 1 tệp .zip tiện lưu trữ & khôi phục",
+            $"{preview.TotalMediaCount:N0} media items • packaged into 1 .zip archive");
 
         ValPreviewPhotoCount.Text = Strings.T($"{preview.PhotoCount:N0} ảnh", $"{preview.PhotoCount:N0} photos");
         ValPreviewPhotoSize.Text = VaultBackupService.FormatSize(preview.PhotoBytes);
@@ -371,8 +340,8 @@ public partial class VaultBackupDialog : Window
         var dlg = new OpenFolderDialog
         {
             Title = Strings.T(
-                "Chọn thư mục lưu bản sao lưu toàn bộ kho LocalVault",
-                "Choose destination folder for full LocalVault backup")
+                "Chọn thư mục lưu tệp sao lưu LocalVault (.zip)",
+                "Choose destination folder for LocalVault backup (.zip)")
         };
 
         if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
@@ -412,7 +381,7 @@ public partial class VaultBackupDialog : Window
             var result = await _session.BackupService.ExecuteBackupAsync(
                 _currentPreview,
                 _targetFolder,
-                _outputFormat,
+                BackupOutputFormat.Zip,
                 progress,
                 _backupCts.Token);
 
@@ -423,27 +392,23 @@ public partial class VaultBackupDialog : Window
                     title: Strings.T("Sao lưu kho", "Vault Backup"),
                     headline: Strings.T("Đã dừng sao lưu theo yêu cầu", "Backup cancelled"),
                     subtitle: Strings.T(
-                        $"Đã chép {result.FilesCopied:N0} tệp mới ({VaultBackupService.FormatSize(result.BytesCopied)}). Lần sau chọn lại thư mục này sẽ chép tiếp phần còn thiếu.",
-                        $"Copied {result.FilesCopied:N0} new file(s) ({VaultBackupService.FormatSize(result.BytesCopied)}). Running again into the same folder resumes remaining files."),
+                        "Tệp .zip tạm đã được dọn sạch, không để lại dữ liệu dở dang trên ổ đích.",
+                        "Temporary .zip file has been cleaned up with no partial files left behind."),
                     kind: ModernDialogKind.Info);
             }
             else
             {
-                string outputPathDisplay = result.OutputFormat == BackupOutputFormat.Zip && !string.IsNullOrWhiteSpace(result.OutputZipPath)
+                string outputPathDisplay = !string.IsNullOrWhiteSpace(result.OutputZipPath)
                     ? result.OutputZipPath
                     : result.TargetFolder;
-                string skipSummary = result.OutputFormat == BackupOutputFormat.Zip
-                    ? Strings.T(
-                        $"Đã đóng gói {result.FilesCopied:N0} tệp vào tệp .zip ({VaultBackupService.FormatSize(result.TotalBackupBytes)}).",
-                        $"Packaged {result.FilesCopied:N0} file(s) into .zip ({VaultBackupService.FormatSize(result.TotalBackupBytes)}).")
-                    : Strings.T(
-                        $"Đã chép mới {result.FilesCopied:N0} tệp ({VaultBackupService.FormatSize(result.BytesCopied)}), bỏ qua {result.FilesSkippedUpToDate:N0} tệp đã có sẵn.",
-                        $"Copied {result.FilesCopied:N0} new file(s) ({VaultBackupService.FormatSize(result.BytesCopied)}), skipped {result.FilesSkippedUpToDate:N0} already synced.");
+                string zipSummary = Strings.T(
+                    $"Đã đóng gói {result.FilesCopied:N0} tệp vào tệp .zip ({VaultBackupService.FormatSize(result.TotalBackupBytes)}).",
+                    $"Packaged {result.FilesCopied:N0} file(s) into .zip ({VaultBackupService.FormatSize(result.TotalBackupBytes)}).");
 
                 var bullets = new List<ModernDialogBullet>
                 {
                     new(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), outputPathDisplay),
-                    new(SymbolRegular.CheckmarkCircle20, Color.FromRgb(21, 128, 61), skipSummary)
+                    new(SymbolRegular.CheckmarkCircle20, Color.FromRgb(21, 128, 61), zipSummary)
                 };
 
                 if (result.MissingSourceFiles > 0)
@@ -454,10 +419,11 @@ public partial class VaultBackupDialog : Window
                             $"{result.MissingSourceFiles:N0} source file(s) were missing in the vault.")));
                 }
 
-                bullets.Add(new(SymbolRegular.Info20, Color.FromRgb(100, 116, 139),
-                    Strings.T(
-                        $"Hoàn tất trong {result.Duration:mm\\:ss}. Cài LocalVault trỏ vào thư mục này là nhận đủ dữ liệu.",
-                        $"Finished in {result.Duration:mm\\:ss}. Point LocalVault Setup to this folder to restore everything.")));
+                string finishHint = Strings.T(
+                    $"Hoàn tất trong {result.Duration:mm\\:ss}. Dùng tính năng Khôi phục trong LocalVault để nạp lại trực tiếp tệp .zip này.",
+                    $"Finished in {result.Duration:mm\\:ss}. Use Restore inside LocalVault to import this .zip directly.");
+
+                bullets.Add(new(SymbolRegular.Info20, Color.FromRgb(100, 116, 139), finishHint));
 
                 ModernMessageDialog.ShowInfo(
                     owner: this,
@@ -511,8 +477,6 @@ public partial class VaultBackupDialog : Window
         TxtYearsCount.IsEnabled = enabled && RbRecentYears.IsChecked == true;
         CustomRangePicker.IsEnabled = enabled && RbCustomRange.IsChecked == true;
         BtnBrowseTarget.IsEnabled = enabled;
-        BtnFormatFolder.IsEnabled = enabled;
-        BtnFormatZip.IsEnabled = enabled;
         BtnStartBackup.IsEnabled = enabled;
         BtnHeaderClose.IsEnabled = enabled;
     }

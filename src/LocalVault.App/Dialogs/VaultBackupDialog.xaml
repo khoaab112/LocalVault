@@ -201,25 +201,9 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Step 3: Output Format (Folder / ZIP) + Target Folder -->
-                <DockPanel Margin="0,16,0,8">
-                    <Border DockPanel.Dock="Right" CornerRadius="8" Padding="2"
-                            Background="{DynamicResource CardBackgroundFillColorSecondaryBrush}"
-                            BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
-                        <StackPanel Orientation="Horizontal">
-                            <ui:Button x:Name="BtnFormatFolder" Content="Thư mục"
-                                       Icon="{ui:SymbolIcon Folder20}" Appearance="Primary"
-                                       BorderThickness="0" CornerRadius="6" Padding="10,4" FontSize="12"
-                                       Click="OnOutputFormatClick" Tag="folder" />
-                            <ui:Button x:Name="BtnFormatZip" Content="Tệp .zip"
-                                       Icon="{ui:SymbolIcon Archive20}" Appearance="Transparent"
-                                       BorderThickness="0" CornerRadius="6" Padding="10,4" FontSize="12"
-                                       Margin="2,0,0,0" Click="OnOutputFormatClick" Tag="zip" />
-                        </StackPanel>
-                    </Border>
-                    <TextBlock x:Name="TargetSectionLabel" Text="3. Định dạng &amp; thư mục lưu đích"
-                               FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
-                </DockPanel>
+                <!-- Step 3: Target Folder for .zip backup -->
+                <TextBlock x:Name="TargetSectionLabel" Text="3. Thư mục lưu tệp sao lưu (.zip)"
+                           FontSize="13" FontWeight="SemiBold" Margin="0,16,0,8" />
 
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -261,7 +245,7 @@
                     BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="0,1,0,0">
                 <DockPanel>
                     <TextBlock x:Name="RestoreHintText" DockPanel.Dock="Left"
-                               Text="Cài app trỏ vào thư mục này sẽ tự nhận lại toàn bộ dữ liệu."
+                               Text="Tệp .zip dùng để khôi phục trực tiếp trong LocalVault (hoặc giải nén khi cài mới)."
                                FontSize="11.5" Opacity="0.68" VerticalAlignment="Center" Margin="0,0,12,0"
                                TextWrapping="Wrap" MaxWidth="340" />
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">

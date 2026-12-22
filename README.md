@@ -6,7 +6,7 @@
 
 - **Quản lý thư viện:** Dòng thời gian theo Năm/Quý (`media/YYYY/Q#/`), hỗ trợ `JPG/PNG/WebP/HEIC/AVIF/RAW`, video (`MP4/MOV/MKV...` phát qua LibVLC), **Live Photo** (Apple & Android) và mục **Kỷ niệm** (ảnh/video ngày này các năm trước).
 - **Nhập dữ liệu an toàn:** Kéo thả tệp/thư mục, nhập trực tiếp **Google Takeout (`.zip`)** dạng streaming (không cần giải nén), hỗ trợ `.rar`, tự động theo dõi `takeout_inbox/`, kiểm tra định dạng/SHA-256 và **Quét ổ đĩa có sẵn** (Copy hoặc Move cùng ổ có nhật ký).
-- **Chống trùng & Bảo vệ dữ liệu:** Kiểm tra SHA-256 (2 tầng cho video lớn), phát hiện ảnh tương tự (`dHash`), xử lý hàng loạt, khóa chỉ đọc (`Read-Only`), `Locked Folder`, **Kiểm tra toàn vẹn (Bit-rot Check)** và **Sao lưu toàn bộ kho** (hoặc theo khoảng tháng/năm/ngày tùy chỉnh) ra thư mục chuẩn để khôi phục sang máy/ổ khác.
+- **Chống trùng & Bảo vệ dữ liệu:** Kiểm tra SHA-256 (2 tầng cho video lớn), phát hiện ảnh tương tự (`dHash`), xử lý hàng loạt, khóa chỉ đọc (`Read-Only`), `Locked Folder`, **Kiểm tra toàn vẹn (Bit-rot Check)** và **Sao lưu & Khôi phục thông minh (`.zip`)** (toàn bộ kho hoặc theo khoảng tháng/năm/ngày tùy chỉnh; hỗ trợ gộp nhiều tệp `.zip` chống trùng SHA-256 và tự chữa lành tệp thiếu).
 - **AI Local & Bản đồ:** Nhận diện **Người** (SCRFD + MobileFaceNet), **Thú cưng** (YOLOv8n), **Tài liệu & OCR Việt–Anh** (Tesseract 5 + FTS5), **Tìm kiếm ngữ nghĩa Việt–Anh** (SigLIP 2 int8), **Địa điểm offline** (GeoNames v2) kèm **Bản đồ OpenStreetMap** (tự lưu cache cục bộ), **Mini-Map trong bảng Info** và nút mở **Google Maps**.
 - **Tự cập nhật:** Khi có mạng, app tự kiểm tra bản phát hành mới trên **GitHub Releases** và hiện nút **`↑ vX.Y.Z`** cạnh tên `LocalVault` (tự bỏ qua im lặng khi offline).
 
@@ -16,9 +16,10 @@
 
 - **Hệ điều hành:** Windows 10 / 11 (64-bit).
 - **Không cần cài thêm gì** (bản phát hành đã đóng gói sẵn `.NET 10`, `LibVLC`, `FFmpeg/ffprobe` và mô hình AI).
-- **Cách chạy:**
-  1. Chạy `LocalVault.Setup.exe` (trong `publish/release/`) để cài mới hoặc cập nhật ứng dụng lên ổ đĩa mong muốn (ví dụ `K:\LocalVault`).
-  2. Mở **`<Ổ_ĐĨA>\LocalVault\LocalVault.exe`** để sử dụng.
+- **Cách cài đặt & sử dụng:**
+  1. Giải nén gói phát hành **`LocalVault-Setup-vX.Y.Z`** *(giữ nguyên thư mục `payload/` nằm cùng cấp với `LocalVault.Setup.exe`)*.
+  2. Chạy **`LocalVault.Setup.exe`**, chọn ổ cứng hoặc thư mục muốn lưu kho (ví dụ `E:\LocalVault`) rồi bấm **Cài đặt** *(hoặc **Cập nhật** nếu đã cài trước đó — dữ liệu ảnh/video được giữ nguyên)*.
+  3. Mở **`<Ổ_ĐĨA>\LocalVault\LocalVault.exe`** để sử dụng *(có thể cắm ổ cứng sang máy Windows khác và mở chạy trực tiếp mà không cần cài lại)*.
 
 ---
 
@@ -73,8 +74,8 @@ dotnet run --project src\LocalVault.App\LocalVault.App.csproj -- --vault-root D:
 ```
 
 Sau bước 4, toàn bộ gói phát hành nằm trong `publish\release\`:
-- `publish\release\LocalVault.Setup.exe` — Trình cài đặt / cập nhật an toàn (tự nhận kho đã sao lưu để khôi phục phần mềm mà không ghi đè dữ liệu).
-- `publish\release\payload\` — Thư mục chạy trực tiếp gồm `LocalVault.exe`, `app/`, và `models/`.
+- `publish\release\LocalVault-Setup-v<version>\LocalVault.Setup.exe` — Trình cài đặt / cập nhật an toàn lên ổ đĩa.
+- `publish\release\LocalVault-Setup-v<version>\payload\` — Gói chạy độc lập gồm `LocalVault.exe`, `app/`, và `models/`.
 - `publish\release\LocalVault-v<version>-update.zip` — Gói cập nhật nhẹ (gồm `app/` + `LocalVault.exe`) dùng để đăng lên **GitHub Releases**.
 
 ---
