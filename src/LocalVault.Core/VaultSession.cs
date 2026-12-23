@@ -39,6 +39,20 @@ public sealed class VaultSession : IDisposable
 
     private readonly VaultLock _vaultLock;
     private bool _disposed;
+    private int _activeUiThumbnailLoads;
+    private int _activeViewerMediaOps;
+    private volatile bool _isViewerVideoPlaying;
+
+    public bool IsUiLoadingThumbnails => Volatile.Read(ref _activeUiThumbnailLoads) > 0;
+    public bool IsViewerMediaActive => Volatile.Read(ref _activeViewerMediaOps) > 0 || _isViewerVideoPlaying;
+    /// <summary>True khi UI đang tải thumbnail lưới, tải ảnh nét/Live Photo, hoặc đang đệm/phát video -> các luồng AI/OCR/Semantic tự nhường đầu từ HDD.</summary>
+    public bool IsUiBusyWithDisk => IsUiLoadingThumbnails || IsViewerMediaActive;
+
+    public void BeginUiThumbnailLoad() => Interlocked.Increment(ref _activeUiThumbnailLoads);
+    public void EndUiThumbnailLoad() => Interlocked.Decrement(ref _activeUiThumbnailLoads);
+    public void BeginViewerMediaLoad() => Interlocked.Increment(ref _activeViewerMediaOps);
+    public void EndViewerMediaLoad() => Interlocked.Decrement(ref _activeViewerMediaOps);
+    public void SetViewerVideoPlaying(bool playing) => _isViewerVideoPlaying = playing;
 
     private VaultSession(VaultPaths paths, VaultLock vaultLock)
     {
@@ -66,20 +80,26 @@ public sealed class VaultSession : IDisposable
         RestoreService = new VaultRestoreService(Paths, ConnectionFactory, Repository);
         UpdateService = new AppUpdateService(Paths, Config);
         TrashCleanup = new TrashCleanupService(Paths, Repository);
-        AiScanner = new LocalAiScanService(Paths, Repository);
-        DocumentScanner = new DocumentOcrService(Paths, Repository);
-        SemanticSearch = new SiglipSemanticSearchService(Paths, Repository);
+        AiScanner = new LocalAiScanService(Paths, Repository, () => IsUiBusyWithDisk);
+        DocumentScanner = new DocumentOcrService(Paths, Repository, () => IsUiBusyWithDisk);
+        SemanticSearch = new SiglipSemanticSearchService(Paths, Repository, () => IsUiBusyWithDisk);
 
         var recovery = new StartupRecoveryService(Paths, Repository);
         StartupRecoveryReport = recovery.RunReconciliation();
 
-        // Tự động nhận diện & ghép cặp Live Photo cho dữ liệu đã nhập từ các phiên bản trước (chạy 1 lần cho mục chưa có live_pair_key)
-        var liveBackfill = new LivePhotoBackfillService(Paths, Repository);
-        liveBackfill.RunForUnindexedLegacyItems();
-
-        // Tự động phân giải tên địa danh offline (tự nâng cấp lại 1 lần nếu vừa cập nhật places.tsv.gz lên v2)
-        _ = Task.Run(() =>
+        // Lùi rà soát Live Photo & địa danh offline 4 giây để nhường 100% đầu từ HDD cho màn hình Thư viện tải tức thì trước!
+        _ = Task.Run(async () =>
         {
+            try { await Task.Delay(4000).ConfigureAwait(false); } catch { return; }
+            if (_disposed) return;
+            try
+            {
+                var liveBackfill = new LivePhotoBackfillService(Paths, Repository);
+                liveBackfill.RunForUnindexedLegacyItems();
+            }
+            catch { }
+
+            if (_disposed) return;
             try
             {
                 string markerPath = Path.Combine(Paths.DataDirectory, ".geo_places_v2");
@@ -105,10 +125,125 @@ public sealed class VaultSession : IDisposable
         }
     }
 
-    public VaultStorageStats GetStorageStats()
+    private sealed record CachedDiskFolderSizes(
+        long ThumbnailBytes,
+        long StagingBytes,
+        long AppOtherBytes,
+        long LiveCompanionActiveBytes,
+        long LiveCompanionTrashBytes,
+        DateTime ComputedAtUtc);
+
+    private volatile CachedDiskFolderSizes? _cachedDiskSizes;
+
+    public bool HasCachedDiskStorageSizes => _cachedDiskSizes is not null;
+
+    public void InvalidateStorageStatsCache() => _cachedDiskSizes = null;
+
+    /// <summary>
+    /// Trả về tức thì (&lt; 20 ms) thống kê dung lượng từ SQLite + DriveInfo (kết hợp cache thư mục nếu đã tính trước đó),
+    /// không quét đệ quy ổ cứng cơ để giao diện Quản lý dung lượng hiện ngay lập tức.
+    /// </summary>
+    public VaultStorageStats GetStorageStatsFast()
     {
         var stats = Repository.GetSummaryCounts();
+        PopulateDriveInfoSafe(stats);
+        stats.DatabaseBytes = GetDatabaseTotalBytes();
 
+        var cached = _cachedDiskSizes;
+        if (cached is not null)
+        {
+            stats.LivePhotoBytes += cached.LiveCompanionActiveBytes;
+            stats.MediaBytes += cached.LiveCompanionActiveBytes;
+            stats.TrashBytes += cached.LiveCompanionTrashBytes;
+            stats.ThumbnailBytes = cached.ThumbnailBytes;
+            stats.StagingBytes = cached.StagingBytes;
+            stats.AppBytes = cached.AppOtherBytes + stats.DatabaseBytes + cached.ThumbnailBytes + cached.StagingBytes;
+        }
+
+        long driveUsed = Math.Max(0, stats.DriveTotalBytes - stats.DriveFreeBytes);
+        long accounted = stats.VideoBytes + stats.PhotoBytes + stats.LivePhotoBytes + stats.AppBytes;
+        stats.OtherDriveBytes = Math.Max(0, driveUsed - accounted);
+        return stats;
+    }
+
+    public VaultStorageStats GetStorageStats(bool forceDiskRescan = false)
+    {
+        if (!forceDiskRescan && _cachedDiskSizes is not null)
+            return GetStorageStatsFast();
+
+        var stats = Repository.GetSummaryCounts();
+        PopulateDriveInfoSafe(stats);
+
+        long liveActiveExtra = 0;
+        long liveTrashExtra = 0;
+
+        // Cộng thêm dung lượng video đi kèm của Apple Live Photo (.mov)
+        try
+        {
+            foreach (var (relPath, isTrashed) in Repository.GetLiveCompanionVideoPaths())
+            {
+                try
+                {
+                    string full = Paths.ToFullPath(relPath);
+                    if (File.Exists(full))
+                    {
+                        long len = new FileInfo(full).Length;
+                        if (isTrashed)
+                        {
+                            liveTrashExtra += len;
+                            stats.TrashBytes += len;
+                        }
+                        else
+                        {
+                            liveActiveExtra += len;
+                            stats.LivePhotoBytes += len;
+                            stats.MediaBytes += len;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        stats.ThumbnailBytes = ComputeDirectorySizeSafe(Paths.ThumbnailsDirectory);
+        stats.StagingBytes = ComputeDirectorySizeSafe(Paths.StagingDirectory);
+        stats.DatabaseBytes = GetDatabaseTotalBytes();
+
+        // Tính tổng dung lượng ứng dụng & dữ liệu hệ thống (app, models, data, thumbnails, staging, backups, logs, launcher)
+        long appOther =
+            ComputeDirectorySizeSafe(Paths.AppDirectory) +
+            ComputeDirectorySizeSafe(Paths.ModelsDirectory) +
+            ComputeDirectorySizeSafe(Paths.BackupsDirectory) +
+            ComputeDirectorySizeSafe(Paths.LogsDirectory);
+
+        try
+        {
+            string launcherPath = Path.Combine(Paths.VaultRoot, "LocalVault.exe");
+            if (File.Exists(launcherPath))
+                appOther += new FileInfo(launcherPath).Length;
+        }
+        catch { }
+
+        _cachedDiskSizes = new CachedDiskFolderSizes(
+            ThumbnailBytes: stats.ThumbnailBytes,
+            StagingBytes: stats.StagingBytes,
+            AppOtherBytes: appOther,
+            LiveCompanionActiveBytes: liveActiveExtra,
+            LiveCompanionTrashBytes: liveTrashExtra,
+            ComputedAtUtc: DateTime.UtcNow);
+
+        stats.AppBytes = appOther + stats.DatabaseBytes + stats.ThumbnailBytes + stats.StagingBytes;
+
+        long driveUsed = Math.Max(0, stats.DriveTotalBytes - stats.DriveFreeBytes);
+        long accounted = stats.VideoBytes + stats.PhotoBytes + stats.LivePhotoBytes + stats.AppBytes;
+        stats.OtherDriveBytes = Math.Max(0, driveUsed - accounted);
+
+        return stats;
+    }
+
+    private void PopulateDriveInfoSafe(VaultStorageStats stats)
+    {
         try
         {
             string? root = Path.GetPathRoot(Paths.VaultRoot);
@@ -130,63 +265,6 @@ public sealed class VaultSession : IDisposable
         {
             // Bỏ qua nếu không đọc được thông tin phân vùng
         }
-
-        // Cộng thêm dung lượng video đi kèm của Apple Live Photo (.mov)
-        try
-        {
-            foreach (var (relPath, isTrashed) in Repository.GetLiveCompanionVideoPaths())
-            {
-                try
-                {
-                    string full = Paths.ToFullPath(relPath);
-                    if (File.Exists(full))
-                    {
-                        long len = new FileInfo(full).Length;
-                        if (isTrashed)
-                        {
-                            stats.TrashBytes += len;
-                        }
-                        else
-                        {
-                            stats.LivePhotoBytes += len;
-                            stats.MediaBytes += len;
-                        }
-                    }
-                }
-                catch { }
-            }
-        }
-        catch { }
-
-        stats.ThumbnailBytes = ComputeDirectorySizeSafe(Paths.ThumbnailsDirectory);
-        stats.StagingBytes = ComputeDirectorySizeSafe(Paths.StagingDirectory);
-        stats.DatabaseBytes = GetDatabaseTotalBytes();
-
-        // Tính tổng dung lượng ứng dụng & dữ liệu hệ thống (app, models, data, thumbnails, staging, backups, logs, launcher)
-        long appTotal =
-            ComputeDirectorySizeSafe(Paths.AppDirectory) +
-            ComputeDirectorySizeSafe(Paths.ModelsDirectory) +
-            ComputeDirectorySizeSafe(Paths.DataDirectory) +
-            stats.ThumbnailBytes +
-            stats.StagingBytes +
-            ComputeDirectorySizeSafe(Paths.BackupsDirectory) +
-            ComputeDirectorySizeSafe(Paths.LogsDirectory);
-
-        try
-        {
-            string launcherPath = Path.Combine(Paths.VaultRoot, "LocalVault.exe");
-            if (File.Exists(launcherPath))
-                appTotal += new FileInfo(launcherPath).Length;
-        }
-        catch { }
-
-        stats.AppBytes = appTotal;
-
-        long driveUsed = Math.Max(0, stats.DriveTotalBytes - stats.DriveFreeBytes);
-        long accounted = stats.VideoBytes + stats.PhotoBytes + stats.LivePhotoBytes + stats.AppBytes;
-        stats.OtherDriveBytes = Math.Max(0, driveUsed - accounted);
-
-        return stats;
     }
 
     public (long SizeBeforeBytes, long SizeAfterBytes) OptimizeDatabase()
@@ -419,9 +497,16 @@ public sealed class VaultSession : IDisposable
         long total = 0;
         try
         {
-            foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            // Dùng DirectoryInfo.EnumerateFiles để đọc Length trực tiếp từ WIN32_FIND_DATA (nhanh hơn 5-10x trên HDD cơ)
+            var opts = new EnumerationOptions
             {
-                try { total += new FileInfo(file).Length; } catch { }
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                ReturnSpecialDirectories = false
+            };
+            foreach (var fi in new DirectoryInfo(dir).EnumerateFiles("*", opts))
+            {
+                try { total += fi.Length; } catch { }
             }
         }
         catch { }

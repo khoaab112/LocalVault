@@ -67,10 +67,13 @@ public sealed class LocalAiScanService : IDisposable
         }
     }
 
-    public LocalAiScanService(VaultPaths paths, VaultRepository repo)
+    private readonly Func<bool>? _shouldYieldForUi;
+
+    public LocalAiScanService(VaultPaths paths, VaultRepository repo, Func<bool>? shouldYieldForUi = null)
     {
         _paths = paths;
         _repo = repo;
+        _shouldYieldForUi = shouldYieldForUi;
     }
 
     public bool TryStartScan(bool scanFaces = true, bool scanPets = true, bool rescanAll = false)
@@ -130,6 +133,8 @@ public sealed class LocalAiScanService : IDisposable
                     for (int i = 0; i < pendingPets.Count; i++)
                     {
                         ct.ThrowIfCancellationRequested();
+                        while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
+                            await Task.Delay(120, ct).ConfigureAwait(false);
                         var item = pendingPets[i];
 
                         Publish(new AiScanProgress
@@ -194,6 +199,8 @@ public sealed class LocalAiScanService : IDisposable
                     for (int i = 0; i < pendingFaces.Count; i++)
                     {
                         ct.ThrowIfCancellationRequested();
+                        while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
+                            await Task.Delay(120, ct).ConfigureAwait(false);
                         var item = pendingFaces[i];
 
                         Publish(new AiScanProgress

@@ -1,5 +1,9 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using LibVLCSharp.Shared;
 using LocalVault.App.Localization;
 using LocalVault.Core;
@@ -12,9 +16,12 @@ public partial class App : Application
 {
     public VaultSession? Session { get; private set; }
 
-    protected override void OnStartup(StartupEventArgs e)
+    protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // Giữ app sống khi đóng Splash Screen trước khi mở MainWindow
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
         DispatcherUnhandledException += (_, args) =>
         {
@@ -36,19 +43,21 @@ public partial class App : Application
             args.Handled = true;
         };
 
-        try
+        string vaultRoot = VaultPaths.ResolveVaultRoot(e.Args, AppContext.BaseDirectory);
+
+        // Hiện ngay Splash Screen (<150ms) để người dùng biết app đang khởi động trên ổ HDD lớn
+        var splash = CreateSplashWindow(vaultRoot);
+        splash.Show();
+
+        // Nạp LibVLC ở luồng nền thay vì chặn hiển thị cửa sổ chính
+        _ = Task.Run(() =>
         {
-            LibVLCSharp.Shared.Core.Initialize();
-        }
-        catch
-        {
-            // Cho phép app vẫn chạy mượt phần ảnh nếu máy đích thiếu thư viện video tạm thời
-        }
+            try { LibVLCSharp.Shared.Core.Initialize(); } catch { }
+        });
 
         try
         {
-            string vaultRoot = VaultPaths.ResolveVaultRoot(e.Args, AppContext.BaseDirectory);
-            Session = VaultSession.Open(vaultRoot);
+            Session = await Task.Run(() => VaultSession.Open(vaultRoot));
 
             Strings.CurrentLanguage = Session.Config.Language;
             var theme = string.Equals(Session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase)
@@ -58,10 +67,13 @@ public partial class App : Application
 
             var mainWindow = new MainWindow(Session);
             MainWindow = mainWindow;
+            ShutdownMode = ShutdownMode.OnMainWindowClose;
             mainWindow.Show();
+            splash.Close();
         }
         catch (Exception ex)
         {
+            try { splash.Close(); } catch { }
             MessageBox.Show(
                 $"Không thể khởi động kho LocalVault:\n\n{ex.Message}",
                 "LocalVault",
@@ -69,6 +81,90 @@ public partial class App : Application
                 MessageBoxImage.Error);
             Shutdown(1);
         }
+    }
+
+    private static Window CreateSplashWindow(string vaultRoot)
+    {
+        var border = new Border
+        {
+            CornerRadius = new CornerRadius(14),
+            Background = new SolidColorBrush(Color.FromRgb(24, 24, 28)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(56, 56, 64)),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(26, 22, 26, 22),
+            Margin = new Thickness(12),
+            Effect = new DropShadowEffect
+            {
+                BlurRadius = 22,
+                ShadowDepth = 4,
+                Opacity = 0.45,
+                Color = Colors.Black
+            }
+        };
+
+        var rootStack = new StackPanel { Orientation = Orientation.Vertical };
+
+        var headerRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        try
+        {
+            var logo = new Image
+            {
+                Source = new BitmapImage(new Uri("pack://application:,,,/Assets/logo.png", UriKind.Absolute)),
+                Width = 36,
+                Height = 36,
+                Margin = new Thickness(0, 0, 12, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            headerRow.Children.Add(logo);
+        }
+        catch { }
+
+        var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = "LocalVault",
+            FontSize = 18,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Brushes.White
+        });
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = $"Đang mở kho {vaultRoot}...",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromRgb(176, 184, 196)),
+            Margin = new Thickness(0, 2, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxWidth = 270
+        });
+        headerRow.Children.Add(titleStack);
+        rootStack.Children.Add(headerRow);
+
+        rootStack.Children.Add(new ProgressBar
+        {
+            IsIndeterminate = true,
+            Height = 4,
+            Margin = new Thickness(0, 18, 0, 0),
+            Foreground = new SolidColorBrush(Color.FromRgb(56, 189, 248)),
+            Background = new SolidColorBrush(Color.FromRgb(45, 45, 54)),
+            BorderThickness = new Thickness(0)
+        });
+
+        border.Child = rootStack;
+
+        return new Window
+        {
+            Title = "LocalVault",
+            WindowStyle = WindowStyle.None,
+            AllowsTransparency = true,
+            Background = Brushes.Transparent,
+            ResizeMode = ResizeMode.NoResize,
+            ShowInTaskbar = true,
+            Topmost = false,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            MinWidth = 370,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen,
+            Content = border
+        };
     }
 
     protected override void OnExit(ExitEventArgs e)

@@ -500,18 +500,67 @@ public sealed class PocVerificationTests : IDisposable
     {
         string srcDir = Path.Combine(_testRoot, "live_src");
         string vaultDir = Path.Combine(_testRoot, "LiveVault");
-        CreateSampleImage(Path.Combine(srcDir, "MVIMG_20261215_090000.jpg"), MagickColors.MediumPurple, MagickFormat.Jpeg, 90, 160);
+        string mvimgPath = Path.Combine(srcDir, "MVIMG_20261215_090000.jpg");
+        CreateSampleImage(mvimgPath, MagickColors.MediumPurple, MagickFormat.Jpeg, 90, 160);
+        // Nhúng một box MP4 "ftypisom" hợp lệ vào cuối JPEG để giả lập đúng Motion Photo thật (>1 KiB)
+        byte[] fakeMp4Box = new byte[1024];
+        fakeMp4Box[3] = 24;
+        System.Text.Encoding.ASCII.GetBytes("ftypisom").CopyTo(fakeMp4Box, 4);
+        using (var fs = new FileStream(mvimgPath, FileMode.Append, FileAccess.Write))
+            fs.Write(fakeMp4Box, 0, fakeMp4Box.Length);
+
+        // Ảnh tĩnh mang tên MVIMG_ nhưng KHÔNG có MP4 nhúng -> phải là ảnh tĩnh, không gắn nhầm Live Photo!
+        CreateSampleImage(Path.Combine(srcDir, "MVIMG_20261215_090001_static.jpg"), MagickColors.Coral, MagickFormat.Jpeg, 100, 100);
         CreateSampleImage(Path.Combine(srcDir, "Normal_Landscape.jpg"), MagickColors.SteelBlue, MagickFormat.Jpeg, 160, 90);
 
         using var session = VaultSession.Open(vaultDir);
         var report = await session.ImportService.ImportFolderAsync(srcDir);
-        Assert.Equal(2, report.ImportedCount);
+        Assert.Equal(3, report.ImportedCount);
 
         var liveOnly = session.Repository.QueryMedia(kindFilter: MediaKind.LivePhoto);
         Assert.Single(liveOnly);
         Assert.Equal("MVIMG_20261215_090000.jpg", liveOnly[0].OriginalFileName);
         Assert.Equal(90, liveOnly[0].Width);
         Assert.Equal(160, liveOnly[0].Height);
+    }
+
+    [Fact]
+    public async Task AuditFixes_AcceptsUltraHdrJpeg_WebpWithPngExt_AndParsesFilenameDate()
+    {
+        string srcDir = Path.Combine(_testRoot, "audit_fixes_src");
+        string vaultDir = Path.Combine(_testRoot, "AuditFixesVault");
+        Directory.CreateDirectory(srcDir);
+
+        // 1. JPEG hợp lệ có thêm > 64 KiB dữ liệu sau EOI (UltraHDR / Gainmap)
+        string ultraHdrJpg = Path.Combine(srcDir, "IMG_20250705_092634.jpg");
+        CreateSampleImage(ultraHdrJpg, MagickColors.ForestGreen, MagickFormat.Jpeg, 120, 160);
+        using (var fs = new FileStream(ultraHdrJpg, FileMode.Append, FileAccess.Write))
+            fs.Write(new byte[100_000], 0, 100_000);
+
+        // 2. Ảnh WebP nhưng mang đuôi .png
+        string webpAsPng = Path.Combine(srcDir, "2025-10-06-163647439.png");
+        CreateSampleImage(webpAsPng, MagickColors.Gold, MagickFormat.WebP, 110, 110);
+
+        using var session = VaultSession.Open(vaultDir);
+        var report = await session.ImportService.ImportFolderAsync(srcDir);
+        Assert.Equal(2, report.ImportedCount);
+        Assert.Equal(0, report.FailedCount);
+
+        // 3. Kiểm tra parse ngày chụp từ tên tệp (không rơi về imported_at)
+        var pngItem = session.Repository.QueryMedia().Single(m => m.OriginalFileName == "2025-10-06-163647439.png");
+        Assert.Equal("filename", pngItem.DateTakenSource);
+        Assert.Equal(2025, pngItem.DateTakenUtc!.Value.ToLocalTime().Year);
+        Assert.Equal(10, pngItem.DateTakenUtc!.Value.ToLocalTime().Month);
+        Assert.Equal(6, pngItem.DateTakenUtc!.Value.ToLocalTime().Day);
+
+        // 4. Nhận diện tệp MP4 không đuôi qua magic bytes
+        byte[] mp4Hdr = new byte[16];
+        mp4Hdr[3] = 24;
+        System.Text.Encoding.ASCII.GetBytes("ftypmp42").CopyTo(mp4Hdr, 4);
+        var sniffed = MediaInspector.DetectMediaFromHeader(mp4Hdr);
+        Assert.NotNull(sniffed);
+        Assert.Equal(MediaKind.Video, sniffed!.Value.Kind);
+        Assert.Equal(".mp4", sniffed.Value.Extension);
     }
 
     [Fact]
@@ -2918,5 +2967,69 @@ public sealed class PocVerificationTests : IDisposable
         Assert.Equal("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", info.ExpectedSha256);
         Assert.True(LocalVault.Core.Updates.AppUpdateService.CompareThreePart(info.LatestVersion, current) > 0);
         Assert.True(LocalVault.Core.Updates.AppUpdateService.CompareThreePart(current, new Version(0, 5, 0)) == 0);
+    }
+
+    [Fact]
+    public async Task ConcurrentWritersAndReaders_DoNotThrowDatabaseIsLocked()
+    {
+        string vaultRoot = Path.Combine(_testRoot, "concurrent_vault");
+        using var session = VaultSession.Open(vaultRoot);
+        var repo = session.Repository;
+
+        long jobId = repo.CreateImportJob("takeout_zip", "concurrent_stress.zip", 120);
+        var insertedIds = new System.Collections.Concurrent.ConcurrentBag<long>();
+
+        // 4 writer threads simulating Takeout producer + workers + AI/OCR/Places + WAL checkpoint concurrently
+        var writers = Enumerable.Range(0, 4).Select(workerIdx => Task.Run(() =>
+        {
+            for (int i = 0; i < 30; i++)
+            {
+                string tag = $"w{workerIdx}_{i}";
+                long itemId = repo.CreateImportItem(jobId, $"takeout.zip!/{tag}.jpg");
+                repo.UpdateImportItemState(itemId, ImportItemState.Copying);
+
+                long mediaId = repo.InsertMedia(new MediaItem
+                {
+                    Sha256 = $"{workerIdx:D2}{i:D4}".PadRight(64, 'a'),
+                    RelativePath = $"media/2026/Q4/{tag}.jpg",
+                    OriginalFileName = $"{tag}.jpg",
+                    MediaType = MediaKind.Image,
+                    Extension = ".jpg",
+                    FileSize = 1024 + i,
+                    Width = 800,
+                    Height = 600,
+                    ImportedAtUtc = DateTime.UtcNow,
+                    DateTakenUtc = DateTime.UtcNow,
+                    DateTakenSource = "test"
+                });
+                insertedIds.Add(mediaId);
+
+                repo.UpdateImportItemState(itemId, ImportItemState.Committed, targetRelativePath: $"media/2026/Q4/{tag}.jpg");
+                repo.InsertMediaPets(mediaId, new[]
+                {
+                    new MediaPetRecord { MediaId = mediaId, PetKind = "cat", Confidence = 0.9f }
+                });
+                repo.SaveMediaOcrResult(mediaId, $"Receipt {tag}", $"receipt {tag}", isDocument: true);
+                repo.UpdateMediaPlace(mediaId, "Ho Chi Minh City", "Vietnam");
+
+                if (i % 10 == 0)
+                    session.ConnectionFactory.CheckpointAndFlush(truncate: false);
+            }
+        })).ToArray();
+
+        // 2 concurrent reader threads simulating UI timeline / stats queries
+        var readers = Enumerable.Range(0, 2).Select(readerIdx => Task.Run(() =>
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                _ = repo.QueryMedia();
+                _ = repo.GetSummaryCounts();
+            }
+        })).ToArray();
+
+        await Task.WhenAll(writers.Concat(readers));
+
+        Assert.Equal(120, insertedIds.Count);
+        Assert.Equal(120, repo.QueryMedia().Count);
     }
 }

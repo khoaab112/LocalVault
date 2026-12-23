@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -49,6 +50,114 @@ public static partial class MotionPhotoExtractor
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Trả về kích thước (byte) của luồng video MP4 nhúng bên trong tệp JPEG Motion Photo,
+    /// hoặc null nếu tệp ảnh không chứa video MP4 nhúng.
+    /// </summary>
+    public static long? GetEmbeddedMp4Length(string imageFilePath)
+    {
+        long? offset = FindEmbeddedMp4Offset(imageFilePath);
+        if (!offset.HasValue)
+            return null;
+
+        try
+        {
+            long totalLen = new FileInfo(imageFilePath).Length;
+            long embeddedLen = totalLen - offset.Value;
+            return embeddedLen > 64 ? embeddedLen : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Tính mã băm SHA-256 của luồng video MP4 nhúng bên trong tệp JPEG Motion Photo (từ offset tới hết tệp).
+    /// Dùng để xác minh chính xác từng byte trước khi loại bỏ bản .MP4 rời trùng lặp từ Google Takeout.
+    /// </summary>
+    public static string? ComputeEmbeddedMp4Sha256(string imageFilePath)
+    {
+        long? offset = FindEmbeddedMp4Offset(imageFilePath);
+        if (!offset.HasValue)
+            return null;
+
+        try
+        {
+            using var fs = new FileStream(imageFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 128, FileOptions.SequentialScan);
+            if (offset.Value >= fs.Length - 64)
+                return null;
+
+            fs.Seek(offset.Value, SeekOrigin.Begin);
+            byte[] hash = SHA256.HashData(fs);
+            return Convert.ToHexString(hash).ToLowerInvariant();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Tìm offset MP4 nhúng trực tiếp trên bộ đệm RAM (không cần đọc ngược từ HDD).
+    /// </summary>
+    public static int? FindEmbeddedMp4Offset(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 1024 || data.Length > 40 * 1024 * 1024)
+            return null;
+
+        int headerLen = Math.Min(131072, data.Length);
+        string headerAscii = Encoding.ASCII.GetString(data[..headerLen]);
+
+        long? xmpOffset = TryParseXmpVideoOffset(headerAscii, data.Length);
+        if (xmpOffset.HasValue && xmpOffset.Value > 64 && xmpOffset.Value + 12 <= data.Length)
+        {
+            int off = (int)xmpOffset.Value;
+            if (data[off + 4] == (byte)'f' && data[off + 5] == (byte)'t' && data[off + 6] == (byte)'y' && data[off + 7] == (byte)'p')
+                return off;
+        }
+
+        if (data[0] != 0xFF || data[1] != 0xD8)
+            return null;
+
+        int searchStart = 64;
+        while (searchStart < data.Length - 8)
+        {
+            int idx = data[searchStart..].IndexOf(FtypMarker);
+            if (idx < 0)
+                break;
+
+            int markerPos = searchStart + idx;
+            int boxStart = markerPos - 4;
+            if (boxStart > 64 && boxStart + 12 <= data.Length)
+            {
+                uint boxSize = ((uint)data[boxStart] << 24) |
+                               ((uint)data[boxStart + 1] << 16) |
+                               ((uint)data[boxStart + 2] << 8) |
+                               data[boxStart + 3];
+                if (boxSize >= 16 && boxSize <= 128)
+                    return boxStart;
+            }
+
+            searchStart = markerPos + 4;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Tính SHA-256 của luồng MP4 nhúng trực tiếp trên RAM (không cần đọc lại từ HDD).
+    /// </summary>
+    public static string? ComputeEmbeddedMp4Sha256(ReadOnlySpan<byte> data)
+    {
+        int? offset = FindEmbeddedMp4Offset(data);
+        if (!offset.HasValue || offset.Value >= data.Length - 64)
+            return null;
+
+        byte[] hash = SHA256.HashData(data[offset.Value..]);
+        return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
     /// <summary>

@@ -52,6 +52,138 @@ public sealed class MediaInspector
         return result;
     }
 
+    /// <summary>
+    /// Đọc metadata (EXIF, kích thước, Motion Photo) trực tiếp từ bộ đệm RAM (không đọc ngược từ HDD).
+    /// </summary>
+    public MediaInspectionResult InspectImageFromMemory(byte[] data, string originalFileName)
+    {
+        var result = new MediaInspectionResult();
+        try
+        {
+            using var ms = new MemoryStream(data, writable: false);
+            var dirs = ImageMetadataReader.ReadMetadata(ms);
+
+            var subIfd = dirs.OfType<ExifSubIfdDirectory>().FirstOrDefault();
+            if (subIfd is not null)
+            {
+                if (subIfd.TryGetDateTime(ExifDirectoryBase.TagDateTimeOriginal, out DateTime dtOrig))
+                {
+                    result.DateTakenUtc = ConvertExifDateTimeToUtc(dtOrig, subIfd.GetString(0x9011) ?? subIfd.GetString(0x9010));
+                    result.DateTakenSource = "exif";
+                }
+                else if (subIfd.TryGetDateTime(ExifDirectoryBase.TagDateTimeDigitized, out DateTime dtDig))
+                {
+                    result.DateTakenUtc = ConvertExifDateTimeToUtc(dtDig, subIfd.GetString(0x9012) ?? subIfd.GetString(0x9010));
+                    result.DateTakenSource = "exif";
+                }
+            }
+
+            var ifd0 = dirs.OfType<ExifIfd0Directory>().FirstOrDefault();
+            if (ifd0 is not null)
+            {
+                result.CameraMake = ifd0.GetString(ExifDirectoryBase.TagMake)?.Trim();
+                result.CameraModel = ifd0.GetString(ExifDirectoryBase.TagModel)?.Trim();
+                if (ifd0.TryGetInt32(ExifDirectoryBase.TagOrientation, out int ori))
+                    result.Orientation = ori;
+
+                if (result.DateTakenUtc is null &&
+                    ifd0.TryGetDateTime(ExifDirectoryBase.TagDateTime, out DateTime dt0))
+                {
+                    result.DateTakenUtc = ConvertExifDateTimeToUtc(dt0, subIfd?.GetString(0x9010));
+                    result.DateTakenSource = "exif";
+                }
+            }
+
+            var gps = dirs.OfType<GpsDirectory>().FirstOrDefault();
+            if (gps is not null && gps.TryGetGeoLocation(out var loc) && !loc.IsZero)
+            {
+                result.Latitude = loc.Latitude;
+                result.Longitude = loc.Longitude;
+            }
+        }
+        catch { }
+
+        try
+        {
+            var info = new MagickImageInfo(data);
+            result.Width = (int)info.Width;
+            result.Height = (int)info.Height;
+            if (result.Orientation is 5 or 6 or 7 or 8)
+                (result.Width, result.Height) = (result.Height, result.Width);
+        }
+        catch { }
+
+        string ext = Path.GetExtension(originalFileName);
+        if (ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
+        {
+            int hdrLen = Math.Min(65536, data.Length);
+            string ascii = System.Text.Encoding.ASCII.GetString(data, 0, hdrLen);
+            if (ascii.Contains("GCamera:MotionPhoto=\"1\"", StringComparison.OrdinalIgnoreCase) ||
+                ascii.Contains("GCamera:MicroVideo=\"1\"", StringComparison.OrdinalIgnoreCase) ||
+                ascii.Contains("MotionPhoto>1<", StringComparison.OrdinalIgnoreCase) ||
+                MotionPhotoExtractor.FindEmbeddedMp4Offset(data).HasValue)
+            {
+                result.IsLivePhoto = true;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Kiểm tra chữ ký byte, kích thước và dấu kết thúc EOI trực tiếp trên RAM (không đọc lại từ HDD).
+    /// </summary>
+    public bool ValidateImageMemoryBuffer(
+        byte[] data,
+        string extension,
+        MediaInspectionResult inspection,
+        out string? errorReason)
+    {
+        errorReason = null;
+        string ext = extension.ToLowerInvariant();
+        if (data.Length < 2)
+        {
+            errorReason = $"Tệp quá nhỏ, không phải định dạng media hợp lệ ({ext}).";
+            return false;
+        }
+
+        int hdrLen = Math.Min(16, data.Length);
+        if (!HasValidMagicSignature(data.AsSpan(0, hdrLen), MediaKind.Image, ext, out string sigReason))
+        {
+            errorReason = sigReason;
+            return false;
+        }
+
+        if (MediaFormats.IsRawImage(ext))
+            return true;
+
+        if (inspection.Width <= 0 || inspection.Height <= 0)
+        {
+            errorReason = $"Không đọc được kích thước ảnh ({ext}); tệp có thể bị hỏng hoặc không đúng định dạng.";
+            return false;
+        }
+
+        if ((ext == ".jpg" || ext == ".jpeg") && !inspection.IsLivePhoto && data.Length >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+        {
+            bool hasEoi = false;
+            for (int i = data.Length - 2; i >= 64; i--)
+            {
+                if (data[i] == 0xFF && data[i + 1] == 0xD9)
+                {
+                    hasEoi = true;
+                    break;
+                }
+            }
+            if (!hasEoi)
+            {
+                errorReason = "Tệp JPEG thiếu điểm kết thúc (EOI 0xFFD9); nghi ngờ bị cắt cụt hoặc tải lỗi.";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static void InspectImageMetadata(string filePath, string? originalFileName, MediaInspectionResult result)
     {
         // 1. MetadataExtractor: EXIF DateTaken, Camera, GPS, Orientation
@@ -139,13 +271,8 @@ public sealed class MediaInspector
                 return false;
             }
 
-            if (name.StartsWith("MVIMG_", StringComparison.OrdinalIgnoreCase) ||
-                name.Contains(".MP.", StringComparison.OrdinalIgnoreCase) ||
-                name.Contains("_LIVE", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
+            // Chỉ gắn nhãn Live Photo khi chính tệp JPEG thực sự chứa XMP MotionPhoto/MicroVideo
+            // hoặc luồng MP4 box "ftyp" nhúng bên trong (tránh gắn nhầm ảnh tĩnh MVIMG_* không có video!).
             // 1. Kiểm tra nhanh XMP MotionPhoto / MicroVideo
             using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
@@ -339,7 +466,7 @@ public sealed class MediaInspector
             return false;
         }
 
-        byte[] header = new byte[Math.Min(16, (int)fi.Length)];
+        byte[] header = new byte[(int)Math.Min(16L, fi.Length)];
         try
         {
             using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -375,7 +502,8 @@ public sealed class MediaInspector
             }
 
             // Phát hiện JPEG bị cắt cụt giữa chừng (nếu không phải Motion Photo có MP4 nối đuôi)
-            if ((ext == ".jpg" || ext == ".jpeg") && !inspection.IsLivePhoto && !HasJpegEoiMarkerNearEnd(filePath, fi.Length))
+            // Chỉ kiểm tra EOI khi chữ ký thực sự là JPEG (tránh báo lỗi khi ảnh WebP mang đuôi .jpg)
+            if ((ext == ".jpg" || ext == ".jpeg") && !inspection.IsLivePhoto && header.Length >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF && !HasJpegEoiMarker(filePath, fi.Length))
             {
                 errorReason = "Tệp JPEG thiếu điểm kết thúc (EOI 0xFFD9); nghi ngờ bị cắt cụt hoặc tải lỗi.";
                 return false;
@@ -410,7 +538,7 @@ public sealed class MediaInspector
 
         if (kind == MediaKind.Image)
         {
-            return ext switch
+            bool exactMatch = ext switch
             {
                 ".jpg" or ".jpeg" => h.Length >= 3 && h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF,
                 ".png" => h.Length >= 8 && h[0] == 0x89 && h[1] == 0x50 && h[2] == 0x4E && h[3] == 0x47
@@ -427,6 +555,13 @@ public sealed class MediaInspector
                     h.Length >= 4 && ((h[0] == 0x49 && h[1] == 0x49) || (h[0] == 0x4D && h[1] == 0x4D)),
                 _ => true
             };
+
+            if (exactMatch)
+                return true;
+
+            // Chấp nhận ảnh hợp lệ bị đổi nhầm đuôi (ví dụ ảnh WebP mang đuôi .png hoặc JPEG mang đuôi .png)
+            var detected = DetectMediaFromHeader(h);
+            return detected.HasValue && detected.Value.Kind == MediaKind.Image;
         }
 
         // Video containers
@@ -443,13 +578,161 @@ public sealed class MediaInspector
         };
     }
 
-    private static bool HasJpegEoiMarkerNearEnd(string filePath, long fileLength)
+    /// <summary>
+    /// Nhận diện loại media và phần mở rộng thực tế từ magic bytes đầu tệp (dùng cho tệp thiếu đuôi hoặc bị đổi nhầm đuôi).
+    /// </summary>
+    public static (MediaKind Kind, string Extension)? DetectMediaFromHeader(ReadOnlySpan<byte> h)
+    {
+        static bool IsAsciiAt(ReadOnlySpan<byte> span, int offset, string text)
+        {
+            if (span.Length < offset + text.Length) return false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (span[offset + i] != (byte)text[i]) return false;
+            }
+            return true;
+        }
+
+        if (h.Length >= 3 && h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF)
+            return (MediaKind.Image, ".jpg");
+
+        if (h.Length >= 8 && h[0] == 0x89 && h[1] == 0x50 && h[2] == 0x4E && h[3] == 0x47
+            && h[4] == 0x0D && h[5] == 0x0A && h[6] == 0x1A && h[7] == 0x0A)
+            return (MediaKind.Image, ".png");
+
+        if (h.Length >= 12 && IsAsciiAt(h, 0, "RIFF") && IsAsciiAt(h, 8, "WEBP"))
+            return (MediaKind.Image, ".webp");
+
+        if (IsAsciiAt(h, 0, "GIF87a") || IsAsciiAt(h, 0, "GIF89a"))
+            return (MediaKind.Image, ".gif");
+
+        if (h.Length >= 12 && IsAsciiAt(h, 0, "RIFF") && IsAsciiAt(h, 8, "AVI "))
+            return (MediaKind.Video, ".avi");
+
+        if (h.Length >= 4 && h[0] == 0x1A && h[1] == 0x45 && h[2] == 0xDF && h[3] == 0xA3)
+            return (MediaKind.Video, ".mkv");
+
+        if (h.Length >= 12 && IsAsciiAt(h, 4, "ftyp"))
+        {
+            // Phân biệt HEIC/AVIF với MP4/MOV qua major brand ở byte 8..12
+            if (IsAsciiAt(h, 8, "heic") || IsAsciiAt(h, 8, "heix") || IsAsciiAt(h, 8, "hevc")
+                || IsAsciiAt(h, 8, "mif1") || IsAsciiAt(h, 8, "msf1"))
+                return (MediaKind.Image, ".heic");
+            if (IsAsciiAt(h, 8, "avif") || IsAsciiAt(h, 8, "avis"))
+                return (MediaKind.Image, ".avif");
+            if (IsAsciiAt(h, 8, "qt  "))
+                return (MediaKind.Video, ".mov");
+            return (MediaKind.Video, ".mp4");
+        }
+
+        if (h.Length >= 8 && (IsAsciiAt(h, 4, "moov") || IsAsciiAt(h, 4, "mdat") || IsAsciiAt(h, 4, "wide") || IsAsciiAt(h, 4, "free")))
+            return (MediaKind.Video, ".mp4");
+
+        return null;
+    }
+
+    public static (MediaKind Kind, string Extension)? DetectMediaFromFileHeader(string filePath)
     {
         try
         {
+            Span<byte> buf = stackalloc byte[16];
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            int read = fs.Read(buf);
+            return read >= 4 ? DetectMediaFromHeader(buf[..read]) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Trích xuất ngày chụp dự phòng từ tên tệp (ví dụ: 2025-10-06-163647439.mp4, MVIMG_20251015_122233, IMG_20250910_165235.jpg)
+    /// khi không có EXIF / video metadata / JSON sidecar (tránh rơi về ngày import).
+    /// </summary>
+    public static DateTime? TryParseDateFromFileName(string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            return null;
+
+        string stem = Path.GetFileNameWithoutExtension(Path.GetFileName(fileName));
+        if (string.IsNullOrWhiteSpace(stem))
+            return null;
+
+        // 1. YYYY-MM-DD[-_ .]HH[-_.]?mm[-_.]?ss  (vd: 2025-10-06-163647439, 2025-10-06_16-36-47)
+        var mDash = System.Text.RegularExpressions.Regex.Match(
+            stem,
+            @"(?<!\d)(199\d|20[0-3]\d)-([01]\d)-([0-3]\d)(?:[-_ T]([0-2]\d)[-._]?([0-5]\d)[-._]?([0-5]\d))?(?!\d)");
+        if (mDash.Success && TryBuildLocalUtcDate(
+            mDash.Groups[1].Value, mDash.Groups[2].Value, mDash.Groups[3].Value,
+            mDash.Groups[4].Success ? mDash.Groups[4].Value : "12",
+            mDash.Groups[5].Success ? mDash.Groups[5].Value : "00",
+            mDash.Groups[6].Success ? mDash.Groups[6].Value : "00",
+            out var dtDash))
+        {
+            return dtDash;
+        }
+
+        // 2. YYYYMMDD[-_ ]HHmmss  (vd: MVIMG_20251015_122233, IMG_20250910_165235, 20250910_165235)
+        var mCompact = System.Text.RegularExpressions.Regex.Match(
+            stem,
+            @"(?<!\d)(199\d|20[0-3]\d)([01]\d)([0-3]\d)[-_ ]([0-2]\d)([0-5]\d)([0-5]\d)(?!\d)");
+        if (mCompact.Success && TryBuildLocalUtcDate(
+            mCompact.Groups[1].Value, mCompact.Groups[2].Value, mCompact.Groups[3].Value,
+            mCompact.Groups[4].Value, mCompact.Groups[5].Value, mCompact.Groups[6].Value,
+            out var dtCompact))
+        {
+            return dtCompact;
+        }
+
+        // 3. YYYYMMDDHHmmss  (vd: 20250221183739839_...)
+        var mDense = System.Text.RegularExpressions.Regex.Match(
+            stem,
+            @"(?<!\d)(199\d|20[0-3]\d)([01]\d)([0-3]\d)([0-2]\d)([0-5]\d)([0-5]\d)(?:\d{0,3})(?!\d)");
+        if (mDense.Success && TryBuildLocalUtcDate(
+            mDense.Groups[1].Value, mDense.Groups[2].Value, mDense.Groups[3].Value,
+            mDense.Groups[4].Value, mDense.Groups[5].Value, mDense.Groups[6].Value,
+            out var dtDense))
+        {
+            return dtDense;
+        }
+
+        return null;
+    }
+
+    private static bool TryBuildLocalUtcDate(
+        string yStr, string mStr, string dStr,
+        string hStr, string minStr, string sStr,
+        out DateTime utc)
+    {
+        utc = default;
+        if (!int.TryParse(yStr, out int y) || !int.TryParse(mStr, out int mo) || !int.TryParse(dStr, out int d) ||
+            !int.TryParse(hStr, out int h) || !int.TryParse(minStr, out int mi) || !int.TryParse(sStr, out int s))
+            return false;
+
+        if (y < 1995 || y > 2035 || mo < 1 || mo > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo) ||
+            h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59)
+            return false;
+
+        var local = new DateTime(y, mo, d, h, mi, s, DateTimeKind.Local);
+        utc = local.ToUniversalTime();
+        return true;
+    }
+
+    /// <summary>
+    /// Kiểm tra dấu kết thúc JPEG (EOI 0xFFD9):
+    /// - Ưu tiên quét nhanh 64 KiB cuối (khớp 99% ảnh JPEG thường).
+    /// - Nếu ảnh UltraHDR / Gainmap / Depthmap có thêm >64 KiB dữ liệu sau EOI, tiếp tục quét ngược theo khối 256 KiB.
+    /// </summary>
+    private static bool HasJpegEoiMarker(string filePath, long fileLength)
+    {
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+            // Bước 1: Quét nhanh 64 KiB cuối
             int tailLen = (int)Math.Min(fileLength, 65536);
             byte[] tail = new byte[tailLen];
-            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
             fs.Seek(fileLength - tailLen, SeekOrigin.Begin);
             int read = fs.Read(tail, 0, tailLen);
             for (int i = read - 2; i >= 0; i--)
@@ -457,6 +740,30 @@ public sealed class MediaInspector
                 if (tail[i] == 0xFF && tail[i + 1] == 0xD9)
                     return true;
             }
+
+            if (fileLength <= 65536)
+                return false;
+
+            // Bước 2: Quét ngược phần còn lại (chỉ quét tới vị trí >= 64 byte sau header) cho ảnh UltraHDR / Gainmap
+            const int chunkSize = 256 * 1024;
+            byte[] buf = new byte[chunkSize + 1];
+            long endPos = fileLength - tailLen + 1; // +1 byte overlap tránh đứt cặp FF|D9 ở ranh giới
+
+            while (endPos > 64)
+            {
+                long startPos = Math.Max(64, endPos - chunkSize);
+                int toRead = (int)(endPos - startPos);
+                fs.Seek(startPos, SeekOrigin.Begin);
+                int got = fs.Read(buf, 0, toRead);
+                for (int i = got - 2; i >= 0; i--)
+                {
+                    if (buf[i] == 0xFF && buf[i + 1] == 0xD9)
+                        return true;
+                }
+                endPos = startPos + 1;
+                if (startPos == 64) break;
+            }
+
             return false;
         }
         catch

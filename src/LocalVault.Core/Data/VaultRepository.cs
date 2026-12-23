@@ -14,9 +14,8 @@ public sealed class VaultRepository
         _factory = factory;
     }
 
-    public long InsertMedia(MediaItem item)
+    public long InsertMedia(MediaItem item) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO media_items (
@@ -81,7 +80,7 @@ public sealed class VaultRepository
 
         item.Id = Convert.ToInt64(cmd.ExecuteScalar());
         return item.Id;
-    }
+    });
 
     public MediaItem? FindActiveBySha256(string sha256, bool? onlyLocked = null)
     {
@@ -124,25 +123,23 @@ public sealed class VaultRepository
         return list;
     }
 
-    public void UpdateMediaPartialHash(long mediaId, string partialHash)
+    public void UpdateMediaPartialHash(long mediaId, string partialHash) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET partial_hash = $ph WHERE id = $id;";
         cmd.Parameters.AddWithValue("$ph", partialHash);
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void UpdateMediaPerceptualHash(long mediaId, string perceptualHash)
+    public void UpdateMediaPerceptualHash(long mediaId, string perceptualHash) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET perceptual_hash = $ph WHERE id = $id;";
         cmd.Parameters.AddWithValue("$ph", perceptualHash);
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<MediaItem> GetActiveImagesForPerceptualScan(bool onlyLocked = false)
     {
@@ -301,9 +298,8 @@ public sealed class VaultRepository
         string liveVideoRelPath,
         long? durationMs,
         string? liveVideoSha256 = null,
-        long? liveVideoFileSize = null)
+        long? liveVideoFileSize = null) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE media_items SET
@@ -320,7 +316,7 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$liveSize", (object?)liveVideoFileSize ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$dur", (object?)durationMs ?? DBNull.Value);
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<MediaItem> GetItemsMissingLivePairKey()
     {
@@ -335,28 +331,25 @@ public sealed class VaultRepository
         return list;
     }
 
-    public void UpdateLivePairKey(long mediaId, string livePairKey)
+    public void UpdateLivePairKey(long mediaId, string livePairKey) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET live_pair_key = $key WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.Parameters.AddWithValue("$key", livePairKey);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void PromoteImageToEmbeddedLivePhoto(long mediaId)
+    public void PromoteImageToEmbeddedLivePhoto(long mediaId) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET media_type = 2 WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void UpdateMediaAfterDeferredTakeout(MediaItem item)
+    public void UpdateMediaAfterDeferredTakeout(MediaItem item) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE media_items SET
@@ -388,7 +381,7 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$locked", item.IsLocked ? 1 : 0);
         cmd.Parameters.AddWithValue("$trashed", ToIso(item.TrashedAtUtc));
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<MediaItem> QueryMedia(
         string? searchQuery = null,
@@ -405,7 +398,8 @@ public sealed class VaultRepository
         string? cameraFilter = null,
         string? placeFilter = null,
         int limit = 500,
-        int offset = 0)
+        int offset = 0,
+        bool lightweightForGrid = false)
     {
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
@@ -490,8 +484,23 @@ public sealed class VaultRepository
             ? "ORDER BY m.imported_at_utc DESC, m.id DESC"
             : "ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC, m.id DESC";
 
+        string selectCols = lightweightForGrid
+            ? """
+              m.id, m.sha256, m.partial_hash, m.perceptual_hash, m.relative_path,
+              m.live_video_relative_path, m.live_video_sha256, m.live_video_file_size,
+              m.live_pair_key, m.thumbnail_relative_path, m.original_file_name,
+              m.media_type, m.extension, m.file_size, m.width, m.height,
+              m.duration_ms, m.orientation, m.date_taken_utc, m.date_taken_source,
+              m.imported_at_utc, m.source_modified_at_utc, m.camera_make, m.camera_model,
+              m.latitude, m.longitude, m.place_country, m.place_city, m.description,
+              NULL AS raw_takeout_json, m.takeout_match_key, m.waiting_takeout_metadata,
+              m.is_favorite, m.is_archived, m.is_locked, m.is_document,
+              NULL AS ocr_text, m.trashed_at_utc
+              """
+            : "m.*";
+
         cmd.CommandText = $"""
-            SELECT m.* FROM media_items m
+            SELECT {selectCols} FROM media_items m
             {join}
             {where}
             {orderBy}
@@ -507,69 +516,61 @@ public sealed class VaultRepository
         return items;
     }
 
-    public void SetFavorite(long mediaId, bool isFavorite)
+    public void SetFavorite(long mediaId, bool isFavorite) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET is_favorite = $fav WHERE id = $id;";
         cmd.Parameters.AddWithValue("$fav", isFavorite ? 1 : 0);
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void SetArchived(long mediaId, bool isArchived)
+    public void SetArchived(long mediaId, bool isArchived) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET is_archived = $arch WHERE id = $id;";
         cmd.Parameters.AddWithValue("$arch", isArchived ? 1 : 0);
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void SetLocked(long mediaId, bool isLocked)
+    public void SetLocked(long mediaId, bool isLocked) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET is_locked = $locked WHERE id = $id;";
         cmd.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void UpdateDescription(long mediaId, string? description)
+    public void UpdateDescription(long mediaId, string? description) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET description = $desc WHERE id = $id;";
         cmd.Parameters.AddWithValue("$desc", string.IsNullOrWhiteSpace(description) ? DBNull.Value : description.Trim());
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void MoveToTrash(long mediaId)
+    public void MoveToTrash(long mediaId) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET trashed_at_utc = $now WHERE id = $id;";
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void RestoreFromTrash(long mediaId)
+    public void RestoreFromTrash(long mediaId) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET trashed_at_utc = NULL WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void DeleteMediaRecordPermanently(long mediaId)
+    public void DeleteMediaRecordPermanently(long mediaId) => _factory.ExecuteWriteTransaction((conn, tx) =>
     {
-        using var conn = _factory.OpenConnection();
-        using var tx = conn.BeginTransaction();
         using (var delFts = conn.CreateCommand())
         {
             delFts.Transaction = tx;
@@ -584,8 +585,7 @@ public sealed class VaultRepository
             cmd.Parameters.AddWithValue("$id", mediaId);
             cmd.ExecuteNonQuery();
         }
-        tx.Commit();
-    }
+    });
 
     public int CountMediaUsingThumbnail(string thumbnailRelativePath)
     {
@@ -646,16 +646,18 @@ public sealed class VaultRepository
         if (AlbumExists(trimmed))
             throw new InvalidOperationException($"Album \"{trimmed}\" đã tồn tại.");
 
-        using var conn = _factory.OpenConnection();
-        using var ins = conn.CreateCommand();
-        ins.CommandText = """
-            INSERT INTO albums(name, created_at_utc, is_locked) VALUES ($name, $now, $locked);
-            SELECT last_insert_rowid();
-            """;
-        ins.Parameters.AddWithValue("$name", trimmed);
-        ins.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
-        ins.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
-        return Convert.ToInt64(ins.ExecuteScalar());
+        return _factory.ExecuteWrite(conn =>
+        {
+            using var ins = conn.CreateCommand();
+            ins.CommandText = """
+                INSERT INTO albums(name, created_at_utc, is_locked) VALUES ($name, $now, $locked);
+                SELECT last_insert_rowid();
+                """;
+            ins.Parameters.AddWithValue("$name", trimmed);
+            ins.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+            ins.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
+            return Convert.ToInt64(ins.ExecuteScalar());
+        });
     }
 
     public void RenameAlbum(long albumId, string newName)
@@ -667,19 +669,19 @@ public sealed class VaultRepository
         if (AlbumExists(trimmed, excludeAlbumId: albumId))
             throw new InvalidOperationException($"Album \"{trimmed}\" đã tồn tại.");
 
-        using var conn = _factory.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE albums SET name = $name WHERE id = $id;";
-        cmd.Parameters.AddWithValue("$name", trimmed);
-        cmd.Parameters.AddWithValue("$id", albumId);
-        cmd.ExecuteNonQuery();
+        _factory.ExecuteWrite(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE albums SET name = $name WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$name", trimmed);
+            cmd.Parameters.AddWithValue("$id", albumId);
+            cmd.ExecuteNonQuery();
+        });
     }
 
-    public void DeleteAlbum(long albumId)
+    public void DeleteAlbum(long albumId) => _factory.ExecuteWriteTransaction((conn, tx) =>
     {
         // Chỉ xóa album ảo (liên kết album_media & albums), tuyệt đối không xóa ảnh/video gốc!
-        using var conn = _factory.OpenConnection();
-        using var tx = conn.BeginTransaction();
         using (var cmd1 = conn.CreateCommand())
         {
             cmd1.Transaction = tx;
@@ -694,13 +696,11 @@ public sealed class VaultRepository
             cmd2.Parameters.AddWithValue("$id", albumId);
             cmd2.ExecuteNonQuery();
         }
-        tx.Commit();
-    }
+    });
 
-    public long GetOrCreateAlbum(string name, bool isLocked = false)
+    public long GetOrCreateAlbum(string name, bool isLocked = false) => _factory.ExecuteWrite(conn =>
     {
         string trimmed = name.Trim();
-        using var conn = _factory.OpenConnection();
         using (var find = conn.CreateCommand())
         {
             find.CommandText = "SELECT id, COALESCE(is_locked, 0) FROM albums WHERE name = $name COLLATE NOCASE LIMIT 1;";
@@ -724,11 +724,10 @@ public sealed class VaultRepository
         ins.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         ins.Parameters.AddWithValue("$locked", isLocked ? 1 : 0);
         return Convert.ToInt64(ins.ExecuteScalar());
-    }
+    });
 
-    public void AddMediaToAlbum(long albumId, long mediaId)
+    public void AddMediaToAlbum(long albumId, long mediaId) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT OR IGNORE INTO album_media(album_id, media_id, added_at_utc)
@@ -738,7 +737,7 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$mediaId", mediaId);
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<Album> GetAlbums(bool isLocked = false)
     {
@@ -787,9 +786,8 @@ public sealed class VaultRepository
 
     // --- Import Jobs & Intent Journal ---
 
-    public long CreateImportJob(string sourceType, string sourcePath, int totalFiles = 0)
+    public long CreateImportJob(string sourceType, string sourcePath, int totalFiles = 0) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO import_jobs(source_type, source_path, status, started_at_utc, total_files)
@@ -801,11 +799,10 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         cmd.Parameters.AddWithValue("$total", totalFiles);
         return Convert.ToInt64(cmd.ExecuteScalar());
-    }
+    });
 
-    public void UpdateImportJob(long jobId, string status, ImportReport report)
+    public void UpdateImportJob(long jobId, string status, ImportReport report) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE import_jobs SET
@@ -827,22 +824,325 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$failed", report.FailedCount);
         cmd.Parameters.AddWithValue("$deferred", report.DeferredMetadataMatchedCount);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public long CreateImportItem(long jobId, string sourceIdentifier)
+    public long CreateImportItem(
+        long jobId,
+        string sourceIdentifier,
+        ImportItemState initialState = ImportItemState.Pending,
+        string? tempPartRelativePath = null) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO import_items(job_id, source_identifier, state, updated_at_utc)
-            VALUES ($jobId, $src, $state, $now);
+            INSERT INTO import_items(job_id, source_identifier, temp_part_relative_path, state, updated_at_utc)
+            VALUES ($jobId, $src, $tempPath, $state, $now);
             SELECT last_insert_rowid();
             """;
         cmd.Parameters.AddWithValue("$jobId", jobId);
         cmd.Parameters.AddWithValue("$src", sourceIdentifier);
-        cmd.Parameters.AddWithValue("$state", (int)ImportItemState.Pending);
+        cmd.Parameters.AddWithValue("$tempPath", (object?)tempPartRelativePath ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$state", (int)initialState);
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         return Convert.ToInt64(cmd.ExecuteScalar());
+    });
+
+    /// <summary>
+    /// Chốt trọn gói một mục trùng lặp (insert duplicate_candidates + cập nhật import_items -> DuplicatePending + xóa pending metadata)
+    /// trong 1 transaction BEGIN IMMEDIATE duy nhất để giảm tối đa số lần ghi WAL trên ổ HDD cơ.
+    /// </summary>
+    public long CommitDuplicateCandidateTransaction(
+        long importItemId,
+        DuplicateCandidate candidate,
+        long? matchedPendingMetadataId = null) => _factory.ExecuteWriteTransaction((conn, tx) =>
+    {
+        string nowIso = DateTime.UtcNow.ToString("O");
+
+        using (var dupCmd = conn.CreateCommand())
+        {
+            dupCmd.Transaction = tx;
+            dupCmd.CommandText = """
+                INSERT INTO duplicate_candidates (
+                    existing_media_id, incoming_original_name, incoming_source_display,
+                    incoming_sha256, incoming_file_size, incoming_width, incoming_height,
+                    incoming_date_taken_utc, staging_relative_path, incoming_album_name,
+                    incoming_raw_takeout_json, match_type, similarity_percent, detected_at_utc, status
+                ) VALUES (
+                    $existingId, $origName, $srcDisplay,
+                    $sha, $size, $w, $h,
+                    $dateTaken, $staging, $album,
+                    $rawJson, $matchType, $sim, $now, 'pending'
+                );
+                SELECT last_insert_rowid();
+                """;
+            dupCmd.Parameters.AddWithValue("$existingId", candidate.ExistingMediaId);
+            dupCmd.Parameters.AddWithValue("$origName", candidate.IncomingOriginalName);
+            dupCmd.Parameters.AddWithValue("$srcDisplay", candidate.IncomingSourceDisplay);
+            dupCmd.Parameters.AddWithValue("$sha", candidate.IncomingSha256);
+            dupCmd.Parameters.AddWithValue("$size", candidate.IncomingFileSize);
+            dupCmd.Parameters.AddWithValue("$w", candidate.IncomingWidth);
+            dupCmd.Parameters.AddWithValue("$h", candidate.IncomingHeight);
+            dupCmd.Parameters.AddWithValue("$dateTaken", ToIso(candidate.IncomingDateTakenUtc));
+            dupCmd.Parameters.AddWithValue("$staging", (object?)candidate.StagingRelativePath ?? DBNull.Value);
+            dupCmd.Parameters.AddWithValue("$album", (object?)candidate.IncomingAlbumName ?? DBNull.Value);
+            dupCmd.Parameters.AddWithValue("$rawJson", (object?)candidate.IncomingRawTakeoutJson ?? DBNull.Value);
+            dupCmd.Parameters.AddWithValue("$matchType", (int)candidate.MatchType);
+            dupCmd.Parameters.AddWithValue("$sim", candidate.SimilarityPercent);
+            dupCmd.Parameters.AddWithValue("$now", nowIso);
+            candidate.Id = Convert.ToInt64(dupCmd.ExecuteScalar());
+        }
+
+        using (var stateCmd = conn.CreateCommand())
+        {
+            stateCmd.Transaction = tx;
+            stateCmd.CommandText = """
+                UPDATE import_items SET
+                    state = $state,
+                    sha256 = COALESCE($sha, sha256),
+                    error_message = NULL,
+                    updated_at_utc = $now
+                WHERE id = $id;
+                """;
+            stateCmd.Parameters.AddWithValue("$id", importItemId);
+            stateCmd.Parameters.AddWithValue("$state", (int)ImportItemState.DuplicatePending);
+            stateCmd.Parameters.AddWithValue("$sha", candidate.IncomingSha256);
+            stateCmd.Parameters.AddWithValue("$now", nowIso);
+            stateCmd.ExecuteNonQuery();
+        }
+
+        if (matchedPendingMetadataId.HasValue)
+        {
+            using var delCmd = conn.CreateCommand();
+            delCmd.Transaction = tx;
+            delCmd.CommandText = "DELETE FROM pending_takeout_metadata WHERE id = $id;";
+            delCmd.Parameters.AddWithValue("$id", matchedPendingMetadataId.Value);
+            delCmd.ExecuteNonQuery();
+        }
+
+        return candidate.Id;
+    });
+
+    /// <summary>
+    /// Chốt trọn gói một mục media mới vào SQLite (insert media_items + xóa video ngắn đã gộp Live Photo + gắn album +
+    /// cập nhật import_items -> Committed + xóa pending metadata) trong 1 transaction BEGIN IMMEDIATE duy nhất.
+    /// </summary>
+    public long CommitImportedMediaTransaction(
+        long importItemId,
+        MediaItem item,
+        string targetRelativePath,
+        long? absorbedShortVideoId = null,
+        long? explicitAlbumId = null,
+        string? takeoutAlbumName = null,
+        bool targetIsLocked = false,
+        long? matchedPendingMetadataId = null) => _factory.ExecuteWriteTransaction((conn, tx) =>
+    {
+        string nowIso = DateTime.UtcNow.ToString("O");
+
+        using (var insCmd = conn.CreateCommand())
+        {
+            insCmd.Transaction = tx;
+            insCmd.CommandText = """
+                INSERT INTO media_items (
+                    sha256, partial_hash, perceptual_hash, relative_path,
+                    live_video_relative_path, live_video_sha256, live_video_file_size,
+                    live_pair_key, thumbnail_relative_path,
+                    original_file_name, media_type, extension, file_size,
+                    width, height, duration_ms, orientation,
+                    date_taken_utc, date_taken_source, imported_at_utc, source_modified_at_utc,
+                    camera_make, camera_model, latitude, longitude, place_country, place_city,
+                    description, raw_takeout_json, takeout_match_key, waiting_takeout_metadata,
+                    is_favorite, is_archived, is_locked, trashed_at_utc
+                ) VALUES (
+                    $sha256, $partialHash, $phash, $relPath,
+                    $liveRelPath, $liveSha, $liveSize,
+                    $livePairKey, $thumbPath,
+                    $origName, $mediaType, $ext, $fileSize,
+                    $width, $height, $durationMs, $orientation,
+                    $dateTaken, $dateSource, $importedAt, $srcMod,
+                    $camMake, $camModel, $lat, $lon, $country, $city,
+                    $desc, $rawJson, $matchKey, $waitingMeta,
+                    $fav, $arch, $locked, $trashed
+                );
+                SELECT last_insert_rowid();
+                """;
+            insCmd.Parameters.AddWithValue("$sha256", item.Sha256);
+            insCmd.Parameters.AddWithValue("$partialHash", (object?)item.PartialHash ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$phash", (object?)item.PerceptualHash ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$relPath", item.RelativePath);
+            insCmd.Parameters.AddWithValue("$liveRelPath", (object?)item.LiveVideoRelativePath ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$liveSha", (object?)item.LiveVideoSha256 ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$liveSize", (object?)item.LiveVideoFileSize ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$livePairKey", (object?)item.LivePairKey ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$thumbPath", (object?)item.ThumbnailRelativePath ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$origName", item.OriginalFileName);
+            insCmd.Parameters.AddWithValue("$mediaType", (int)item.MediaType);
+            insCmd.Parameters.AddWithValue("$ext", item.Extension);
+            insCmd.Parameters.AddWithValue("$fileSize", item.FileSize);
+            insCmd.Parameters.AddWithValue("$width", item.Width);
+            insCmd.Parameters.AddWithValue("$height", item.Height);
+            insCmd.Parameters.AddWithValue("$durationMs", (object?)item.DurationMs ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$orientation", item.Orientation);
+            insCmd.Parameters.AddWithValue("$dateTaken", ToIso(item.DateTakenUtc));
+            insCmd.Parameters.AddWithValue("$dateSource", item.DateTakenSource);
+            insCmd.Parameters.AddWithValue("$importedAt", item.ImportedAtUtc.ToString("O"));
+            insCmd.Parameters.AddWithValue("$srcMod", ToIso(item.SourceModifiedAtUtc));
+            insCmd.Parameters.AddWithValue("$camMake", (object?)item.CameraMake ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$camModel", (object?)item.CameraModel ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$lat", (object?)item.Latitude ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$lon", (object?)item.Longitude ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$country", (object?)item.PlaceCountry ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$city", (object?)item.PlaceCity ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$desc", (object?)item.Description ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$rawJson", (object?)item.RawTakeoutJson ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$matchKey", (object?)item.TakeoutMatchKey ?? DBNull.Value);
+            insCmd.Parameters.AddWithValue("$waitingMeta", item.WaitingTakeoutMetadata ? 1 : 0);
+            insCmd.Parameters.AddWithValue("$fav", item.IsFavorite ? 1 : 0);
+            insCmd.Parameters.AddWithValue("$arch", item.IsArchived ? 1 : 0);
+            insCmd.Parameters.AddWithValue("$locked", item.IsLocked ? 1 : 0);
+            insCmd.Parameters.AddWithValue("$trashed", ToIso(item.TrashedAtUtc));
+            item.Id = Convert.ToInt64(insCmd.ExecuteScalar());
+        }
+
+        if (absorbedShortVideoId.HasValue)
+        {
+            using (var delFts = conn.CreateCommand())
+            {
+                delFts.Transaction = tx;
+                delFts.CommandText = "DELETE FROM media_ocr_fts WHERE media_id = $id;";
+                delFts.Parameters.AddWithValue("$id", absorbedShortVideoId.Value);
+                try { delFts.ExecuteNonQuery(); } catch { }
+            }
+            using (var delMed = conn.CreateCommand())
+            {
+                delMed.Transaction = tx;
+                delMed.CommandText = "DELETE FROM media_items WHERE id = $id;";
+                delMed.Parameters.AddWithValue("$id", absorbedShortVideoId.Value);
+                delMed.ExecuteNonQuery();
+            }
+        }
+
+        void LinkAlbum(long albId)
+        {
+            using var linkCmd = conn.CreateCommand();
+            linkCmd.Transaction = tx;
+            linkCmd.CommandText = """
+                INSERT OR IGNORE INTO album_media(album_id, media_id, added_at_utc)
+                VALUES ($albumId, $mediaId, $now);
+                """;
+            linkCmd.Parameters.AddWithValue("$albumId", albId);
+            linkCmd.Parameters.AddWithValue("$mediaId", item.Id);
+            linkCmd.Parameters.AddWithValue("$now", nowIso);
+            linkCmd.ExecuteNonQuery();
+        }
+
+        if (explicitAlbumId.HasValue)
+            LinkAlbum(explicitAlbumId.Value);
+
+        if (!string.IsNullOrWhiteSpace(takeoutAlbumName) && !targetIsLocked)
+        {
+            string trimmed = takeoutAlbumName.Trim();
+            long? albumId = null;
+            using (var findAlb = conn.CreateCommand())
+            {
+                findAlb.Transaction = tx;
+                findAlb.CommandText = "SELECT id, COALESCE(is_locked, 0) FROM albums WHERE name = $name COLLATE NOCASE LIMIT 1;";
+                findAlb.Parameters.AddWithValue("$name", trimmed);
+                using var r = findAlb.ExecuteReader();
+                if (r.Read())
+                {
+                    bool existingLocked = r.GetInt32(1) == 1;
+                    if (!existingLocked)
+                        albumId = r.GetInt64(0);
+                    else
+                        throw new InvalidOperationException($"Tên album \"{trimmed}\" đang được dùng ở vùng khác.");
+                }
+            }
+
+            if (!albumId.HasValue)
+            {
+                using var insAlb = conn.CreateCommand();
+                insAlb.Transaction = tx;
+                insAlb.CommandText = """
+                    INSERT INTO albums(name, created_at_utc, is_locked) VALUES ($name, $now, 0);
+                    SELECT last_insert_rowid();
+                    """;
+                insAlb.Parameters.AddWithValue("$name", trimmed);
+                insAlb.Parameters.AddWithValue("$now", nowIso);
+                albumId = Convert.ToInt64(insAlb.ExecuteScalar());
+            }
+
+            LinkAlbum(albumId.Value);
+        }
+
+        using (var stateCmd = conn.CreateCommand())
+        {
+            stateCmd.Transaction = tx;
+            stateCmd.CommandText = """
+                UPDATE import_items SET
+                    state = $state,
+                    target_relative_path = COALESCE($targetPath, target_relative_path),
+                    sha256 = COALESCE($sha, sha256),
+                    error_message = NULL,
+                    updated_at_utc = $now
+                WHERE id = $id;
+                """;
+            stateCmd.Parameters.AddWithValue("$id", importItemId);
+            stateCmd.Parameters.AddWithValue("$state", (int)ImportItemState.Committed);
+            stateCmd.Parameters.AddWithValue("$targetPath", targetRelativePath);
+            stateCmd.Parameters.AddWithValue("$sha", item.Sha256);
+            stateCmd.Parameters.AddWithValue("$now", nowIso);
+            stateCmd.ExecuteNonQuery();
+        }
+
+        if (matchedPendingMetadataId.HasValue)
+        {
+            using var delCmd = conn.CreateCommand();
+            delCmd.Transaction = tx;
+            delCmd.CommandText = "DELETE FROM pending_takeout_metadata WHERE id = $id;";
+            delCmd.Parameters.AddWithValue("$id", matchedPendingMetadataId.Value);
+            delCmd.ExecuteNonQuery();
+        }
+
+        return item.Id;
+    });
+
+    public void RetargetImportItemPaths(string oldRelativePath, string newRelativePath)
+    {
+        if (string.IsNullOrWhiteSpace(oldRelativePath) || string.IsNullOrWhiteSpace(newRelativePath))
+            return;
+
+        _factory.ExecuteWrite(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE import_items
+                SET target_relative_path = $newPath,
+                    updated_at_utc = $now
+                WHERE target_relative_path = $oldPath;
+                """;
+            cmd.Parameters.AddWithValue("$oldPath", oldRelativePath);
+            cmd.Parameters.AddWithValue("$newPath", newRelativePath);
+            cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+            cmd.ExecuteNonQuery();
+        });
+    }
+
+    public bool IsThumbnailReferencedByOtherMedia(string thumbnailRelativePath, long excludeMediaId)
+    {
+        if (string.IsNullOrWhiteSpace(thumbnailRelativePath))
+            return false;
+
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT EXISTS(
+                SELECT 1 FROM media_items
+                WHERE thumbnail_relative_path = $thumb
+                  AND id != $excludeId
+            );
+            """;
+        cmd.Parameters.AddWithValue("$thumb", thumbnailRelativePath);
+        cmd.Parameters.AddWithValue("$excludeId", excludeMediaId);
+        return Convert.ToInt64(cmd.ExecuteScalar()) != 0;
     }
 
     public void UpdateImportItemState(
@@ -851,9 +1151,8 @@ public sealed class VaultRepository
         string? tempPartRelativePath = null,
         string? targetRelativePath = null,
         string? sha256 = null,
-        string? errorMessage = null)
+        string? errorMessage = null) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE import_items SET
@@ -873,7 +1172,7 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$err", (object?)errorMessage ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<ImportItemRecord> GetUnfinishedImportItems()
     {
@@ -904,13 +1203,12 @@ public sealed class VaultRepository
         return list;
     }
 
-    public int MarkRunningJobsAsInterrupted()
+    public int MarkRunningJobsAsInterrupted() => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE import_jobs SET status = 'paused' WHERE status = 'running';";
         return cmd.ExecuteNonQuery();
-    }
+    });
 
     public bool MediaExistsByRelativePath(string relativePath)
     {
@@ -923,9 +1221,8 @@ public sealed class VaultRepository
 
     // --- Duplicates ---
 
-    public long InsertDuplicateCandidate(DuplicateCandidate candidate)
+    public long InsertDuplicateCandidate(DuplicateCandidate candidate) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO duplicate_candidates (
@@ -958,7 +1255,7 @@ public sealed class VaultRepository
 
         candidate.Id = Convert.ToInt64(cmd.ExecuteScalar());
         return candidate.Id;
-    }
+    });
 
     public string? GetDuplicateCandidateStatus(long candidateId)
     {
@@ -1096,11 +1393,8 @@ public sealed class VaultRepository
         return list;
     }
 
-    public void MarkDuplicateResolved(long candidateId, DuplicateDecisionAction action, string? note = null)
+    public void MarkDuplicateResolved(long candidateId, DuplicateDecisionAction action, string? note = null) => _factory.ExecuteWriteTransaction((conn, tx) =>
     {
-        using var conn = _factory.OpenConnection();
-        using var tx = conn.BeginTransaction();
-
         using (var upd = conn.CreateCommand())
         {
             upd.Transaction = tx;
@@ -1122,9 +1416,7 @@ public sealed class VaultRepository
             log.Parameters.AddWithValue("$note", (object?)note ?? DBNull.Value);
             log.ExecuteNonQuery();
         }
-
-        tx.Commit();
-    }
+    });
 
     public int GetDuplicateDecisionCount()
     {
@@ -1136,9 +1428,8 @@ public sealed class VaultRepository
 
     // --- Deferred Takeout Metadata ---
 
-    public void InsertPendingTakeoutMetadata(PendingTakeoutMetadata meta)
+    public void InsertPendingTakeoutMetadata(PendingTakeoutMetadata meta) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO pending_takeout_metadata (
@@ -1164,7 +1455,7 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$trash", meta.IsTrashed ? 1 : 0);
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<PendingTakeoutMetadata> FindPendingTakeoutMetadataByKey(string matchKey)
     {
@@ -1197,14 +1488,13 @@ public sealed class VaultRepository
         return list;
     }
 
-    public void DeletePendingTakeoutMetadata(long id)
+    public void DeletePendingTakeoutMetadata(long id) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "DELETE FROM pending_takeout_metadata WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", id);
         cmd.ExecuteNonQuery();
-    }
+    });
 
     // --- Backup & Stats ---
 
@@ -1226,9 +1516,8 @@ public sealed class VaultRepository
         source.BackupDatabase(dest);
     }
 
-    public void VacuumDatabase()
+    public void VacuumDatabase() => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
@@ -1249,7 +1538,7 @@ public sealed class VaultRepository
             cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
             cmd.ExecuteNonQuery();
         }
-    }
+    });
 
     public List<MediaItem> GetUnindexedMediaForSemantic(string modelId, bool reindexAll = false)
     {
@@ -1280,26 +1569,29 @@ public sealed class VaultRepository
 
     public void SaveSemanticEmbedding(long mediaId, string modelId, ReadOnlySpan<float> embedding)
     {
-        byte[] blob = new byte[embedding.Length * sizeof(float)];
+        int dim = embedding.Length;
+        byte[] blob = new byte[dim * sizeof(float)];
         Buffer.BlockCopy(embedding.ToArray(), 0, blob, 0, blob.Length);
 
-        using var conn = _factory.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO media_semantic_embeddings(media_id, model_id, dim, embedding, indexed_at_utc)
-            VALUES ($mid, $model, $dim, $blob, $now)
-            ON CONFLICT(media_id) DO UPDATE SET
-                model_id = excluded.model_id,
-                dim = excluded.dim,
-                embedding = excluded.embedding,
-                indexed_at_utc = excluded.indexed_at_utc;
-            """;
-        cmd.Parameters.AddWithValue("$mid", mediaId);
-        cmd.Parameters.AddWithValue("$model", modelId);
-        cmd.Parameters.AddWithValue("$dim", embedding.Length);
-        cmd.Parameters.AddWithValue("$blob", blob);
-        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
-        cmd.ExecuteNonQuery();
+        _factory.ExecuteWrite(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO media_semantic_embeddings(media_id, model_id, dim, embedding, indexed_at_utc)
+                VALUES ($mid, $model, $dim, $blob, $now)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    model_id = excluded.model_id,
+                    dim = excluded.dim,
+                    embedding = excluded.embedding,
+                    indexed_at_utc = excluded.indexed_at_utc;
+                """;
+            cmd.Parameters.AddWithValue("$mid", mediaId);
+            cmd.Parameters.AddWithValue("$model", modelId);
+            cmd.Parameters.AddWithValue("$dim", dim);
+            cmd.Parameters.AddWithValue("$blob", blob);
+            cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+            cmd.ExecuteNonQuery();
+        });
     }
 
     public List<(long MediaId, bool IsLocked, float[] Embedding)> LoadAllSemanticEmbeddings(string modelId)
@@ -1876,10 +2168,8 @@ public sealed class VaultRepository
         return (uf, up, tot);
     }
 
-    public void ResetAiScanFlags(bool resetFaces, bool resetPets)
+    public void ResetAiScanFlags(bool resetFaces, bool resetPets) => _factory.ExecuteWriteTransaction((conn, tx) =>
     {
-        using var conn = _factory.OpenConnection();
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
 
@@ -1899,30 +2189,26 @@ public sealed class VaultRepository
                 """;
             cmd.ExecuteNonQuery();
         }
-        tx.Commit();
-    }
+    });
 
-    public void MarkMediaFacesScanned(long mediaId)
+    public void MarkMediaFacesScanned(long mediaId) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET ai_faces_scanned = 1 WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void MarkMediaPetsScanned(long mediaId)
+    public void MarkMediaPetsScanned(long mediaId) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET ai_pets_scanned = 1 WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public long InsertMediaFace(MediaFaceRecord face)
+    public long InsertMediaFace(MediaFaceRecord face) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO media_faces (
@@ -1946,21 +2232,19 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$manual", face.IsManualOverride ? 1 : 0);
         cmd.Parameters.AddWithValue("$created", DateTime.UtcNow.ToString("O"));
         return Convert.ToInt64(cmd.ExecuteScalar());
-    }
+    });
 
-    public void UpdateFaceAvatarPath(long faceId, string avatarRelativePath)
+    public void UpdateFaceAvatarPath(long faceId, string avatarRelativePath) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_faces SET avatar_relative_path = $path WHERE id = $id;";
         cmd.Parameters.AddWithValue("$path", avatarRelativePath);
         cmd.Parameters.AddWithValue("$id", faceId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public long CreatePerson(string? name = null, long? coverFaceId = null)
+    public long CreatePerson(string? name = null, long? coverFaceId = null) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO people (name, cover_face_id, is_hidden, created_at_utc)
@@ -1971,11 +2255,10 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$cover", (object?)coverFaceId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         return Convert.ToInt64(cmd.ExecuteScalar());
-    }
+    });
 
-    public void AssignFaceToPerson(long faceId, long? personId, bool isManual = false)
+    public void AssignFaceToPerson(long faceId, long? personId, bool isManual = false) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE media_faces
@@ -1986,50 +2269,47 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$manual", isManual ? 1 : 0);
         cmd.Parameters.AddWithValue("$fid", faceId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void RenamePerson(long personId, string? newName)
+    public void RenamePerson(long personId, string? newName) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE people SET name = $name WHERE id = $id;";
         cmd.Parameters.AddWithValue("$name", string.IsNullOrWhiteSpace(newName) ? DBNull.Value : newName.Trim());
         cmd.Parameters.AddWithValue("$id", personId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void SetPersonHidden(long personId, bool hidden)
+    public void SetPersonHidden(long personId, bool hidden) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE people SET is_hidden = $h WHERE id = $id;";
         cmd.Parameters.AddWithValue("$h", hidden ? 1 : 0);
         cmd.Parameters.AddWithValue("$id", personId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public void MergePeople(long sourcePersonId, long targetPersonId)
     {
         if (sourcePersonId == targetPersonId)
             return;
 
-        using var conn = _factory.OpenConnection();
-        using var tx = conn.BeginTransaction();
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            UPDATE media_faces SET person_id = $target, is_manual_override = 1 WHERE person_id = $source;
-            DELETE FROM people WHERE id = $source;
-            """;
-        cmd.Parameters.AddWithValue("$target", targetPersonId);
-        cmd.Parameters.AddWithValue("$source", sourcePersonId);
-        cmd.ExecuteNonQuery();
-        tx.Commit();
+        _factory.ExecuteWriteTransaction((conn, tx) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                UPDATE media_faces SET person_id = $target, is_manual_override = 1 WHERE person_id = $source;
+                DELETE FROM people WHERE id = $source;
+                """;
+            cmd.Parameters.AddWithValue("$target", targetPersonId);
+            cmd.Parameters.AddWithValue("$source", sourcePersonId);
+            cmd.ExecuteNonQuery();
+        });
     }
 
-    public void RemoveMediaFromPerson(long personId, long mediaId)
+    public void RemoveMediaFromPerson(long personId, long mediaId) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE media_faces
@@ -2039,7 +2319,7 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$pid", personId);
         cmd.Parameters.AddWithValue("$mid", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<MediaFaceRecord> GetAllFacesForClustering()
     {
@@ -2150,11 +2430,8 @@ public sealed class VaultRepository
         return list;
     }
 
-    public void InsertMediaPets(long mediaId, IReadOnlyList<MediaPetRecord> pets)
+    public void InsertMediaPets(long mediaId, IReadOnlyList<MediaPetRecord> pets) => _factory.ExecuteWriteTransaction((conn, tx) =>
     {
-        using var conn = _factory.OpenConnection();
-        using var tx = conn.BeginTransaction();
-
         // Không ghi đè nếu người dùng đã bấm "Không phải thú cưng" (is_dismissed = 1)
         using (var checkCmd = conn.CreateCommand())
         {
@@ -2162,10 +2439,7 @@ public sealed class VaultRepository
             checkCmd.CommandText = "SELECT COUNT(1) FROM media_pets WHERE media_id = $mid AND is_dismissed = 1;";
             checkCmd.Parameters.AddWithValue("$mid", mediaId);
             if (Convert.ToInt32(checkCmd.ExecuteScalar()) > 0)
-            {
-                tx.Commit();
                 return;
-            }
         }
 
         using (var delCmd = conn.CreateCommand())
@@ -2194,18 +2468,15 @@ public sealed class VaultRepository
             ins.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
             ins.ExecuteNonQuery();
         }
+    });
 
-        tx.Commit();
-    }
-
-    public void DismissPetForMedia(long mediaId)
+    public void DismissPetForMedia(long mediaId) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_pets SET is_dismissed = 1 WHERE media_id = $mid;";
         cmd.Parameters.AddWithValue("$mid", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<PetCategorySummary> GetPetCategorySummaries()
     {
@@ -2326,16 +2597,15 @@ public sealed class VaultRepository
         return list;
     }
 
-    public void UpdateMediaPlace(long mediaId, string? city, string? country)
+    public void UpdateMediaPlace(long mediaId, string? city, string? country) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET place_city = $city, place_country = $country WHERE id = $id;";
         cmd.Parameters.AddWithValue("$city", string.IsNullOrWhiteSpace(city) ? DBNull.Value : city.Trim());
         cmd.Parameters.AddWithValue("$country", string.IsNullOrWhiteSpace(country) ? DBNull.Value : country.Trim());
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<PlaceGroup> GetPlaceGroups()
     {
@@ -2447,21 +2717,17 @@ public sealed class VaultRepository
         return (r.IsDBNull(0) ? 0 : r.GetInt32(0), r.IsDBNull(1) ? 0 : r.GetInt32(1));
     }
 
-    public void ResetDocumentScanFlags()
+    public void ResetDocumentScanFlags() => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE media_items SET ai_doc_scanned = 0 WHERE media_type != 1;
             """;
         cmd.ExecuteNonQuery();
-    }
+    });
 
-    public void SaveMediaOcrResult(long mediaId, string cleanedText, string normalizedText, bool isDocument)
+    public void SaveMediaOcrResult(long mediaId, string cleanedText, string normalizedText, bool isDocument) => _factory.ExecuteWriteTransaction((conn, tx) =>
     {
-        using var conn = _factory.OpenConnection();
-        using var tx = conn.BeginTransaction();
-
         using (var upd = conn.CreateCommand())
         {
             upd.Transaction = tx;
@@ -2499,19 +2765,16 @@ public sealed class VaultRepository
             insFts.Parameters.AddWithValue("$norm", normalizedText);
             insFts.ExecuteNonQuery();
         }
+    });
 
-        tx.Commit();
-    }
-
-    public void SetMediaDocumentManualOverride(long mediaId, bool isDocument)
+    public void SetMediaDocumentManualOverride(long mediaId, bool isDocument) => _factory.ExecuteWrite(conn =>
     {
-        using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE media_items SET is_document = $isDoc, is_doc_manual_override = 1 WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", mediaId);
         cmd.Parameters.AddWithValue("$isDoc", isDocument ? 1 : 0);
         cmd.ExecuteNonQuery();
-    }
+    });
 
     public List<MediaItem> QueryDocuments(string? filterMode = "docs", string? searchQuery = null, int limit = 100000)
     {

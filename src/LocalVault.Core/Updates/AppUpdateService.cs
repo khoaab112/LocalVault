@@ -283,26 +283,29 @@ public sealed class AppUpdateService
         Directory.CreateDirectory(updatesDir);
         string scriptPath = Path.Combine(updatesDir, "apply_update.ps1");
 
-        string vaultRootEsc = EscapePs(Path.GetFullPath(_paths.VaultRoot));
+        string vaultRootEsc = EscapePs(VaultPaths.NormalizeRootPath(_paths.VaultRoot));
         string srcAppEsc = EscapePs(Path.GetFullPath(sourceAppDir));
         string srcLauncherEsc = sourceLauncher is not null ? EscapePs(Path.GetFullPath(sourceLauncher)) : string.Empty;
         string srcModelsEsc = sourceModelsDir is not null ? EscapePs(Path.GetFullPath(sourceModelsDir)) : string.Empty;
         string updatesDirEsc = EscapePs(Path.GetFullPath(updatesDir));
+        string errorLogEsc = EscapePs(Path.Combine(_paths.LogsDirectory, "update_error.log"));
 
         var sb = new StringBuilder();
         sb.AppendLine("$ErrorActionPreference = 'Stop'");
+        sb.AppendLine("Set-Location $env:TEMP");
         sb.AppendLine($"$vaultRoot = '{vaultRootEsc}'");
         sb.AppendLine($"$srcApp = '{srcAppEsc}'");
         sb.AppendLine($"$srcLauncher = '{srcLauncherEsc}'");
         sb.AppendLine($"$srcModels = '{srcModelsEsc}'");
         sb.AppendLine($"$updatesDir = '{updatesDirEsc}'");
+        sb.AppendLine($"$errorLog = '{errorLogEsc}'");
         sb.AppendLine($"$targetPid = {currentProcessId}");
         sb.AppendLine("""
             for ($i = 0; $i -lt 60; $i++) {
                 if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
                 Start-Sleep -Milliseconds 300
             }
-            Start-Sleep -Milliseconds 500
+            Start-Sleep -Milliseconds 600
 
             $appDir = Join-Path $vaultRoot 'app'
             $oldApp = Join-Path $vaultRoot ('app_old_tmp_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -314,7 +317,17 @@ public sealed class AppUpdateService
                 Copy-Item (Join-Path $srcApp '*') $stagingApp -Recurse -Force
 
                 if (Test-Path $appDir) {
-                    Move-Item $appDir $oldApp -Force
+                    $movedOld = $false
+                    for ($retry = 0; $retry -lt 8; $retry++) {
+                        try {
+                            Move-Item $appDir $oldApp -Force
+                            $movedOld = $true
+                            break
+                        } catch {
+                            Start-Sleep -Milliseconds 500
+                        }
+                    }
+                    if (-not $movedOld) { throw "Không thể di chuyển thư mục app cũ (đang bị khóa bởi tiến trình khác)." }
                 }
                 Move-Item $stagingApp $appDir -Force
                 $swapped = $true
@@ -333,6 +346,11 @@ public sealed class AppUpdateService
                     Remove-Item $oldApp -Recurse -Force -ErrorAction SilentlyContinue
                 }
             } catch {
+                try {
+                    $logDir = Split-Path -Parent $errorLog
+                    if ($logDir) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+                    Add-Content -Path $errorLog -Value ("[" + (Get-Date -Format 'o') + "] Update failed: " + $_.Exception.Message)
+                } catch {}
                 if ($swapped -and (Test-Path $oldApp)) {
                     if (Test-Path $appDir) { Remove-Item $appDir -Recurse -Force -ErrorAction SilentlyContinue }
                     Move-Item $oldApp $appDir -Force -ErrorAction SilentlyContinue
@@ -342,9 +360,9 @@ public sealed class AppUpdateService
 
             $launcher = Join-Path $vaultRoot 'LocalVault.exe'
             if (Test-Path $launcher) {
-                Start-Process -FilePath $launcher
+                Start-Process -FilePath $launcher -WorkingDirectory $vaultRoot
             } else {
-                Start-Process -FilePath (Join-Path $appDir 'LocalVault.App.exe')
+                Start-Process -FilePath (Join-Path $appDir 'LocalVault.App.exe') -WorkingDirectory $appDir
             }
 
             Start-Sleep -Seconds 2
@@ -353,10 +371,12 @@ public sealed class AppUpdateService
 
         File.WriteAllText(scriptPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
 
+        // QUAN TRỌNG: Đặt WorkingDirectory = TEMP để powershell.exe KHÔNG giữ handle khóa lên thư mục app\ cần thay thế!
         Process.Start(new ProcessStartInfo
         {
             FileName = "powershell.exe",
             Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+            WorkingDirectory = Path.GetTempPath(),
             UseShellExecute = false,
             CreateNoWindow = true
         });

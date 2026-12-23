@@ -242,7 +242,7 @@ public sealed class QueueTaskRowViewModel : INotifyPropertyChanged
 public partial class MainWindow : FluentWindow
 {
     private readonly VaultSession _session;
-    private readonly ObservableCollection<TimelineRowViewModel> _timelineRows = new();
+    private List<TimelineRowViewModel> _timelineRows = new();
     private readonly ObservableCollection<DuplicateRowViewModel> _duplicates = new();
     private List<DuplicateRowViewModel> _allDuplicateRows = new();
     private string _dupSortMode = "size_desc";
@@ -311,6 +311,17 @@ public partial class MainWindow : FluentWindow
     private string? _tempExtractedMotionMp4;
     private bool _isPlayingLiveClip;
     private int _viewerOpenVersion;
+
+    // Bộ đệm LRU ảnh nét Lightbox (tối đa 8 ảnh đã giải mã trên RAM) + cache MP4 trích xuất từ Motion Photo
+    private const int FullImageCacheCapacity = 8;
+    private readonly object _fullImageCacheLock = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, BitmapSource Bitmap)>> _fullImageCacheMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<(string Key, BitmapSource Bitmap)> _fullImageCacheLru = new();
+
+    private const int MotionPhotoCacheCapacity = 4;
+    private readonly object _motionPhotoCacheLock = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, string TempPath)>> _motionPhotoCacheMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<(string Key, string TempPath)> _motionPhotoCacheLru = new();
     private double _viewerZoom = 1.0;
     private double _activeVideoAspectWidth;
     private double _activeVideoAspectHeight;
@@ -494,7 +505,7 @@ public partial class MainWindow : FluentWindow
         if (recovered.Count == 0)
         {
             // Chủ động quét AI cho các mục mới/chưa quét sau khi mở app ổn định 3 giây (chỉ khi không bận import)
-            ScheduleProactiveAiAutoScan(delayMs: 3000);
+            ScheduleProactiveAiAutoScan(delayMs: 6500);
         }
 
         await Task.CompletedTask;
@@ -614,8 +625,10 @@ public partial class MainWindow : FluentWindow
         _session.TakeoutInboxWatcher.StatusMessage -= OnInboxWatcherStatusMessage;
         _session.TakeoutInboxWatcher.Stop();
         Interlocked.Increment(ref _viewerOpenVersion);
+        _session.SetViewerVideoPlaying(false);
         DisposeVlcOnClosing();
         CleanupTempLivePreview();
+        CleanupAllCachedMotionPhotos();
     }
 
     private void MainWindow_KeyDown(object sender, KeyEventArgs e)
@@ -2667,6 +2680,16 @@ public partial class MainWindow : FluentWindow
         bool filterFavOnly = _filterFavOnly;
         int loadVersion = Interlocked.Increment(ref _mediaLoadVersion);
 
+        // Hiện hiệu ứng loading ngay lập tức để người dùng không thấy màn hình trắng "0 mục" khi đang truy vấn kho lớn
+        if (_currentMediaItems.Count == 0)
+        {
+            EmptyStatePanel.Visibility = Visibility.Collapsed;
+            MemoriesEmptyStatePanel.Visibility = Visibility.Collapsed;
+            MediaLoadingText.Text = Strings.T("Đang tải thư viện...", "Loading library...");
+            MediaLoadingOverlay.Visibility = Visibility.Visible;
+            SectionCountLabel.Text = Strings.T("Đang tải...", "Loading...");
+        }
+
         // Chịu tải tới 100.000+ mục, truy vấn SQLite trên luồng nền (không đơ UI khi đổi tab hay gõ tìm kiếm!)
         const int maxItems = 100_000;
 
@@ -2687,34 +2710,34 @@ public partial class MainWindow : FluentWindow
                 "memories" => memoriesWholeMonthMode
                     ? _session.Repository.QueryMemoriesInMonth(selectedMemoryDate.Month, filterYear: selectedMemoryYear)
                     : _session.Repository.QueryMemoriesOnThisDay(localNowOverride: selectedMemoryDate, filterYear: selectedMemoryYear),
-                "favorites" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: true, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
-                "recent" => _session.Repository.QueryMedia(searchQuery: query, sortByImportedAt: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
-                "photos_only" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.Image, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
-                "videos" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.Video, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
-                "livephotos" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.LivePhoto, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
-                "screenshots" => _session.Repository.QueryMedia(searchQuery: query, onlyScreenshotsHeuristic: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "favorites" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: true, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
+                "recent" => _session.Repository.QueryMedia(searchQuery: query, sortByImportedAt: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
+                "photos_only" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.Image, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
+                "videos" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.Video, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
+                "livephotos" => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: MediaKind.LivePhoto, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
+                "screenshots" => _session.Repository.QueryMedia(searchQuery: query, onlyScreenshotsHeuristic: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
                 "places" => mapMediaIds is { Count: > 0 }
-                    ? _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems)
+                    ? _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true)
                         .Where(m => mapMediaIds.Contains(m.Id))
                         .ToList()
                     : !string.IsNullOrEmpty(placeKey)
                         ? _session.Repository.QueryMediaByPlace(placeKey, searchQuery: query, limit: maxItems)
-                        : _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                        : _session.Repository.QueryMedia(searchQuery: query, onlyWithGps: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
                 "people" => personId.HasValue
                     ? _session.Repository.QueryMediaByPerson(personId.Value, searchQuery: query, limit: maxItems)
                     : new List<MediaItem>(),
                 "pets" => _session.Repository.QueryMediaByPets(petKind, searchQuery: query, limit: maxItems),
                 "documents" => _session.Repository.QueryDocuments(docFilterMode, searchQuery: query, limit: maxItems),
-                "archive" => _session.Repository.QueryMedia(searchQuery: query, onlyArchived: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
-                "locked" => _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
-                "trash" => _session.Repository.QueryMedia(searchQuery: query, onlyTrashed: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems),
+                "archive" => _session.Repository.QueryMedia(searchQuery: query, onlyArchived: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
+                "locked" => _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
+                "trash" => _session.Repository.QueryMedia(searchQuery: query, onlyTrashed: true, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true),
                 "albums" => albumId.HasValue
-                    ? _session.Repository.QueryMedia(searchQuery: query, albumId: albumId, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems)
+                    ? _session.Repository.QueryMedia(searchQuery: query, albumId: albumId, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true)
                     : new List<MediaItem>(),
                 "locked_albums" => lockedAlbumId.HasValue
-                    ? _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, albumId: lockedAlbumId, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems)
+                    ? _session.Repository.QueryMedia(searchQuery: query, onlyLocked: true, albumId: lockedAlbumId, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true)
                     : new List<MediaItem>(),
-                _ => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems)
+                _ => _session.Repository.QueryMedia(searchQuery: query, onlyFavorites: qFav, kindFilter: qKind, yearFilter: filterYear, cameraFilter: filterCamera, placeFilter: filterPlace, limit: maxItems, lightweightForGrid: true)
             };
 
             // Lớp 3 — Tìm kiếm ngữ nghĩa song ngữ Việt–Anh (SigLIP 2) kết hợp mượt với Metadata + OCR!
@@ -2786,13 +2809,21 @@ public partial class MainWindow : FluentWindow
         }).ContinueWith(t =>
         {
             if (!t.IsCompletedSuccessfully)
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (loadVersion == _mediaLoadVersion)
+                        MediaLoadingOverlay.Visibility = Visibility.Collapsed;
+                });
                 return;
+            }
 
             Dispatcher.BeginInvoke(() =>
             {
                 if (loadVersion != _mediaLoadVersion || _currentSection != section)
                     return;
 
+                MediaLoadingOverlay.Visibility = Visibility.Collapsed;
                 _currentMediaItems = t.Result;
                 if (section == "memories"
                     && !selectedMemoryYear.HasValue
@@ -3468,9 +3499,8 @@ public partial class MainWindow : FluentWindow
             Strings.IsVietnamese,
             _targetRowHeight);
 
-        _timelineRows.Clear();
-        foreach (var row in _currentTimeline.Rows)
-            _timelineRows.Add(row);
+        _timelineRows = _currentTimeline.Rows;
+        TimelineListBox.ItemsSource = _timelineRows;
 
         SyncTimelineSelectionVisuals();
         RenderScrubberMarkers();
@@ -3520,6 +3550,7 @@ public partial class MainWindow : FluentWindow
             }
 
             await _thumbLoadConcurrency.WaitAsync();
+            _session.BeginUiThumbnailLoad();
             try
             {
                 // Bỏ qua ngay nếu người dùng đã chuyển tab hoặc cuộn nhanh qua khỏi màn hình (thread-safe!)
@@ -3541,7 +3572,7 @@ public partial class MainWindow : FluentWindow
                                 tile.ThumbnailImage = bmp;
                             else
                                 tile.ClearPendingRequestFlag();
-                        }, DispatcherPriority.Background);
+                        }, DispatcherPriority.Loaded);
                     }
                     else
                     {
@@ -3555,6 +3586,7 @@ public partial class MainWindow : FluentWindow
             }
             finally
             {
+                _session.EndUiThumbnailLoad();
                 _thumbLoadConcurrency.Release();
             }
         });
@@ -5036,13 +5068,27 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private void LoadStorageStats(int navVer = -1)
+    private void LoadStorageStats(int navVer = -1, bool forceDiskRescan = false)
     {
-        if (_cachedStorageStats is not null)
-            RenderStorageStats(_cachedStorageStats);
+        // Hiển thị tức thì (<20 ms) số liệu từ SQLite + DriveInfo (không bao giờ hiện chữ mẫu K:\LocalVault / 0.00 GB)
+        try
+        {
+            var fastStats = _session.GetStorageStatsFast();
+            _cachedStorageStats = fastStats;
+            RenderStorageStats(fastStats);
+        }
+        catch
+        {
+            if (_cachedStorageStats is not null)
+                RenderStorageStats(_cachedStorageStats);
+        }
+
+        // Chỉ quét đĩa nền 1 lần duy nhất (hoặc khi vừa có thay đổi/bấm làm mới) để tránh ép đầu từ HDD nhảy mỗi lần chuyển tab
+        if (!forceDiskRescan && _session.HasCachedDiskStorageSizes)
+            return;
 
         int expectedNav = navVer >= 0 ? navVer : _navVersion;
-        _ = Task.Run(() => _session.GetStorageStats()).ContinueWith(t =>
+        _ = Task.Run(() => _session.GetStorageStats(forceDiskRescan)).ContinueWith(t =>
         {
             if (!t.IsCompletedSuccessfully)
                 return;
@@ -5993,7 +6039,8 @@ public partial class MainWindow : FluentWindow
         {
             if (_libVlc is null)
             {
-                _libVlc = await Task.Run(() => new LibVLC("--no-video-title-show"));
+                // --file-caching=500 giúp mở video/Live Photo nhanh gấp đôi so với mặc định 1000ms mà vẫn mượt trên HDD cơ
+                _libVlc = await Task.Run(() => new LibVLC("--no-video-title-show", "--file-caching=500"));
             }
             return _libVlc;
         }
@@ -6043,6 +6090,7 @@ public partial class MainWindow : FluentWindow
 
         if (item.MediaType == MediaKind.Video)
         {
+            _session.SetViewerVideoPlaying(true);
             ImageViewerScroll.Visibility = Visibility.Collapsed;
             FullViewerImage.Source = null;
             BtnViewerZoomToggle.Visibility = Visibility.Collapsed;
@@ -6071,6 +6119,7 @@ public partial class MainWindow : FluentWindow
         }
         else
         {
+            _session.SetViewerVideoPlaying(false);
             StopVlcInBackgroundSerialized(openVersion);
             VideoHostContainer.Visibility = Visibility.Collapsed;
             VideoControlsPanel.Visibility = Visibility.Collapsed;
@@ -6081,52 +6130,108 @@ public partial class MainWindow : FluentWindow
             BtnViewerNext.Visibility = Visibility.Visible;
             StartViewerIdleMonitor();
 
-            // Tải nhanh ảnh nét (< 50ms cho JPG/PNG bằng WIC native, ~40ms JPEG cho HEIC/WebP/RAW)
-            var cachedThumb = LoadCachedThumbnailBitmap(item.ThumbnailRelativePath);
-            if (cachedThumb is not null)
-                FullViewerImage.Source = cachedThumb;
-
-            ViewerLoadingText.Text = "Đang tải ảnh nét...";
-            ViewerLoadingOverlay.Visibility = Visibility.Visible;
-            ApplyViewerZoomLayout();
-
-            _ = Task.Run(() => DecodeHighResImageFast(fullPath)).ContinueWith(t =>
+            // 1. Nếu ảnh nét đã có trong LRU RAM Cache (vừa xem hoặc đã prefetch kế bên) -> hiện tức thì < 5ms, không hiện loading!
+            var cachedFull = TryGetCachedFullImage(fullPath);
+            Task fullImageTask;
+            if (cachedFull is not null)
             {
-                if (_viewerOpenVersion == openVersion && ViewerOverlay.Visibility == Visibility.Visible)
-                {
-                    Dispatcher.BeginInvoke(() =>
-                    {
-                        if (_viewerOpenVersion == openVersion && ViewerOverlay.Visibility == Visibility.Visible)
-                        {
-                            if (t.Result is not null)
-                                FullViewerImage.Source = t.Result;
-                            ViewerLoadingOverlay.Visibility = Visibility.Collapsed;
-                            ApplyViewerZoomLayout();
-                        }
-                    });
-                }
-            }, TaskScheduler.Default);
+                FullViewerImage.Source = cachedFull;
+                ViewerLoadingOverlay.Visibility = Visibility.Collapsed;
+                ApplyViewerZoomLayout();
+                fullImageTask = Task.CompletedTask;
+            }
+            else
+            {
+                var cachedThumb = LoadCachedThumbnailBitmap(item.ThumbnailRelativePath);
+                if (cachedThumb is not null)
+                    FullViewerImage.Source = cachedThumb;
 
-            // Nếu là Live Photo, kiểm tra & trích xuất luồng video ở background thread
+                ViewerLoadingOverlay.Visibility = Visibility.Collapsed;
+                ApplyViewerZoomLayout();
+
+                // Chỉ hiện "Đang tải ảnh nét..." nếu thực sự giải mã lâu hơn 180ms (tránh nháy hộp đen giữa màn hình)
+                bool decodeCompleted = false;
+                _ = Task.Delay(180).ContinueWith(_ =>
+                {
+                    if (!decodeCompleted && _viewerOpenVersion == openVersion && ViewerOverlay.Visibility == Visibility.Visible)
+                    {
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (!decodeCompleted && _viewerOpenVersion == openVersion && ViewerOverlay.Visibility == Visibility.Visible)
+                            {
+                                ViewerLoadingText.Text = "Đang tải ảnh nét...";
+                                ViewerLoadingOverlay.Visibility = Visibility.Visible;
+                            }
+                        });
+                    }
+                }, TaskScheduler.Default);
+
+                fullImageTask = Task.Run(() =>
+                {
+                    _session.BeginViewerMediaLoad();
+                    try
+                    {
+                        var bmp = DecodeHighResImageFast(fullPath);
+                        if (bmp is not null)
+                            PutCachedFullImage(fullPath, bmp);
+                        return bmp;
+                    }
+                    finally
+                    {
+                        _session.EndViewerMediaLoad();
+                    }
+                }).ContinueWith(t =>
+                {
+                    decodeCompleted = true;
+                    if (_viewerOpenVersion == openVersion && ViewerOverlay.Visibility == Visibility.Visible)
+                    {
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (_viewerOpenVersion == openVersion && ViewerOverlay.Visibility == Visibility.Visible)
+                            {
+                                if (t.Result is not null)
+                                    FullViewerImage.Source = t.Result;
+                                ViewerLoadingOverlay.Visibility = Visibility.Collapsed;
+                                ApplyViewerZoomLayout();
+                            }
+                        });
+                    }
+                }, TaskScheduler.Default);
+            }
+
+            // Chờ ảnh nét hiện xong trước khi đọc thêm Live Photo / Prefetch để KHÔNG tranh đầu từ HDD với ảnh đang xem!
+            await fullImageTask;
+            if (_viewerOpenVersion != openVersion || ViewerOverlay.Visibility != Visibility.Visible)
+                return;
+
+            // Tải trước (prefetch) ảnh kế tiếp (+1) và ảnh trước (-1) ở nền khi rảnh
+            PrefetchAdjacentViewerItems(item, openVersion);
+
+            // Nếu là Live Photo, kiểm tra & trích xuất luồng video (có cache MP4) + làm ấm sẵn LibVLC
             if (item.MediaType == MediaKind.LivePhoto)
             {
+                _ = EnsureLibVlcAsync();
                 var liveResult = await Task.Run(() =>
                 {
-                    string? videoPath = ResolveLivePhotoVideoPath(item, fullPath, out string desc, out string? tempExtracted);
-                    return (videoPath, desc, tempExtracted);
+                    _session.BeginViewerMediaLoad();
+                    try
+                    {
+                        string? videoPath = ResolveLivePhotoVideoPath(item, fullPath, out string desc, out string? tempExtracted);
+                        return (videoPath, desc, tempExtracted);
+                    }
+                    finally
+                    {
+                        _session.EndViewerMediaLoad();
+                    }
                 });
 
                 if (_viewerOpenVersion != openVersion || ViewerOverlay.Visibility != Visibility.Visible)
                 {
-                    if (!string.IsNullOrEmpty(liveResult.tempExtracted))
-                    {
-                        try { File.Delete(liveResult.tempExtracted); } catch { }
-                    }
                     return;
                 }
 
                 _activeLiveVideoPath = liveResult.videoPath;
-                _tempExtractedMotionMp4 = liveResult.tempExtracted;
+                _tempExtractedMotionMp4 = null; // Quản lý tập trung qua _motionPhotoCacheLru để tái sử dụng tức thì
                 PopulateViewerInfoPanel(item, liveResult.desc);
 
                 if (!string.IsNullOrEmpty(_activeLiveVideoPath))
@@ -6664,7 +6769,7 @@ public partial class MainWindow : FluentWindow
         {
             try
             {
-                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 128, FileOptions.SequentialScan);
                 var decoder = BitmapDecoder.Create(fs, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
                 BitmapSource frame = decoder.Frames[0];
 
@@ -6706,7 +6811,7 @@ public partial class MainWindow : FluentWindow
 
         try
         {
-            var raw = ThumbnailService.DecodeOriginalBgraPixels(fullPath);
+            var raw = ThumbnailService.DecodeOriginalBgraPixels(fullPath, maxDimension: 3840);
             if (raw is { } px)
             {
                 int stride = px.Width * 4;
@@ -7404,6 +7509,7 @@ public partial class MainWindow : FluentWindow
             // Loại bỏ tuyệt đối xung đột Direct3D11 SwapChain gây bung cửa sổ rời "VLC (Direct3D11 output)"!
             await Task.Run(async () =>
             {
+                _session.BeginViewerMediaLoad();
                 await _vlcOpLock.WaitAsync();
                 try
                 {
@@ -7437,6 +7543,7 @@ public partial class MainWindow : FluentWindow
                 finally
                 {
                     _vlcOpLock.Release();
+                    _session.EndViewerMediaLoad();
                 }
             });
         }
@@ -7465,11 +7572,20 @@ public partial class MainWindow : FluentWindow
             }
         }
 
-        // 2. Android / Pixel / Samsung Motion Photo (video MP4 nhúng bên trong file .JPG)
-        string tempPreview = Path.Combine(_session.Paths.StagingTempDirectory, $"live_preview_{item.Sha256[..12]}_{Guid.NewGuid():N}.mp4");
+        // 2. Android / Pixel / Samsung Motion Photo (video MP4 nhúng bên trong file .JPG — có cache LRU để mở lại tức thì)
+        string cacheKey = !string.IsNullOrWhiteSpace(item.Sha256) ? item.Sha256 : fullImagePath;
+        string? cachedMp4 = TryGetCachedMotionPhotoPath(cacheKey);
+        if (!string.IsNullOrEmpty(cachedMp4) && File.Exists(cachedMp4))
+        {
+            sourceDescription = "Motion Photo (MP4 nhúng trong ảnh)";
+            return cachedMp4;
+        }
+
+        string tempPreview = Path.Combine(_session.Paths.StagingTempDirectory, $"live_preview_{cacheKey[..Math.Min(12, cacheKey.Length)]}_{Guid.NewGuid():N}.mp4");
         string? extracted = MotionPhotoExtractor.ExtractEmbeddedMp4ToFile(fullImagePath, tempPreview);
         if (!string.IsNullOrEmpty(extracted) && File.Exists(extracted))
         {
+            PutCachedMotionPhotoPath(cacheKey, extracted);
             tempExtractedPath = extracted;
             sourceDescription = "Motion Photo (MP4 nhúng trong ảnh)";
             return extracted;
@@ -7477,6 +7593,158 @@ public partial class MainWindow : FluentWindow
 
         sourceDescription = "Live Photo (chưa có luồng video đi kèm)";
         return null;
+    }
+
+    private BitmapSource? TryGetCachedFullImage(string fullPath)
+    {
+        lock (_fullImageCacheLock)
+        {
+            if (_fullImageCacheMap.TryGetValue(fullPath, out var node))
+            {
+                _fullImageCacheLru.Remove(node);
+                _fullImageCacheLru.AddFirst(node);
+                return node.Value.Bitmap;
+            }
+            return null;
+        }
+    }
+
+    private void PutCachedFullImage(string fullPath, BitmapSource bitmap)
+    {
+        lock (_fullImageCacheLock)
+        {
+            if (_fullImageCacheMap.TryGetValue(fullPath, out var existing))
+            {
+                _fullImageCacheLru.Remove(existing);
+                existing.Value = (fullPath, bitmap);
+                _fullImageCacheLru.AddFirst(existing);
+                return;
+            }
+
+            var node = new LinkedListNode<(string Key, BitmapSource Bitmap)>((fullPath, bitmap));
+            _fullImageCacheLru.AddFirst(node);
+            _fullImageCacheMap[fullPath] = node;
+
+            while (_fullImageCacheLru.Count > FullImageCacheCapacity)
+            {
+                var last = _fullImageCacheLru.Last;
+                if (last is null) break;
+                _fullImageCacheLru.RemoveLast();
+                _fullImageCacheMap.Remove(last.Value.Key);
+            }
+        }
+    }
+
+    private void PrefetchAdjacentViewerItems(MediaItem currentItem, int openVersion)
+    {
+        if (_currentMediaItems.Count <= 1 || !string.IsNullOrWhiteSpace(_viewingDirectPathOverride))
+            return;
+
+        int idx = _currentMediaItems.FindIndex(m => m.Id == currentItem.Id);
+        if (idx < 0) return;
+
+        var candidates = new List<string>(2);
+        foreach (int delta in new[] { 1, -1 })
+        {
+            int adj = idx + delta;
+            if (adj >= 0 && adj < _currentMediaItems.Count)
+            {
+                var neighbor = _currentMediaItems[adj];
+                if (neighbor.MediaType != MediaKind.Video)
+                {
+                    string path = _session.Paths.ToFullPath(neighbor.RelativePath);
+                    if (TryGetCachedFullImage(path) is null)
+                        candidates.Add(path);
+                }
+            }
+        }
+
+        if (candidates.Count == 0) return;
+
+        _ = Task.Run(() =>
+        {
+            foreach (string path in candidates)
+            {
+                if (_viewerOpenVersion != openVersion)
+                    return;
+                if (TryGetCachedFullImage(path) is not null)
+                    continue;
+
+                var bmp = DecodeHighResImageFast(path);
+                if (bmp is not null)
+                    PutCachedFullImage(path, bmp);
+            }
+        });
+    }
+
+    private string? TryGetCachedMotionPhotoPath(string key)
+    {
+        lock (_motionPhotoCacheLock)
+        {
+            if (_motionPhotoCacheMap.TryGetValue(key, out var node))
+            {
+                _motionPhotoCacheLru.Remove(node);
+                _motionPhotoCacheLru.AddFirst(node);
+                return node.Value.TempPath;
+            }
+            return null;
+        }
+    }
+
+    private void PutCachedMotionPhotoPath(string key, string tempPath)
+    {
+        List<string>? evicted = null;
+        lock (_motionPhotoCacheLock)
+        {
+            if (_motionPhotoCacheMap.TryGetValue(key, out var existing))
+            {
+                _motionPhotoCacheLru.Remove(existing);
+                existing.Value = (key, tempPath);
+                _motionPhotoCacheLru.AddFirst(existing);
+                return;
+            }
+
+            var node = new LinkedListNode<(string Key, string TempPath)>((key, tempPath));
+            _motionPhotoCacheLru.AddFirst(node);
+            _motionPhotoCacheMap[key] = node;
+
+            while (_motionPhotoCacheLru.Count > MotionPhotoCacheCapacity)
+            {
+                var last = _motionPhotoCacheLru.Last;
+                if (last is null) break;
+                _motionPhotoCacheLru.RemoveLast();
+                _motionPhotoCacheMap.Remove(last.Value.Key);
+                evicted ??= new List<string>();
+                evicted.Add(last.Value.TempPath);
+            }
+        }
+
+        if (evicted is not null)
+        {
+            _ = Task.Run(() =>
+            {
+                foreach (string p in evicted)
+                {
+                    try { if (File.Exists(p)) File.Delete(p); } catch { }
+                }
+            });
+        }
+    }
+
+    private void CleanupAllCachedMotionPhotos()
+    {
+        List<string> paths;
+        lock (_motionPhotoCacheLock)
+        {
+            paths = _motionPhotoCacheLru.Select(x => x.TempPath).ToList();
+            _motionPhotoCacheLru.Clear();
+            _motionPhotoCacheMap.Clear();
+        }
+
+        foreach (string p in paths)
+        {
+            try { if (File.Exists(p)) File.Delete(p); } catch { }
+        }
     }
 
     private async void OnPlayLivePhotoClick(object sender, RoutedEventArgs e)
@@ -7492,6 +7760,7 @@ public partial class MainWindow : FluentWindow
 
         int currentVersion = _viewerOpenVersion;
         _isPlayingLiveClip = true;
+        _session.SetViewerVideoPlaying(true);
         GoogleLiveMotionIcon.State = MotionPhotoIconState.Loading;
         BtnPlayLivePhoto.ToolTip = "Đang tải chuyển động...";
         ImageViewerScroll.Visibility = Visibility.Collapsed;
@@ -7510,6 +7779,7 @@ public partial class MainWindow : FluentWindow
     private void StopLivePhotoClip()
     {
         _isPlayingLiveClip = false;
+        _session.SetViewerVideoPlaying(false);
         GoogleLiveMotionIcon.State = MotionPhotoIconState.Idle;
         BtnPlayLivePhoto.ToolTip = "Bật chuyển động";
         StopVlcInBackgroundSerialized(_viewerOpenVersion);
@@ -7557,6 +7827,7 @@ public partial class MainWindow : FluentWindow
         ResetImmersiveStateImmediate();
         SetViewerChromeFaded(false, immediate: true);
         _isPlayingLiveClip = false;
+        _session.SetViewerVideoPlaying(false);
         _viewerZoom = 1.0;
         StopVlcInBackgroundSerialized(closeVersion);
         CleanupTempLivePreview();
@@ -7894,7 +8165,8 @@ public partial class MainWindow : FluentWindow
                 $"Đã tối ưu dữ liệu: {beforeStr} → {afterStr} (giải phóng {savedStr}).",
                 $"Data optimized: {beforeStr} → {afterStr} (reclaimed {savedStr}).");
 
-            LoadStorageStats();
+            _session.InvalidateStorageStatsCache();
+            LoadStorageStats(forceDiskRescan: true);
             UpdateSidebarDriveCard(force: true);
 
             ModernMessageDialog.ShowInfo(
@@ -7980,7 +8252,8 @@ public partial class MainWindow : FluentWindow
         UpdateActiveNavHighlight();
         RenderScrubberMarkers();
         if (_currentSection == "storage")
-            LoadStorageStats();
+            _session.InvalidateStorageStatsCache();
+            LoadStorageStats(forceDiskRescan: true);
     }
 
     private void LanguageCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)

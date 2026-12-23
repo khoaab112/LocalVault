@@ -66,6 +66,75 @@ public sealed class ThumbnailService
         return null;
     }
 
+    /// <summary>
+    /// Tạo thumbnail WebP trực tiếp từ mảng byte trên RAM (tránh đọc ngược tệp ảnh từ HDD cơ).
+    /// </summary>
+    public async Task<string?> GenerateImageThumbnailFromMemoryAsync(
+        byte[] imageBytes,
+        string extension,
+        string sha256,
+        CancellationToken ct = default)
+    {
+        string relPath = VaultPaths.GetThumbnailRelativePath(sha256);
+        string destFullPath = _paths.ToFullPath(relPath);
+
+        if (File.Exists(destFullPath))
+            return relPath;
+
+        string? dir = Path.GetDirectoryName(destFullPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        string tempPath = destFullPath + ".part";
+        try
+        {
+            bool created = await Task.Run(() => GenerateImageThumbnailFromMemory(imageBytes, extension, tempPath), ct).ConfigureAwait(false);
+            if (created && File.Exists(tempPath))
+            {
+                File.Move(tempPath, destFullPath, overwrite: true);
+                return relPath;
+            }
+        }
+        catch { }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool GenerateImageThumbnailFromMemory(byte[] imageBytes, string ext, string tempOutputPath)
+    {
+        var readSettings = new MagickReadSettings();
+        if (ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+            ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
+        {
+            readSettings.SetDefine(MagickFormat.Jpeg, "size", $"{MaxThumbEdge * 2}x{MaxThumbEdge * 2}");
+        }
+
+        using var image = new MagickImage(imageBytes, readSettings);
+        image.AutoOrient();
+
+        if (image.Width > MaxThumbEdge || image.Height > MaxThumbEdge)
+        {
+            var geometry = new MagickGeometry(MaxThumbEdge, MaxThumbEdge)
+            {
+                IgnoreAspectRatio = false,
+                Greater = true
+            };
+            image.Thumbnail(geometry);
+        }
+
+        image.Quality = 80;
+        image.Format = MagickFormat.WebP;
+        image.Write(tempOutputPath);
+        return true;
+    }
+
     private static bool GenerateImageThumbnail(string sourceFullPath, string tempOutputPath)
     {
         var readSettings = new MagickReadSettings();
@@ -227,11 +296,21 @@ public sealed class ThumbnailService
     /// Giải mã 100% độ phân giải gốc (không resize, không nén lại JPEG) thành mảng pixel BGRA32 thô
     /// cho các định dạng HEIC/AVIF/WebP/RAW — giữ nguyên chất lượng ảnh gốc và nhanh hơn PNG gấp nhiều lần.
     /// </summary>
-    public static (byte[] BgraPixels, int Width, int Height)? DecodeOriginalBgraPixels(string sourceFullPath)
+    public static (byte[] BgraPixels, int Width, int Height)? DecodeOriginalBgraPixels(string sourceFullPath, uint maxDimension = 0)
     {
         using var image = new MagickImage(sourceFullPath);
         image.AutoOrient();
         image.ColorSpace = ColorSpace.sRGB;
+
+        if (maxDimension > 0 && (image.Width > maxDimension || image.Height > maxDimension))
+        {
+            var geometry = new MagickGeometry(maxDimension, maxDimension)
+            {
+                IgnoreAspectRatio = false,
+                Greater = true
+            };
+            image.Resize(geometry);
+        }
 
         int width = (int)image.Width;
         int height = (int)image.Height;

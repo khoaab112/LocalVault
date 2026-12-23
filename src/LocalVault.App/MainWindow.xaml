@@ -1306,6 +1306,14 @@
                     </Grid>
 
                     <!-- Modern Illustrated Empty State (for Album, Explore tabs & any empty section) -->
+                    <!-- Hiệu ứng đang tải thư viện (tránh màn hình trắng trống 0 mục khi đang đọc DB lớn) -->
+                    <StackPanel x:Name="MediaLoadingOverlay" Grid.ColumnSpan="2" Visibility="Collapsed"
+                                HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-30,0,0">
+                        <ui:ProgressRing IsIndeterminate="True" Width="36" Height="36" Margin="0,0,0,12" />
+                        <TextBlock x:Name="MediaLoadingText" Text="Đang tải thư viện..."
+                                   FontSize="13.5" FontWeight="Medium" Opacity="0.78" HorizontalAlignment="Center" />
+                    </StackPanel>
+
                     <StackPanel x:Name="EmptyStatePanel" Grid.ColumnSpan="2" Visibility="Collapsed"
                                 HorizontalAlignment="Center" VerticalAlignment="Center"
                                 MaxWidth="480" Margin="24,-18,24,24">

@@ -81,10 +81,13 @@ public sealed class SiglipSemanticSearchService : IDisposable
         }
     }
 
-    public SiglipSemanticSearchService(VaultPaths paths, VaultRepository repo)
+    private readonly Func<bool>? _shouldYieldForUi;
+
+    public SiglipSemanticSearchService(VaultPaths paths, VaultRepository repo, Func<bool>? shouldYieldForUi = null)
     {
         _paths = paths;
         _repo = repo;
+        _shouldYieldForUi = shouldYieldForUi;
     }
 
     public (int IndexedCount, int TotalActiveCount) GetIndexCounts() =>
@@ -330,6 +333,9 @@ public sealed class SiglipSemanticSearchService : IDisposable
             {
                 for (int i = 0; i < total; i++)
                 {
+                    while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
+                        Thread.Sleep(120);
+
                     if (ct.IsCancellationRequested)
                     {
                         PublishProgress(new SemanticIndexProgress

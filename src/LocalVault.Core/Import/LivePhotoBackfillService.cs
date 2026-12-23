@@ -81,6 +81,31 @@ public sealed class LivePhotoBackfillService
 
             try
             {
+                // Nếu ảnh gốc (.jpg Motion Photo) đã nhúng sẵn đúng luồng MP4 (khớp SHA-256 100%) -> bỏ bản .mp4 rời thừa + thumbnail dư!
+                string? embeddedSha = MotionPhotoExtractor.ComputeEmbeddedMp4Sha256(imgFull);
+                if (!string.IsNullOrEmpty(embeddedSha) &&
+                    string.Equals(embeddedSha, vid.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    ClearReadOnlySafe(vidFull);
+                    try { File.Delete(vidFull); } catch { }
+                    if (!string.IsNullOrWhiteSpace(vid.ThumbnailRelativePath) &&
+                        !_repo.IsThumbnailReferencedByOtherMedia(vid.ThumbnailRelativePath, vid.Id))
+                    {
+                        try
+                        {
+                            string thumbFull = _paths.ToFullPath(vid.ThumbnailRelativePath);
+                            if (File.Exists(thumbFull)) File.Delete(thumbFull);
+                        }
+                        catch { }
+                    }
+                    _repo.RetargetImportItemPaths(vid.RelativePath, matchedImg.RelativePath);
+                    if (matchedImg.MediaType != MediaKind.LivePhoto)
+                        _repo.PromoteImageToEmbeddedLivePhoto(matchedImg.Id);
+                    _repo.DeleteMediaRecordPermanently(vid.Id);
+                    upgradedCount++;
+                    continue;
+                }
+
                 string imgDir = Path.GetDirectoryName(imgFull) ?? _paths.MediaDirectory;
                 string imgStem = Path.GetFileNameWithoutExtension(imgFull);
                 string targetLiveFull = EnsureUnique(Path.Combine(imgDir, $"{imgStem}_live{vid.Extension}"));
@@ -89,6 +114,17 @@ public sealed class LivePhotoBackfillService
                 File.Move(vidFull, targetLiveFull, overwrite: false);
                 string liveRel = _paths.ToRelativePosixPath(targetLiveFull);
 
+                if (!string.IsNullOrWhiteSpace(vid.ThumbnailRelativePath) &&
+                    !_repo.IsThumbnailReferencedByOtherMedia(vid.ThumbnailRelativePath, vid.Id))
+                {
+                    try
+                    {
+                        string thumbFull = _paths.ToFullPath(vid.ThumbnailRelativePath);
+                        if (File.Exists(thumbFull)) File.Delete(thumbFull);
+                    }
+                    catch { }
+                }
+                _repo.RetargetImportItemPaths(vid.RelativePath, liveRel);
                 _repo.AttachLiveVideoToImage(matchedImg.Id, liveRel, vid.DurationMs, vid.Sha256, vid.FileSize);
                 _repo.DeleteMediaRecordPermanently(vid.Id);
                 upgradedCount++;

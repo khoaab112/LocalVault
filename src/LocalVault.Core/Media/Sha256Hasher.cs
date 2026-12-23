@@ -71,6 +71,36 @@ public static class Sha256Hasher
     }
 
     /// <summary>
+    /// Đọc toàn bộ stream vào RAM (dùng cho ảnh &lt;= 32 MB) đồng thời tính SHA-256 trong 1 lượt đọc duy nhất,
+    /// tránh ghi/đọc ngược tệp .part trên HDD cơ.
+    /// </summary>
+    public static async Task<(byte[] Data, string Sha256)> ReadAndHashToMemoryAsync(
+        Stream sourceStream,
+        int expectedLength,
+        CancellationToken ct = default)
+    {
+        using var ms = expectedLength > 0 ? new MemoryStream(expectedLength) : new MemoryStream();
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+        try
+        {
+            int read;
+            while ((read = await sourceStream.ReadAsync(buffer.AsMemory(0, BufferSize), ct).ConfigureAwait(false)) > 0)
+            {
+                hasher.AppendData(buffer, 0, read);
+                ms.Write(buffer, 0, read);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        string sha = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+        return (ms.ToArray(), sha);
+    }
+
+    /// <summary>
     /// Sao chép từ stream nguồn ra tệp đích (.part) đồng thời tính SHA-256 trong một lượt đọc duy nhất.
     /// </summary>
     public static async Task<(string Sha256, long BytesWritten)> CopyAndHashAsync(

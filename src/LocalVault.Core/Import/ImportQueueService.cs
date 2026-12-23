@@ -427,6 +427,9 @@ public sealed class ImportQueueService : IDisposable
                 }
                 BroadcastSnapshot(force: true);
 
+                var speedWindow = new Queue<(long TickMs, long Bytes)>();
+                long? transferStartedTickMs = null;
+
                 var progress = new Progress<ImportProgressInfo>(p =>
                 {
                     int deltaImported = 0;
@@ -451,12 +454,33 @@ public sealed class ImportQueueService : IDisposable
                             task.DuplicateFiles = p.DuplicateCount;
                         }
 
-                        if (task.StartedAtUtc.HasValue && task.ProcessedBytes > 0)
+                        if (task.ProcessedBytes > 0)
                         {
-                            double elapsed = (DateTime.UtcNow - task.StartedAtUtc.Value).TotalSeconds - task.AccumulatedPausedSeconds;
-                            if (elapsed > 0.25)
+                            long nowMs = Environment.TickCount64;
+                            transferStartedTickMs ??= nowMs;
+                            speedWindow.Enqueue((nowMs, task.ProcessedBytes));
+                            while (speedWindow.Count > 2 && nowMs - speedWindow.Peek().TickMs > 5000)
+                                speedWindow.Dequeue();
+
+                            double speed = 0;
+                            if (speedWindow.Count >= 2)
                             {
-                                double speed = task.ProcessedBytes / elapsed;
+                                var oldest = speedWindow.Peek();
+                                double winSec = (nowMs - oldest.TickMs) / 1000.0;
+                                long winBytes = task.ProcessedBytes - oldest.Bytes;
+                                if (winSec >= 0.35 && winBytes > 0)
+                                    speed = winBytes / winSec;
+                            }
+
+                            if (speed <= 0 && task.StartedAtUtc.HasValue)
+                            {
+                                double elapsed = (DateTime.UtcNow - task.StartedAtUtc.Value).TotalSeconds - task.AccumulatedPausedSeconds;
+                                if (elapsed > 0.25)
+                                    speed = task.ProcessedBytes / elapsed;
+                            }
+
+                            if (speed > 0)
+                            {
                                 task.BytesPerSecond = speed;
                                 long remaining = Math.Max(0, task.TotalBytes - task.ProcessedBytes);
                                 task.EstimatedRemaining = speed > 1024 ? TimeSpan.FromSeconds(remaining / speed) : null;
@@ -551,7 +575,7 @@ public sealed class ImportQueueService : IDisposable
 
                 if (_pendingQueue.IsEmpty)
                 {
-                    try { _connectionFactory.CheckpointAndFlush(); } catch { }
+                    try { _connectionFactory.CheckpointAndFlush(truncate: false); } catch { }
                 }
 
                 BroadcastSnapshot(force: true);
