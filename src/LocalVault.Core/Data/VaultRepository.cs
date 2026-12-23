@@ -383,6 +383,120 @@ public sealed class VaultRepository
         cmd.ExecuteNonQuery();
     });
 
+    private const string LightweightMediaColumns = """
+        m.id, m.sha256, m.partial_hash, m.perceptual_hash, m.relative_path,
+        m.live_video_relative_path, m.live_video_sha256, m.live_video_file_size,
+        m.live_pair_key, m.thumbnail_relative_path, m.original_file_name,
+        m.media_type, m.extension, m.file_size, m.width, m.height,
+        m.duration_ms, m.orientation, m.date_taken_utc, m.date_taken_source,
+        m.imported_at_utc, m.source_modified_at_utc, m.camera_make, m.camera_model,
+        m.latitude, m.longitude, m.place_country, m.place_city, m.description,
+        NULL AS raw_takeout_json, m.takeout_match_key, m.waiting_takeout_metadata,
+        m.is_favorite, m.is_archived, m.is_locked, m.is_document,
+        NULL AS ocr_text, m.trashed_at_utc
+        """;
+
+    public sealed record YearBucketInfo(
+        int Year,
+        int Month,
+        int StartOffset,
+        int Count,
+        int PhotoCount = 0,
+        int VideoCount = 0,
+        int LivePhotoCount = 0);
+
+    /// <summary>
+    /// v1.0.0: Truy vấn Khung xương Năm-Tháng siêu nhẹ (GROUP BY YYYY-MM, ~100 dòng cho 10 năm)
+    /// kèm tổng chính xác Ảnh / Video / Live Photos của toàn tab để thanh Scrubber hiện đủ Tháng + Năm và nhảy cóc tức thì.
+    /// </summary>
+    public List<YearBucketInfo> GetYearBuckets(
+        MediaKind? kindFilter = null,
+        bool onlyFavorites = false,
+        bool onlyArchived = false,
+        bool onlyTrashed = false,
+        bool onlyLocked = false,
+        long? albumId = null)
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+
+        var clauses = new List<string>();
+        string join = string.Empty;
+
+        if (albumId.HasValue)
+        {
+            join = "INNER JOIN album_media am ON am.media_id = m.id";
+            clauses.Add("am.album_id = $albumId");
+            cmd.Parameters.AddWithValue("$albumId", albumId.Value);
+        }
+
+        if (onlyTrashed)
+        {
+            clauses.Add("m.trashed_at_utc IS NOT NULL");
+        }
+        else if (onlyLocked)
+        {
+            clauses.Add("m.trashed_at_utc IS NULL");
+            clauses.Add("COALESCE(m.is_locked, 0) = 1");
+        }
+        else
+        {
+            clauses.Add("m.trashed_at_utc IS NULL");
+            clauses.Add("COALESCE(m.is_locked, 0) = 0");
+            if (onlyArchived)
+                clauses.Add("m.is_archived = 1");
+            else if (!albumId.HasValue && !onlyFavorites)
+                clauses.Add("m.is_archived = 0");
+        }
+
+        if (onlyFavorites)
+            clauses.Add("m.is_favorite = 1");
+
+        if (kindFilter.HasValue)
+        {
+            clauses.Add("m.media_type = $kind");
+            cmd.Parameters.AddWithValue("$kind", (int)kindFilter.Value);
+        }
+
+        string where = clauses.Count > 0 ? "WHERE " + string.Join(" AND ", clauses) : string.Empty;
+        cmd.CommandText = $"""
+            SELECT substr(COALESCE(m.date_taken_utc, m.imported_at_utc), 1, 7) AS ym,
+                   COUNT(*) AS cnt,
+                   SUM(CASE WHEN m.media_type = 0 THEN 1 ELSE 0 END) AS img_cnt,
+                   SUM(CASE WHEN m.media_type = 1 THEN 1 ELSE 0 END) AS vid_cnt,
+                   SUM(CASE WHEN m.media_type = 2 THEN 1 ELSE 0 END) AS live_cnt
+            FROM media_items m
+            {join}
+            {where}
+            GROUP BY ym
+            ORDER BY ym DESC;
+            """;
+
+        var result = new List<YearBucketInfo>();
+        int runningOffset = 0;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            string ym = r.IsDBNull(0) ? string.Empty : r.GetString(0);
+            int yr = 0, mo = 0;
+            if (ym.Length >= 7 &&
+                int.TryParse(ym.AsSpan(0, 4), out int parsedYr) &&
+                int.TryParse(ym.AsSpan(5, 2), out int parsedMo))
+            {
+                yr = parsedYr;
+                mo = parsedMo;
+            }
+            int cnt = r.GetInt32(1);
+            if (cnt <= 0) continue;
+            int imgCnt = r.IsDBNull(2) ? 0 : r.GetInt32(2);
+            int vidCnt = r.IsDBNull(3) ? 0 : r.GetInt32(3);
+            int liveCnt = r.IsDBNull(4) ? 0 : r.GetInt32(4);
+            result.Add(new YearBucketInfo(yr, mo, runningOffset, cnt, imgCnt, vidCnt, liveCnt));
+            runningOffset += cnt;
+        }
+        return result;
+    }
+
     public List<MediaItem> QueryMedia(
         string? searchQuery = null,
         MediaKind? kindFilter = null,
@@ -485,18 +599,7 @@ public sealed class VaultRepository
             : "ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC, m.id DESC";
 
         string selectCols = lightweightForGrid
-            ? """
-              m.id, m.sha256, m.partial_hash, m.perceptual_hash, m.relative_path,
-              m.live_video_relative_path, m.live_video_sha256, m.live_video_file_size,
-              m.live_pair_key, m.thumbnail_relative_path, m.original_file_name,
-              m.media_type, m.extension, m.file_size, m.width, m.height,
-              m.duration_ms, m.orientation, m.date_taken_utc, m.date_taken_source,
-              m.imported_at_utc, m.source_modified_at_utc, m.camera_make, m.camera_model,
-              m.latitude, m.longitude, m.place_country, m.place_city, m.description,
-              NULL AS raw_takeout_json, m.takeout_match_key, m.waiting_takeout_metadata,
-              m.is_favorite, m.is_archived, m.is_locked, m.is_document,
-              NULL AS ocr_text, m.trashed_at_utc
-              """
+            ? LightweightMediaColumns
             : "m.*";
 
         cmd.CommandText = $"""
@@ -1655,13 +1758,13 @@ public sealed class VaultRepository
         using (var conn = _factory.OpenConnection())
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = """
-                SELECT * FROM media_items
-                WHERE trashed_at_utc IS NULL
-                  AND COALESCE(is_locked, 0) = 0
-                  AND is_archived = 0
-                  AND substr(COALESCE(date_taken_utc, imported_at_utc), 6, 5) IN ($dPrev, $dCurr, $dNext)
-                ORDER BY COALESCE(date_taken_utc, imported_at_utc) DESC, id DESC;
+            cmd.CommandText = $"""
+                SELECT {LightweightMediaColumns} FROM media_items m
+                WHERE m.trashed_at_utc IS NULL
+                  AND COALESCE(m.is_locked, 0) = 0
+                  AND m.is_archived = 0
+                  AND substr(COALESCE(m.date_taken_utc, m.imported_at_utc), 6, 5) IN ($dPrev, $dCurr, $dNext)
+                ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC, m.id DESC;
                 """;
             cmd.Parameters.AddWithValue("$dPrev", prevMmDd);
             cmd.Parameters.AddWithValue("$dCurr", currMmDd);
@@ -1684,6 +1787,50 @@ public sealed class VaultRepository
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Truy vấn siêu nhẹ chỉ để hiện badge & tooltip nút Kỷ niệm ở sidebar (chỉ đọc cột ngày từ index, không SELECT *).
+    /// </summary>
+    public (int Count, List<int> Years) QueryMemoriesOnThisDaySummary(DateTime? localNowOverride = null)
+    {
+        DateTime today = (localNowOverride ?? DateTime.Now).Date;
+        string prevMmDd = today.AddDays(-1).ToString("MM-dd");
+        string currMmDd = today.ToString("MM-dd");
+        string nextMmDd = today.AddDays(1).ToString("MM-dd");
+
+        int count = 0;
+        var years = new HashSet<int>();
+
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT COALESCE(date_taken_utc, imported_at_utc)
+            FROM media_items
+            WHERE trashed_at_utc IS NULL
+              AND COALESCE(is_locked, 0) = 0
+              AND is_archived = 0
+              AND substr(COALESCE(date_taken_utc, imported_at_utc), 6, 5) IN ($dPrev, $dCurr, $dNext);
+            """;
+        cmd.Parameters.AddWithValue("$dPrev", prevMmDd);
+        cmd.Parameters.AddWithValue("$dCurr", currMmDd);
+        cmd.Parameters.AddWithValue("$dNext", nextMmDd);
+
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            if (r.IsDBNull(0)) continue;
+            var dt = ParseIso(r.GetString(0));
+            if (!dt.HasValue) continue;
+            DateTime localDt = dt.Value.ToLocalTime();
+            if (localDt.Year < today.Year && localDt.Month == today.Month && localDt.Day == today.Day)
+            {
+                count++;
+                years.Add(localDt.Year);
+            }
+        }
+
+        return (count, years.OrderByDescending(y => y).ToList());
     }
 
     public sealed record MemoriesDateSummary(
@@ -1711,13 +1858,13 @@ public sealed class VaultRepository
         using (var conn = _factory.OpenConnection())
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = """
-                SELECT * FROM media_items
-                WHERE trashed_at_utc IS NULL
-                  AND COALESCE(is_locked, 0) = 0
-                  AND is_archived = 0
-                  AND substr(COALESCE(date_taken_utc, imported_at_utc), 6, 2) IN ($mPrev, $mCurr, $mNext)
-                ORDER BY COALESCE(date_taken_utc, imported_at_utc) DESC, id DESC;
+            cmd.CommandText = $"""
+                SELECT {LightweightMediaColumns} FROM media_items m
+                WHERE m.trashed_at_utc IS NULL
+                  AND COALESCE(m.is_locked, 0) = 0
+                  AND m.is_archived = 0
+                  AND substr(COALESCE(m.date_taken_utc, m.imported_at_utc), 6, 2) IN ($mPrev, $mCurr, $mNext)
+                ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC, m.id DESC;
                 """;
             cmd.Parameters.AddWithValue("$mPrev", mPrev);
             cmd.Parameters.AddWithValue("$mCurr", mCurr);
@@ -2413,7 +2560,7 @@ public sealed class VaultRepository
             ? string.Empty
             : " AND (m.original_file_name LIKE $q OR COALESCE(m.description,'') LIKE $q)";
         cmd.CommandText = $"""
-            SELECT DISTINCT m.* FROM media_items m
+            SELECT DISTINCT {LightweightMediaColumns} FROM media_items m
             INNER JOIN media_faces f ON f.media_id = m.id
             WHERE f.person_id = $pid AND m.trashed_at_utc IS NULL AND m.is_locked = 0{searchSql}
             ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC
@@ -2512,6 +2659,20 @@ public sealed class VaultRepository
         return list;
     }
 
+    public int GetTotalPetsMediaCount()
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT COUNT(DISTINCT m.id)
+            FROM media_pets p
+            INNER JOIN media_items m ON m.id = p.media_id
+            WHERE p.is_dismissed = 0 AND m.trashed_at_utc IS NULL AND m.is_locked = 0;
+            """;
+        object? res = cmd.ExecuteScalar();
+        return res is null || res == DBNull.Value ? 0 : Convert.ToInt32(res);
+    }
+
     public List<MediaItem> QueryMediaByPets(string? petKindFilter = null, string? searchQuery = null, int limit = 2000)
     {
         var list = new List<MediaItem>();
@@ -2524,7 +2685,7 @@ public sealed class VaultRepository
             ? string.Empty
             : " AND (m.original_file_name LIKE $q OR COALESCE(m.description,'') LIKE $q)";
         cmd.CommandText = $"""
-            SELECT DISTINCT m.* FROM media_items m
+            SELECT DISTINCT {LightweightMediaColumns} FROM media_items m
             INNER JOIN media_pets p ON p.media_id = m.id
             WHERE p.is_dismissed = 0 AND m.trashed_at_utc IS NULL AND m.is_locked = 0{kindSql}{searchSql}
             ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC
@@ -2660,11 +2821,11 @@ public sealed class VaultRepository
             : " AND (original_file_name LIKE $q OR COALESCE(description,'') LIKE $q)";
 
         cmd.CommandText = $"""
-            SELECT * FROM media_items
-            WHERE latitude IS NOT NULL AND longitude IS NOT NULL
-              AND trashed_at_utc IS NULL AND is_locked = 0
+            SELECT {LightweightMediaColumns} FROM media_items m
+            WHERE m.latitude IS NOT NULL AND m.longitude IS NOT NULL
+              AND m.trashed_at_utc IS NULL AND m.is_locked = 0
               AND {placeClause}{searchSql}
-            ORDER BY COALESCE(date_taken_utc, imported_at_utc) DESC
+            ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC
             LIMIT $limit;
             """;
         if (placeKey != "__unknown_gps__")
@@ -2776,6 +2937,26 @@ public sealed class VaultRepository
         cmd.ExecuteNonQuery();
     });
 
+    public (int DocsCount, int HasTextCount) GetDocumentFilterCounts()
+    {
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT
+                SUM(CASE WHEN is_document = 1 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN ocr_text IS NOT NULL AND TRIM(ocr_text) != '' THEN 1 ELSE 0 END)
+            FROM media_items
+            WHERE trashed_at_utc IS NULL AND is_locked = 0;
+            """;
+        using var r = cmd.ExecuteReader();
+        if (!r.Read())
+            return (0, 0);
+        return (
+            r.IsDBNull(0) ? 0 : r.GetInt32(0),
+            r.IsDBNull(1) ? 0 : r.GetInt32(1)
+        );
+    }
+
     public List<MediaItem> QueryDocuments(string? filterMode = "docs", string? searchQuery = null, int limit = 100000)
     {
         var list = new List<MediaItem>();
@@ -2812,7 +2993,7 @@ public sealed class VaultRepository
         }
 
         cmd.CommandText = $"""
-            SELECT m.* FROM media_items m
+            SELECT {LightweightMediaColumns} FROM media_items m
             WHERE m.trashed_at_utc IS NULL AND m.is_locked = 0{filterSql}{searchSql}
             ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC, m.id DESC
             LIMIT $limit;

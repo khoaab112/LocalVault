@@ -49,11 +49,8 @@ public partial class App : Application
         var splash = CreateSplashWindow(vaultRoot);
         splash.Show();
 
-        // Nạp LibVLC ở luồng nền thay vì chặn hiển thị cửa sổ chính
-        _ = Task.Run(() =>
-        {
-            try { LibVLCSharp.Shared.Core.Initialize(); } catch { }
-        });
+        // v1.0.0: Không nạp LibVLC lúc khởi động (cold start) để nhường 100% I/O đĩa cho Thư viện;
+        // LibVLC sẽ được lazy-init ngay khi người dùng mở video hoặc Live Photo đầu tiên.
 
         try
         {

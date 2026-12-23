@@ -4,7 +4,7 @@ namespace LocalVault.Core.Data;
 
 public static class SchemaMigrator
 {
-    public const int LatestSchemaVersion = 9;
+    public const int LatestSchemaVersion = 10;
 
     public static void EnsureSchema(SqliteConnectionFactory factory)
     {
@@ -65,6 +65,11 @@ public static class SchemaMigrator
         if (currentVersion < 9)
         {
             ApplyV9(conn);
+        }
+
+        if (currentVersion < 10)
+        {
+            ApplyV10(conn);
         }
     }
 
@@ -456,6 +461,30 @@ public static class SchemaMigrator
             sb.AppendLine("ALTER TABLE media_items ADD COLUMN live_video_file_size INTEGER NULL;");
         sb.AppendLine("INSERT INTO schema_migrations(version, applied_at_utc) VALUES (9, datetime('now'));");
         cmd.CommandText = sb.ToString();
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyV10(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            CREATE INDEX IF NOT EXISTS idx_media_library_feed
+                ON media_items(trashed_at_utc, is_locked, is_archived, date_taken_utc DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_gps_place
+                ON media_items(place_city, date_taken_utc DESC)
+                WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND trashed_at_utc IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_media_doc_active
+                ON media_items(is_document, date_taken_utc DESC)
+                WHERE trashed_at_utc IS NULL AND is_locked = 0;
+            CREATE INDEX IF NOT EXISTS idx_media_pets_active
+                ON media_pets(is_dismissed, pet_kind, media_id);
+            CREATE INDEX IF NOT EXISTS idx_media_faces_person_media
+                ON media_faces(person_id, media_id);
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (10, datetime('now'));
+            """;
         cmd.ExecuteNonQuery();
         tx.Commit();
     }

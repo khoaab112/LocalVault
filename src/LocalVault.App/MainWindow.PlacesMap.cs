@@ -66,15 +66,26 @@ public partial class MainWindow
         PlacesMapWebView.Visibility = hide ? Visibility.Hidden : Visibility.Visible;
     }
 
-    private async void ShowPlacesMapAsync(int navVer)
+    private long _placesMapCacheWriteVersion = -1;
+
+    private async void ShowPlacesMapAsync(int navVer, bool forceReload = false)
     {
         PlacesMapPanel.Visibility = Visibility.Visible;
         PlacesMapWebView.Visibility = Visibility.Visible;
         PlacesMapFallback.Visibility = Visibility.Collapsed;
 
-        // Fetch GPS media items off UI thread
+        long curWriteVer = _session.ConnectionFactory.WriteVersion;
+        if (!forceReload && _placesMapReady && _placesMapCacheWriteVersion == curWriteVer && _cachedGpsMapItems.Count > 0)
+        {
+            SectionCountLabel.Text = Strings.T(
+                $"{_cachedGpsMapItems.Count:N0} mục có GPS • {_placeGroups.Count} địa điểm",
+                $"{_cachedGpsMapItems.Count:N0} geotagged • {_placeGroups.Count} places");
+            return;
+        }
+
+        // v1.0.0: Dùng lightweightForGrid để không kéo theo raw_takeout_json & ocr_text khổng lồ khi mở bản đồ!
         var gpsItems = await Task.Run(() =>
-            _session.Repository.QueryMedia(onlyWithGps: true, limit: 100_000)
+            _session.Repository.QueryMedia(onlyWithGps: true, limit: 100_000, lightweightForGrid: true)
                 .Where(m => m.Latitude.HasValue && m.Longitude.HasValue)
                 .ToList());
 
@@ -82,6 +93,7 @@ public partial class MainWindow
             return;
 
         _cachedGpsMapItems = gpsItems;
+        _placesMapCacheWriteVersion = curWriteVer;
         SectionCountLabel.Text = Strings.T(
             $"{gpsItems.Count:N0} mục có GPS • {_placeGroups.Count} địa điểm",
             $"{gpsItems.Count:N0} geotagged • {_placeGroups.Count} places");

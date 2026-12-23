@@ -99,7 +99,9 @@ public partial class MainWindow : FluentWindow
 
             _lastDeployedVaultRoot = plan.CanLaunchExisting ? vp.VaultRoot : null;
             BtnLaunchNow.Visibility = plan.CanLaunchExisting ? Visibility.Visible : Visibility.Collapsed;
-            BtnDeploy.IsEnabled = plan.CanExecuteDeploy;
+            BtnDeploy.IsEnabled = plan.CanExecuteDeploy || plan.Kind == DeployPlanKind.UpToDate;
+            BtnDeploy.Appearance = plan.Kind == DeployPlanKind.UpToDate ? ControlAppearance.Secondary : ControlAppearance.Primary;
+            BtnDeploy.Icon = new SymbolIcon(plan.Kind == DeployPlanKind.UpToDate ? SymbolRegular.ArrowClockwise20 : SymbolRegular.Rocket20);
 
             switch (plan.Kind)
             {
@@ -122,9 +124,9 @@ public partial class MainWindow : FluentWindow
 
                 case DeployPlanKind.UpToDate:
                     ModeTitleText.Text = $"Đã là phiên bản mới nhất ({installedVer})";
-                    ModeDescText.Text = $"Thư mục {vp.VaultRoot} đang chạy cùng phiên bản với bộ cài này — không cần cập nhật lại.";
-                    ModeSafetyText.Text = "✓ Bạn có thể bấm 'Mở LocalVault ngay' để sử dụng ứng dụng.";
-                    BtnDeploy.Content = "Đã mới nhất";
+                    ModeDescText.Text = $"Thư mục {vp.VaultRoot} đang chạy cùng phiên bản với bộ cài này. Bạn có thể bấm 'Nạp lại' nếu muốn cập nhật bản vá/tối ưu mới nhất.";
+                    ModeSafetyText.Text = "✓ Nạp lại chỉ thay tệp ứng dụng & sao lưu DB, tuyệt đối giữ nguyên toàn bộ ảnh/video.";
+                    BtnDeploy.Content = $"Nạp lại ({payloadVer})";
                     break;
 
                 case DeployPlanKind.DowngradeBlocked:
@@ -170,7 +172,7 @@ public partial class MainWindow : FluentWindow
         }
 
         var plan = PortableDeployerService.InspectDeploymentPlan(payloadDir, targetRoot);
-        if (!plan.CanExecuteDeploy)
+        if (!plan.CanExecuteDeploy && plan.Kind != DeployPlanKind.UpToDate)
         {
             UpdateModePreview();
             return;
