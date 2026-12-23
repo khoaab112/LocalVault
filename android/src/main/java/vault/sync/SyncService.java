@@ -1,0 +1,445 @@
+package vault.sync;
+
+import android.app.*;
+import android.content.*;
+import android.database.*;
+import android.net.*;
+import android.os.*;
+import android.provider.MediaStore;
+import org.json.*;
+import java.io.*;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+import static android.Manifest.permission.*;
+import static android.provider.MediaStore.MediaColumns.*;
+
+public class SyncService extends Service {
+    static volatile boolean visible,dirty;
+    record Transfer(int done,int count,long sent,int remaining,int percent,double speed,String album,long start){}
+    static volatile Transfer transfer;
+    static volatile long contact;
+    private String currentAlbum="";
+    private int uploaded;
+    static volatile String status="Chờ kết nối";
+    static volatile String pairingMessage="";
+    static volatile long pairingUntil;
+    static volatile boolean pairing;
+    private void pairingNotice(String message, boolean waiting){
+        pairing=waiting;
+        pairingMessage=message;
+        pairingUntil=waiting?Long.MAX_VALUE:SystemClock.elapsedRealtime()+12000;
+        new Handler(Looper.getMainLooper()).post(()->{
+            if(visible)android.widget.Toast.makeText(this,message,android.widget.Toast.LENGTH_LONG).show();
+        });
+    }
+
+    private void pair(String invite){
+        try{
+            JSONObject qr=new JSONObject(invite);
+            if(!qr.getString("code").matches("[0-9A-F]{48}") || !qr.getString("pin").matches("[0-9A-F]{64}"))
+                throw new JSONException("QR");
+            status="Đã quét QR · Đang kết nối với PC";
+            Lan other=new Lan(prefs,qr.getString("pin"));
+            other.find(qr.getJSONArray("ips"));
+            status="Đang chờ xác nhận từ máy chủ";
+            pairingNotice(status,true);
+            JSONObject paired=other.post("pair",identity.json().put("code",qr.getString("code")));
+            String token=paired.getString("token"),pc=paired.getString("vault");
+            if(!token.matches("[0-9A-F]{64}"))throw new IOException();
+            SharedPreferences.Editor edit=prefs.edit().putString("token",token).putString("vault",pc)
+                .putString("pin",qr.getString("pin")).remove("config").remove("scan");
+            for(String k:prefs.getAll().keySet())if(k.startsWith("edit:"))edit.remove(k);
+            if(!edit.commit())throw new IOException();
+            lan=other;dirty=true;
+            status="Đã ghép nối thành công với "+pc;
+        }catch(JSONException e){status="Mã QR không hợp lệ. Hãy quét mã từ LocalVault.";}
+        catch(SecurityException e){status="PC từ chối hoặc mã QR đã hết hạn. Hãy tạo mã mới.";}
+        catch(java.net.SocketTimeoutException e){status="Hết thời gian chờ xác nhận. Hãy quét mã mới.";}
+        catch(Exception e){status="Không thể ghép nối. Kiểm tra mạng LAN và thử lại.";}
+        pairingNotice(status,false);
+        history(status);
+    }
+    boolean hasEdits(){return prefs.getAll().keySet().stream().anyMatch(k->k.startsWith("edit:"));}
+    static boolean allowed(Context c){
+        return c.checkSelfPermission(ACCESS_MEDIA_LOCATION)==0 && (Build.VERSION.SDK_INT>=33?
+            c.checkSelfPermission(READ_MEDIA_IMAGES)==0&&c.checkSelfPermission(READ_MEDIA_VIDEO)==0:
+            c.checkSelfPermission(READ_EXTERNAL_STORAGE)==0);
+    }
+    private final ExecutorService worker=Executors.newSingleThreadExecutor();
+    private final FolderCovers covers=new FolderCovers();
+    private final ContentObserver observer=new ContentObserver(null){
+        @Override public void onChange(boolean self){dirty=true;}
+    };
+    private SharedPreferences prefs;
+    private DeviceIdentity identity;
+    private Lan lan;
+    private JSONObject config;
+    private boolean running;
+    private volatile boolean foreground,queued;
+    static volatile boolean backgroundBlocked;
+    private static final long RETRY_WINDOW=10*60_000L;
+    private long retryUntil;
+    private int revision=-1;
+    private long lastScan,lastReport,started,sent,total;
+    private int done,count,errors;
+    private PowerManager.WakeLock wake;
+    private final byte[] buffer=new byte[2*1024*1024];
+    private final LinkedHashMap<String,List<Item>> folders=new LinkedHashMap<>();
+    record Item(Uri uri,JSONObject meta){}
+    @Override public IBinder onBind(Intent intent){return null;}
+    public void onCreate(){
+        super.onCreate();
+        prefs=getSharedPreferences("vault",MODE_PRIVATE);
+        identity=new DeviceIdentity(this);
+        getSystemService(NotificationManager.class).createNotificationChannel(
+            new NotificationChannel("sync","Sao lưu",NotificationManager.IMPORTANCE_LOW));
+        wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalVault:Sync");
+        wake.setReferenceCounted(false);
+        getContentResolver().registerContentObserver(MediaStore.Files.getContentUri("external"),true,observer);
+    }
+    public synchronized int onStartCommand(Intent intent,int flags,int id){
+        // Enter foreground while the Activity can still start a dataSync service.
+        // A null intent is a system restart of an interrupted foreground service.
+        if(prefs.contains("token")||prefs.contains("invite")){
+            queued=true;
+            if(!foreground)promote(intent==null?"Đang kết nối lại":status);
+        }
+        if(!running){running=true;worker.execute(this::loop);}
+        return foreground?START_STICKY:START_NOT_STICKY;
+    }
+    @Override public void onTimeout(int startId,int type){
+        history("Android đã giới hạn thời gian chạy nền. Mở ứng dụng để tiếp tục.");
+        worker.shutdownNow();
+        backgroundOff();
+        stopSelf();
+    }
+    public void onDestroy(){
+        transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();super.onDestroy();
+    }
+    synchronized void backgroundOff(){
+        if(wake.isHeld())wake.release();
+        if(foreground)stopForeground(STOP_FOREGROUND_REMOVE);
+        foreground=false;
+    }
+    Notification notification(String text){
+        Notification.Builder builder=new Notification.Builder(this,"sync").setContentTitle("LocalVault Sync")
+            .setSmallIcon(android.R.drawable.stat_sys_upload).setContentText(text).setOngoing(true).setOnlyAlertOnce(true)
+            .setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE))
+            .setProgress(count,done,false);
+        if(Build.VERSION.SDK_INT>=31)builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        return builder.build();
+    }
+    synchronized void promote(String text){
+        if(foreground||worker.isShutdown())return;
+        try{
+            startForeground(1,notification(text));
+            foreground=true; backgroundBlocked=false;
+        }catch(RuntimeException e){
+            backgroundBlocked=true;
+            android.util.Log.w("LocalVault","Không thể chạy nền",e);
+        }
+    }
+    synchronized void progress(String text){
+        status=text;
+        if(foreground)getSystemService(NotificationManager.class).notify(1,notification(text));
+    }
+    static final Object eventLock=new Object();
+    void event(String title,String type,int files,long bytes,int failures){
+        try{
+            synchronized(eventLock){
+            JSONArray log=new JSONArray(prefs.getString("events","[]"));
+            log.put(new JSONObject().put("uid",UUID.randomUUID().toString()).put("time",System.currentTimeMillis()).put("title",title)
+                .put("type",type).put("files",files).put("bytes",bytes).put("errors",failures));
+            if(log.length()>300)log.remove(0);
+            prefs.edit().putString("events",log.toString()).apply();
+            }
+        }catch(JSONException ignored){}
+    }
+    void history(String text){
+        event(text,text.startsWith("Đã ghép")?"info":"error",0,0,text.startsWith("Đã ghép")?0:1);
+    }
+
+    boolean keepRunning(){
+        return queued||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
+    }
+    private boolean localPreview;
+    void loop(){
+        while(!worker.isShutdown() && (visible || foreground && keepRunning())){
+            try{
+                queued=false;
+                if(visible && prefs.getBoolean("background",false))promote(status);
+                if(prefs.contains("invite")){
+                    String invite=prefs.getString("invite","");
+                    prefs.edit().remove("invite").apply();
+                    covers.cancel();
+                    pair(invite);
+                }
+                if(!prefs.contains("token"))break;
+                if(!localPreview && allowed(this) && prefs.contains("config")){
+                    localPreview=true;
+                    try{
+                        catalog();
+                        covers.refresh(getContentResolver(),folders,null);
+                    }catch(Exception ignored){ folders.clear(); }
+                }
+                if(lan==null){
+                    if(!status.startsWith("Kiểm tra"))status="Đang tìm PC";
+                    Lan pc=new Lan(prefs,prefs.getString("pin",""));
+                    pc.find(null);lan=pc;dirty=true;
+                }
+                sync();
+                retryUntil=0;
+                if(hasEdits()||dirty&&!config.optBoolean("paused"))queued=true;
+            }catch(InterruptedIOException e){
+                dirty=true;
+                if(retryUntil==0)retryUntil=SystemClock.elapsedRealtime()+RETRY_WINDOW;
+                if(e instanceof java.net.SocketTimeoutException){contact=0;lan=null;status="Chờ kết nối";}
+            }catch(Exception e){
+                dirty=true;
+                if(retryUntil==0&&e instanceof IOException)retryUntil=SystemClock.elapsedRealtime()+RETRY_WINDOW;
+                String msg=e instanceof SecurityException?e.getMessage():
+                    e instanceof IOException&&e.getMessage()!=null&&e.getMessage().startsWith("Kiểm tra")?e.getMessage():"Đang tìm PC";
+                if(!msg.equals(status)||!prefs.contains("token"))history(msg);
+                if(transfer!=null)event("Gián đoạn khi sao lưu","pause",uploaded,sent,0);
+                status=msg;contact=0;lan=null;
+            }finally{
+                transfer=null;
+                if(wake.isHeld())wake.release();
+                synchronized(this){
+                    if(!keepRunning())backgroundOff();
+                    else progress(status);
+                }
+            }
+            try{Thread.sleep(2500);}catch(InterruptedException e){break;}
+        }
+        new Handler(Looper.getMainLooper()).post(()->{
+            running=false;
+            if((visible||foreground&&keepRunning())&&(prefs.contains("token")||prefs.contains("invite"))&&!worker.isShutdown())onStartCommand(null,0,0);
+            else stopSelf();
+        });
+    }
+
+    void configure(JSONObject q)throws Exception{
+        config=lan.post("config",q);contact=SystemClock.elapsedRealtime();
+        prefs.edit().putString("config",config.toString()).apply();
+    }
+    void report(String text,boolean error)throws Exception{
+        progress(text);
+        configure(new JSONObject().put("status",text).put("error",error));
+    }
+    void sync()throws Exception{
+        configure(new JSONObject().put("identity",identity.json()));
+        int original=config.getInt("revision");
+        Map<String,?> edits=prefs.getAll();
+        JSONObject selections=new JSONObject();
+        for(Map.Entry<String,?> entry:edits.entrySet()){
+            String key=entry.getKey();
+            if(!key.startsWith("edit:"))continue;
+            JSONObject edit=new JSONObject(entry.getValue().toString());
+            if(lan.folderBatch&&edit.has("album")&&edit.getInt("revision")==original){
+                selections.put(edit.getString("album"),edit.getBoolean("selected"));
+                continue;
+            }
+            if(edit.getInt("revision")==original)edit.put("revision",config.getInt("revision"));
+            configure(edit);
+            if(entry.getValue().equals(prefs.getString(key,"")))prefs.edit().remove(key).apply();
+            dirty=true;
+        }
+        if(selections.length()>0){
+            configure(new JSONObject().put("revision",config.getInt("revision")).put("selections",selections));
+            SharedPreferences.Editor clear=prefs.edit();
+            for(Iterator<String> it=selections.keys();it.hasNext();){
+                String key="edit:"+it.next();
+                if(edits.get(key).equals(prefs.getString(key,"")))clear.remove(key);
+            }
+            clear.apply();dirty=true;
+        }
+        if(!allowed(this)){dirty=false;report("Thiếu quyền đọc ảnh, video hoặc vị trí gốc",true);return;}
+        boolean paused=config.optBoolean("paused");
+        boolean needsCharge=prefs.getBoolean("charging",false)&&!getSystemService(BatteryManager.class).isCharging();
+        if(!dirty && !folders.isEmpty())covers.shareIfRequested(lan);
+        if(!paused&&!needsCharge&&("Chờ cắm sạc".equals(status)||"Đã tạm dừng".equals(status)))dirty=true;
+        boolean verify=prefs.getBoolean("verify",false)||config.optInt("scan")!=prefs.getInt("scan",0);
+        if(!dirty&&!verify&&revision==config.getInt("revision")&&SystemClock.elapsedRealtime()-lastScan<120000)return;
+        dirty=false;
+        count=done=errors=0;
+        if(!paused&&!needsCharge){
+            if(visible)promote("Đang đối chiếu");
+            if(foreground)wake.acquire(6*3600000L);
+        }
+        report("Đang đối chiếu",false);
+        JSONArray catalog=catalog();
+        configure(new JSONObject().put("albums",catalog));
+        revision=config.getInt("revision");
+        covers.refresh(getContentResolver(),folders,lan);
+        if(paused||config.optBoolean("paused")){if(!prefs.getBoolean("wasPaused",false))event("Tạm dừng sao lưu","pause",0,0,0);prefs.edit().putBoolean("wasPaused",true).apply();report("Đã tạm dừng",false);lastScan=SystemClock.elapsedRealtime();return;}
+        prefs.edit().putBoolean("wasPaused",false).apply();
+        if(needsCharge){report("Chờ cắm sạc",false);lastScan=SystemClock.elapsedRealtime();return;}
+        List<Item> selected=new ArrayList<>();
+        JSONObject results=new JSONObject();
+        JSONArray albums=config.getJSONArray("albums");
+        boolean missing=false;
+        for(int i=0;i<albums.length();i++){
+            JSONObject a=albums.getJSONObject(i);
+            if(a.getBoolean("selected")){
+                List<Item> files=folders.get(a.getString("id"));
+                results.put(a.getString("id"),files==null?"Không tìm thấy album":"Đã sao lưu toàn bộ");
+                if(files!=null)selected.addAll(files);else missing=true;
+            }
+        }
+        lastScan=SystemClock.elapsedRealtime();
+        if(selected.isEmpty()){report(missing?"Không tìm thấy album đã chọn":"Chọn album để sao lưu",missing);return;}
+        count=selected.size();done=errors=0;sent=total=0;lastReport=0;
+        String firstIssue="";
+        List<Item> pending=new ArrayList<>();
+        for(int i=0;i<count;i+=300){
+            if(interrupt())return;
+            JSONArray batch=new JSONArray();
+            int end=Math.min(i+300,count);
+            for(int j=i;j<end;j++)batch.put(selected.get(j).meta);
+            JSONArray states=lan.post("compare",new JSONObject().put("files",batch).put("verify",verify)).getJSONArray("states");
+            for(int j=i;j<end;j++){
+                Item item=selected.get(j);
+                if(states.getString(j-i).equals("hash")){pending.add(item);total+=item.meta.getLong("size");}
+                else if(states.getString(j-i).equals("unsupported")){
+                    if(errors==0)firstIssue="Không hỗ trợ "+item.meta.optString("name");
+                    errors++;results.put(item.meta.getString("album"),"Có tệp không hỗ trợ");
+                }
+                else if(states.getString(j-i).equals("deleted")){
+                    done++;results.put(item.meta.getString("album"),"Đã bỏ qua tệp bị xóa trên PC");
+                }
+                else done++;
+            }
+        }
+        uploaded=0;currentAlbum="";started=SystemClock.elapsedRealtime();
+        if(!pending.isEmpty()&&(visible||foreground)){
+            if(visible)promote("Đang sao lưu");
+            progress("Đang sao lưu");
+        }
+        if(!pending.isEmpty())reportTransfer();
+        for(Item item:pending){
+            if(interrupt())return;
+            try{
+                currentAlbum=item.meta.optString("album");
+                if(!upload(item))results.put(currentAlbum,"Đã bỏ qua tệp bị xóa trên PC");
+                done++;
+            }catch(FileNotFoundException|EOFException e){
+                if(errors==0)firstIssue="Không đọc được "+item.meta.optString("name");
+                errors++;results.put(item.meta.getString("album"),"Còn tệp lỗi");
+            }catch(IOException e){
+                if(e.getMessage()==null||!e.getMessage().startsWith("PC từ chối"))throw e;
+                if(errors==0)firstIssue=item.meta.optString("name")+" · "+e.getMessage();
+                errors++;results.put(item.meta.getString("album"),"Còn tệp lỗi");
+            }
+        }
+        if(!allowed(this)||missing){
+            if(errors==0)firstIssue="Kiểm tra quyền truy cập ảnh và video trên điện thoại";
+            errors++;
+        }
+        String result=errors==0?"Đã sao lưu tất cả · "+done+" tệp":"Còn tệp lỗi · "+errors;
+        if(!hasEdits()){
+            int completedScan=config.getInt("scan");
+            if(interrupt())return;
+            progress(result);
+            configure(new JSONObject().put("results",results).put("revision",revision).put("status",result).put("error",errors>0));
+            if(config.getInt("revision")!=revision)dirty=true;
+            if(!pending.isEmpty()||errors>0){
+                event("Sao lưu lên "+prefs.getString("vault","PC")+(firstIssue.isEmpty()?"":" · "+firstIssue),errors>0?"error":"done",uploaded,sent,errors);
+            }
+            prefs.edit().putInt("scan",completedScan).putBoolean("verify",false).apply();
+        }
+    }
+    boolean interrupt(){
+        if(worker.isShutdown()||hasEdits()||prefs.contains("invite")||(!visible&&!foreground)
+            ||config.optBoolean("paused")||revision!=config.optInt("revision")){
+            dirty=true;return true;
+        }
+        return false;
+    }
+
+    JSONArray catalog()throws Exception{
+        folders.clear();
+        ContentResolver resolver=getContentResolver();
+        String[] columns={_ID,DISPLAY_NAME,SIZE,DATE_MODIFIED,RELATIVE_PATH,VOLUME_NAME,MediaStore.Files.FileColumns.MEDIA_TYPE};
+        try(Cursor c=resolver.query(MediaStore.Files.getContentUri("external"),columns,
+            "media_type IN (1,3) AND is_pending=0 AND _size>0",null,DATE_MODIFIED+" DESC, "+_ID+" DESC")){
+            if(c==null)throw new IOException();
+            while(c.moveToNext()){
+                String volume=c.getString(5);
+                String folder=volume+"/"+c.getString(4);
+                long id=c.getLong(0);
+                Uri base=c.getInt(6)==1?MediaStore.Images.Media.getContentUri(volume):MediaStore.Video.Media.getContentUri(volume);
+                Uri uri=MediaStore.setRequireOriginal(ContentUris.withAppendedId(base,id));
+                JSONObject f=new JSONObject().put("id",volume+"/"+id).put("album",folder).put("name",c.getString(1))
+                    .put("size",c.getLong(2)).put("modified",c.getLong(3));
+                folders.computeIfAbsent(folder,k->new ArrayList<>()).add(new Item(uri,f));
+            }
+        }
+        JSONArray result=new JSONArray();
+        for(Map.Entry<String,List<Item>> entry:folders.entrySet()){
+            long bytes=0;
+            for(Item item:entry.getValue())bytes+=item.meta.getLong("size");
+            String path=entry.getKey();
+            result.put(new JSONObject().put("id",path).put("name",path.substring(path.indexOf('/')+1))
+                .put("count",entry.getValue().size()).put("bytes",bytes));
+        }
+        return result;
+    }
+
+    InputStream open(Uri uri)throws Exception{
+        InputStream in=getContentResolver().openInputStream(uri);
+        if(in==null)throw new FileNotFoundException();
+        return in;
+    }
+    void reportTransfer()throws Exception{
+        lastReport=SystemClock.elapsedRealtime();
+        double speed=sent*1000d/Math.max(1,lastReport-started);
+        transfer=new Transfer(done,count,sent,count-done,(int)(100d*done/Math.max(1,count)),speed,currentAlbum,System.currentTimeMillis()-lastReport+started);
+        String text=String.format(Locale.getDefault(),"Đang sao lưu %d/%d · %.1f MB",done,count,sent/1048576d);
+        if(speed>0)text+=String.format(Locale.getDefault()," · %.1f MB/s · ~%d s",speed/1048576,(long)(Math.max(0,total-sent)/speed));
+        progress(text);
+        configure(new JSONObject().put("status",text).put("progress",new JSONObject()
+            .put("done",done).put("count",count).put("sent",sent).put("total",total).put("speed",speed)));
+    }
+    boolean upload(Item item)throws Exception{
+        MessageDigest sha=MessageDigest.getInstance("SHA-256");
+        long size=item.meta.getLong("size"),read=0;
+        try(InputStream in=open(item.uri)){
+            for(int n;(n=in.read(buffer))!=-1;){
+                if(interrupt())throw new InterruptedIOException();
+                sha.update(buffer,0,n);read+=n;
+                if(SystemClock.elapsedRealtime()-lastReport>=3000)reportTransfer();
+            }
+        }
+        if(size!=read)throw new EOFException();
+        String hash=Lan.hex(sha.digest());
+        JSONObject next=lan.post("begin",item.meta.put("hash",hash));
+        if(!"send".equals(next.getString("state"))){
+            total-=size;
+            return "saved".equals(next.optString("state"));
+        }
+        long offset=next.getLong("offset");
+        total-=offset;
+        try(InputStream in=open(item.uri)){
+            long skip=offset;
+            while(skip>0){
+                long n=in.skip(skip);
+                if(n==0){if(in.read()<0)throw new EOFException();n=1;}
+                skip-=n;
+            }
+            while(offset<size){
+                if(interrupt())throw new InterruptedIOException();
+                int n=in.read(buffer,0,(int)Math.min(buffer.length,size-offset));
+                if(n<=0)throw new EOFException();
+                next=lan.request("chunk",buffer,n,hash,offset);
+                sent+=n;offset+=n;
+                long now=SystemClock.elapsedRealtime();
+                if(now-lastReport>=1200)reportTransfer();
+            }
+        }
+        if(!"saved".equals(next.optString("state")))throw new EOFException();
+        uploaded++;
+        return true;
+    }
+}

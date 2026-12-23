@@ -35,3 +35,7 @@ Phiên bản **`v0.5.0`** đã triển khai & pass **`36/36` unit test** (bao g�
 ## 4. Quy tắc bắt buộc
 - Luôn tuân thủ **Rule 1 (Tư duy phản biện)** và **Rule 2 (Trung thực trạng thái kiểm thử)** trong [PROJECT_PROMPT.md](file:///d:/coding/LocalVault/PROJECT_PROMPT.md).
 - Không đẩy dữ liệu cá nhân, `models/` (nhị phân lớn), `publish/`, `bin/`, `obj/` lên GitHub.
+
+## v2.0.0
+
+Xem [PHONE_SYNC.md](PHONE_SYNC.md) trước khi thử ghép nối. Điểm vào là MainWindow.Phone.cs, PhoneHost.cs, PhoneStore.cs và android/src/main/java/vault/sync. Cần thử camera thật, đổi IP, hộp thoại WPF, phục hồi khi tháo ổ USB, ký phát hành Android và kiểm thử trên HDD. Chưa cập nhật kho thật hoặc đăng bản phát hành.

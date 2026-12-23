@@ -1,0 +1,27 @@
+plugins { id 'com.android.application' version '8.13.2' }
+def pcVersion = new XmlSlurper().parse(file('../Directory.Build.props')).PropertyGroup.Version.text().trim()
+if (!(pcVersion ==~ /[0-9]+\.[0-9]{1,2}\.[0-9]{1,2}/)) {
+    throw new GradleException("Invalid LocalVault version: $pcVersion")
+}
+def (major, minor, patch) = pcVersion.tokenize('.').collect { it.toInteger() }
+android {
+    buildFeatures { buildConfig = true }
+    namespace 'vault.sync'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'vault.sync'
+        minSdk 29
+        targetSdk 35
+        versionCode major * 10000 + minor * 100 + patch
+        versionName pcVersion
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies {
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    implementation 'com.google.zxing:core:3.5.4'
+}

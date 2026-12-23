@@ -41,3 +41,7 @@
 - [ ] Kiểm thử hiệu năng thực tế trên thư viện lớn (50.000–100.000 tệp / 500–700 GB) trên HDD rời 1 TB.
 - [ ] Kiểm thử tính di động trên máy tính Windows thứ 2 chưa cài `.NET 10` và chưa có HEIF/HEVC extension.
 - [ ] Kiểm thử file `.rar` thật nén bằng WinRAR (multi-part / RAR5 solid) trong Queue v2.
+
+## v2.0.0 — Đồng bộ điện thoại
+
+Đã build Windows x64 self-contained và Android debug. 73/73 bài .NET đạt. Đã chạy máy ảo Android 15 với máy chủ HTTPS và kho tạm riêng, kiểm tra truyền tiếp và mở lại. [Kịch bản, kết quả và giới hạn](PHONE_SYNC.md).

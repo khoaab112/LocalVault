@@ -738,6 +738,7 @@ public partial class MainWindow : FluentWindow
 
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
+        Loaded += StartPhoneSync;
         KeyDown += MainWindow_KeyDown;
     }
 
@@ -912,15 +913,23 @@ public partial class MainWindow : FluentWindow
 
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        var qSnap = _session.ImportQueue.GetSnapshot();
-        if (qSnap.IsBusy)
+        if (_session.Config.PhoneSyncTray && !_exitFromTray && IsVisible && _phoneHost != null)
         {
-            int remaining = qSnap.PendingCount + (qSnap.ActiveTask is not null ? 1 : 0);
+            ShowPhoneTray();
+            e.Cancel = true;
+            return;
+        }
+        var qSnap = _session.ImportQueue.GetSnapshot();
+        RefreshPhoneQueue();
+        int phones = _backups.Count(b => b.Busy || b.Waiting);
+        if (qSnap.IsBusy || phones > 0)
+        {
+            int remaining = phones + qSnap.PendingCount + (qSnap.ActiveTask is not null ? 1 : 0);
             bool exitConfirmed = ModernMessageDialog.ShowConfirm(
                 owner: this,
                 title: Strings.T("Hàng đợi đang chạy — LocalVault", "Import Queue Active — LocalVault"),
                 headline: Strings.T(
-                    $"Hàng đợi đang nhập dữ liệu (còn {remaining} đợt). Bạn có muốn thoát ngay không?",
+                    $"Hàng đợi còn {remaining} đợt, gồm {phones} đợt sao lưu điện thoại. Bạn có muốn thoát ngay không?",
                     $"Import queue is still active ({remaining} batch(es) left). Exit anyway?"),
                 subtitle: Strings.T(
                     "Nếu thoát bây giờ, đợt đang chạy sẽ dừng an toàn (không hỏng tệp) và danh sách chờ được lưu lại để tiếp tục ở lần mở sau.",
@@ -936,6 +945,8 @@ public partial class MainWindow : FluentWindow
             }
         }
 
+        _phoneTray?.Dispose();
+        _phoneHost?.Dispose();
         _session.ImportQueue.QueueUpdated -= OnImportQueueUpdated;
         _session.ImportQueue.TaskProgressDelta -= OnImportTaskProgressDelta;
         _session.ImportQueue.TaskFinished -= OnImportTaskFinished;
@@ -1152,8 +1163,8 @@ public partial class MainWindow : FluentWindow
         TxtNavSettings.Text = Strings.T("Cài đặt", "Settings");
 
         BtnTopCreate.Content = Strings.T("Tạo", "Create");
-        BtnImportFolder.Content = Strings.T("Import Thư mục", "Import Folder");
-        BtnImportTakeout.Content = Strings.T("Import Google Takeout (.zip)", "Import Google Takeout (.zip)");
+        FolderMenuText.Text = Strings.T("Import Thư mục", "Import Folder");
+        BtnPhone.Content = Strings.T("Đồng bộ điện thoại", "Phone sync");
         TxtBtnMemories.Text = Strings.T("Kỷ niệm", "Memories");
         BtnMemories.ToolTip = Strings.T(
             "Kỷ niệm — Ảnh & video ngày này các năm trước",
@@ -2323,7 +2334,7 @@ public partial class MainWindow : FluentWindow
         switch (_currentSection)
         {
             case "queue":
-                SectionTitle.Text = Strings.T("Hàng đợi nhập dữ liệu", "Import Queue");
+                SectionTitle.Text = Strings.T("Hàng đợi nhập và sao lưu", "Import and backup queue");
                 QueuePanel.Visibility = Visibility.Visible;
                 PopulateQueueTargetCombo();
                 UpdateQueueSubTabsVisual();
@@ -7487,9 +7498,13 @@ public partial class MainWindow : FluentWindow
         }, DispatcherPriority.Background);
     }
 
+    private void OnStripeLoaded(object sender,RoutedEventArgs e) => SyncStripe.Start(sender,e);
+
     private void ApplyQueueSnapshot(ImportQueueSnapshot snapshot)
     {
-        int activeAndWaiting = snapshot.PendingCount + (snapshot.ActiveTask is not null ? 1 : 0);
+        int phoneCount = _backups.Count(b => b.Busy || b.Waiting);
+        int activeAndWaiting = snapshot.PendingCount + (snapshot.ActiveTask is not null ? 1 : 0) + phoneCount;
+        var backup = _backups.FirstOrDefault(b => b.Busy) ?? _backups.FirstOrDefault(b => b.Waiting);
         BadgeQueueText.Text = activeAndWaiting.ToString();
         BadgeQueueBorder.Visibility = activeAndWaiting > 0 ? Visibility.Visible : Visibility.Collapsed;
 
@@ -7498,7 +7513,8 @@ public partial class MainWindow : FluentWindow
         string pauseText = snapshot.IsPaused
             ? Strings.T("Tiếp tục", "Resume")
             : Strings.T("Tạm dừng", "Pause");
-        BtnQueuePauseResume.Content = pauseText;
+        BtnQueuePauseResume.Content = _backups.Length == 0 ? pauseText : pauseText + Strings.T(" nhập", " imports");
+        BtnQueuePauseResume.IsEnabled = _backups.Length == 0 || snapshot.IsBusy || snapshot.IsPaused;
         BtnStatusPauseResume.Content = pauseText;
         BtnStatusPauseResume.Icon = new SymbolIcon(snapshot.IsPaused ? SymbolRegular.Play16 : SymbolRegular.Pause16);
         BtnStatusPauseResume.Visibility = snapshot.IsBusy ? Visibility.Visible : Visibility.Collapsed;
@@ -7507,46 +7523,72 @@ public partial class MainWindow : FluentWindow
 
         if (!_isTrashPurging)
         {
-            if (snapshot.ActiveTask is { } active)
+            var active = snapshot.ActiveTask;
+            var phone = backup ?? _backups.FirstOrDefault(b => b.Paused);
+            if (active != null || phone != null && !(snapshot.IsPaused && snapshot.PendingCount > 0))
             {
+                bool usePhone = active == null;
+                bool paused = usePhone ? phone!.Paused : snapshot.IsPaused;
+                bool waiting = usePhone && phone!.Waiting;
+                double speed = active?.BytesPerSecond ?? phone!.Speed;
+                double percent = active?.ProgressPercent ?? phone!.Percent;
                 StatusIdlePanel.Visibility = Visibility.Collapsed;
                 StatusActiveImportPanel.Visibility = Visibility.Visible;
 
-                MainProgressBar.Visibility = Visibility.Visible;
-                MainProgressBar.IsIndeterminate = active.Status == QueueTaskStatus.Validating || (active.TotalFiles <= 0 && active.TotalBytes <= 0);
+                if(usePhone && MainProgressBar.Foreground is not DrawingBrush)MainProgressBar.Foreground=SyncStripe.Create();
+                else if(!usePhone && MainProgressBar.Foreground is DrawingBrush)MainProgressBar.Foreground=Brushes.DodgerBlue;
+                MainProgressBar.Visibility = usePhone && !phone!.Busy ? Visibility.Collapsed : Visibility.Visible;
+                MainProgressBar.IsIndeterminate = usePhone ? phone!.Indeterminate :
+                    active!.Status == QueueTaskStatus.Validating || (active.TotalFiles <= 0 && active.TotalBytes <= 0);
                 if (!MainProgressBar.IsIndeterminate)
                 {
                     MainProgressBar.Maximum = 100.0;
-                    MainProgressBar.Value = active.ProgressPercent;
+                    MainProgressBar.Value = percent;
                 }
 
-                StatusActiveIcon.Symbol = snapshot.IsPaused ? SymbolRegular.PauseCircle20 : SymbolRegular.ArrowSyncCircle20;
-                StatusActiveIcon.Foreground = CreateFrozenBrush(snapshot.IsPaused ? Color.FromRgb(245, 158, 11) : Color.FromRgb(34, 197, 94));
+                StatusActiveIcon.Symbol = paused ? SymbolRegular.PauseCircle20 : usePhone ? SymbolRegular.Phone20 : SymbolRegular.ArrowSyncCircle20;
+                StatusActiveIcon.Foreground = CreateFrozenBrush(paused || waiting ? Color.FromRgb(245, 158, 11) : Color.FromRgb(34, 197, 94));
 
                 StatusPercentBadge.Background = CreateFrozenBrush(isLight ? Color.FromRgb(239, 246, 255) : Color.FromRgb(30, 58, 138));
                 StatusPercentBadge.BorderBrush = CreateFrozenBrush(isLight ? Color.FromRgb(191, 219, 254) : Color.FromRgb(37, 99, 235));
                 StatusPercentText.Foreground = CreateFrozenBrush(isLight ? Color.FromRgb(2, 132, 199) : Color.FromRgb(147, 197, 253));
-                StatusPercentText.Text = snapshot.IsPaused
-                    ? Strings.T("Tạm dừng", "Paused")
-                    : active.Status == QueueTaskStatus.Validating
-                        ? Strings.T("Kiểm tra", "Check")
-                        : $"{active.ProgressPercent:F0}%";
+                StatusPercentText.Text = paused ? Strings.T("Tạm dừng", "Paused")
+                    : waiting ? Strings.T("Đang chờ", "Waiting")
+                    : usePhone && phone!.Indeterminate ? Strings.T("Sao lưu", "Backup")
+                    : active?.Status == QueueTaskStatus.Validating ? Strings.T("Kiểm tra", "Check")
+                    : $"{percent:F0}%";
 
-                StatusFileCountText.Text = Strings.T(
-                    $"{active.ProcessedFiles} / {Math.Max(1, active.TotalFiles)} tệp",
-                    $"{active.ProcessedFiles} / {Math.Max(1, active.TotalFiles)} files");
-                StatusTaskTitleText.Text = active.Title;
-                bool hasCurrentFile = !string.IsNullOrWhiteSpace(active.CurrentFileName);
+                string? detail;
+                if (active != null)
+                {
+                    StatusFileCountText.Text = Strings.T(
+                        $"{active.ProcessedFiles} / {Math.Max(1, active.TotalFiles)} tệp",
+                        $"{active.ProcessedFiles} / {Math.Max(1, active.TotalFiles)} files");
+                    StatusTaskTitleText.Text = active.Title;
+                    detail = active.CurrentFileName;
+                }
+                else
+                {
+                    var progress = phone!.Progress;
+                    StatusFileCountText.Text = progress is { Count: > 0 }
+                        ? Strings.T($"{progress.Done:N0} / {progress.Count:N0} tệp", $"{progress.Done:N0} / {progress.Count:N0} files")
+                        : Strings.T("Điện thoại", "Phone");
+                    StatusTaskTitleText.Text = phone.Name;
+                    detail = progress is { Total: > 0 }
+                        ? $"{progress.Sent / 1048576d:N1} / {progress.Total / 1048576d:N1} MB"
+                        : paused ? null : phone.Status;
+                }
+                bool hasCurrentFile = !string.IsNullOrWhiteSpace(detail);
                 StatusBreadcrumbChevron.Visibility = hasCurrentFile ? Visibility.Visible : Visibility.Collapsed;
-                StatusCurrentFileText.Text = active.CurrentFileName ?? string.Empty;
+                StatusCurrentFileText.Text = detail ?? string.Empty;
 
-                if (active.BytesPerSecond > 1024 && !snapshot.IsPaused)
+                if (speed > 1024 && !paused)
                 {
                     StatusSpeedBadge.Visibility = Visibility.Visible;
                     StatusSpeedBadge.Background = CreateFrozenBrush(isLight ? Color.FromRgb(239, 246, 255) : Color.FromRgb(30, 58, 138));
                     StatusSpeedBadge.BorderBrush = CreateFrozenBrush(isLight ? Color.FromRgb(191, 219, 254) : Color.FromRgb(37, 99, 235));
                     StatusSpeedText.Foreground = CreateFrozenBrush(isLight ? Color.FromRgb(2, 132, 199) : Color.FromRgb(147, 197, 253));
-                    StatusSpeedText.Text = $"{active.BytesPerSecond / (1024.0 * 1024.0):F1} MB/s";
+                    StatusSpeedText.Text = $"{speed / (1024.0 * 1024.0):F1} MB/s";
                 }
                 else
                 {
@@ -7603,9 +7645,16 @@ public partial class MainWindow : FluentWindow
                 }
             }
 
-            SectionCountLabel.Text = Strings.T($"{snapshot.Tasks.Count} đợt", $"{snapshot.Tasks.Count} batch(es)");
-            QueueTabCurrentBadgeText.Text = snapshot.Tasks.Count.ToString();
-            bool hasTasks = snapshot.Tasks.Count > 0;
+            int rows = snapshot.Tasks.Count + _backups.Length;
+            SectionCountLabel.Text = Strings.T($"{rows} đợt", $"{rows} batch(es)");
+            QueueTabCurrentBadgeText.Text = rows.ToString();
+            PhoneQueueScroll.Visibility = _backups.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            QueueListContainer.RowDefinitions[0].Height = snapshot.Tasks.Count > 0 || _backups.Length == 0
+                ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+            QueueListContainer.RowDefinitions[1].Height = snapshot.Tasks.Count > 0
+                ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            PhoneQueueScroll.MaxHeight = snapshot.Tasks.Count > 0 ? 160 : double.PositiveInfinity;
+            bool hasTasks = rows > 0;
             QueueListContainer.Visibility = hasTasks ? Visibility.Visible : Visibility.Collapsed;
             EmptyQueueDropZone.Visibility = hasTasks ? Visibility.Collapsed : Visibility.Visible;
 
@@ -7624,6 +7673,12 @@ public partial class MainWindow : FluentWindow
                                 $"ETA {(eta.TotalHours >= 1 ? eta.ToString(@"hh\:mm\:ss") : eta.ToString(@"mm\:ss"))} ({activeTask.ProgressPercent:F0}%)")
                     : Strings.T($"Đã xử lý {activeTask.ProcessedFiles}/{Math.Max(1, activeTask.TotalFiles)} tệp",
                                 $"Processed {activeTask.ProcessedFiles}/{Math.Max(1, activeTask.TotalFiles)} files");
+            }
+            else if (backup != null)
+            {
+                QueueStatSpeedText.Text = backup.Speed > 0 ? $"{backup.Speed / 1048576d:F1} MB/s"
+                    : backup.Busy ? Strings.T("Đang xử lý", "Working") : Strings.T("Đang chờ", "Waiting");
+                QueueStatEtaText.Text = backup.Status;
             }
             else
             {
@@ -10440,6 +10495,7 @@ public partial class MainWindow : FluentWindow
         }
         MainProgressBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         StatusText.Text = status;
+        if (!busy) ApplyQueueSnapshot(_session.ImportQueue.GetSnapshot());
     }
 
     private BitmapImage? LoadThumbnailBitmap(string? relPath)

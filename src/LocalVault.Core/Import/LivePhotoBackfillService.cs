@@ -50,7 +50,7 @@ public sealed class LivePhotoBackfillService
 
         foreach (var vid in shortVideos)
         {
-            if (string.IsNullOrWhiteSpace(vid.LivePairKey))
+            if (string.IsNullOrWhiteSpace(vid.LivePairKey) || vid.LivePairKey.StartsWith("phone:", StringComparison.Ordinal))
                 continue;
 
             bool validShort = (vid.DurationMs.HasValue && vid.DurationMs.Value > 0 && vid.DurationMs.Value <= 6500)

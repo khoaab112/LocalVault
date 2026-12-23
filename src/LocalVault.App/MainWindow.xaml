@@ -468,14 +468,18 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                            <ui:TextBox x:Name="SearchBox" MaxWidth="420" Width="380" HorizontalAlignment="Left"
+                        <Grid Grid.Column="0" VerticalAlignment="Center">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" MaxWidth="390"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <ui:TextBox x:Name="SearchBox" HorizontalAlignment="Stretch"
                                         Icon="{ui:SymbolIcon Search20}"
                                         PlaceholderText="Tìm theo nội dung ảnh (biển, mèo, hóa đơn...), tên tệp, năm..."
                                         Margin="0,0,10,0" KeyDown="SearchBox_KeyDown" />
 
                             <!-- On-This-Day Memories Button (Warm Gold Pill + Stacked Photo Vector Icon + Crimson Badge) -->
-                            <Grid x:Name="MemoriesButtonHost" Margin="0,0,12,0" VerticalAlignment="Center"
+                            <Grid Grid.Column="1" x:Name="MemoriesButtonHost" Margin="0,0,12,0" VerticalAlignment="Center"
                                   RenderTransformOrigin="0.5,0.5">
                                 <Grid.RenderTransform>
                                     <ScaleTransform x:Name="MemoriesPulseScale" ScaleX="1" ScaleY="1" />
@@ -527,9 +531,12 @@
                                                HorizontalAlignment="Center" VerticalAlignment="Center" />
                                 </Border>
                             </Grid>
-                        </StackPanel>
+                        </Grid>
 
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ui:Button x:Name="BtnPhone" Content="Đồng bộ điện thoại"
+                                       Icon="{ui:SymbolIcon Phone20}" Click="OnPhoneClick"
+                                       Margin="0,0,8,0" Padding="13,7" CornerRadius="8" />
                             <Grid Margin="0,0,8,0">
                                 <ui:Button x:Name="BtnTopCreate" Content="Tạo"
                                            Icon="{ui:SymbolIcon Add20}" Appearance="Primary"
@@ -554,7 +561,7 @@
                                             <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnImportFolderClick">
                                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                     <ui:SymbolIcon Symbol="FolderAdd20" FontSize="18" Foreground="#1F2937" Margin="4,0,11,0" />
-                                                    <TextBlock Text="Import thư mục" FontSize="13.5" Foreground="#111827" VerticalAlignment="Center" />
+                                                    <TextBlock x:Name="FolderMenuText" Text="Import thư mục" FontSize="13.5" Foreground="#111827" VerticalAlignment="Center" />
                                                 </StackPanel>
                                             </Button>
                                             <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnImportTakeoutClick">
@@ -573,12 +580,7 @@
                                     </Border>
                                 </Popup>
                             </Grid>
-                            <ui:Button x:Name="BtnImportFolder" Content="Import Thư mục"
-                                       Icon="{ui:SymbolIcon FolderOpen20}"
-                                       Padding="13,7" CornerRadius="8" Margin="0,0,8,0" Click="OnImportFolderClick" />
-                            <ui:Button x:Name="BtnImportTakeout" Content="Import Google Takeout (.zip)"
-                                       Icon="{ui:SymbolIcon CloudArrowDown20}"
-                                       Padding="13,7" CornerRadius="8" Margin="0,0,8,0" Click="OnImportTakeoutClick" />
+
                             <Grid>
                                 <ui:Button x:Name="BtnRefresh" Icon="{ui:SymbolIcon ArrowClockwise20}"
                                            Padding="9,7" CornerRadius="8" ToolTip="Làm mới (F5)" Click="OnRefreshClick" />
@@ -2575,11 +2577,35 @@
                         <Grid x:Name="QueueCurrentTabHost" Visibility="Visible">
                         <Grid x:Name="QueueListContainer" Visibility="Collapsed">
                             <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
                                 <RowDefinition Height="*" />
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
-                            <ListBox x:Name="QueueListBox" Grid.Row="0" Background="Transparent" BorderThickness="0">
+                            <ScrollViewer x:Name="PhoneQueueScroll" VerticalScrollBarVisibility="Auto" MaxHeight="190">
+                                <ItemsControl x:Name="PhoneQueueList">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Padding="14,10" CornerRadius="10" Margin="0,0,6,8" BorderThickness="1"
+                                                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                                    BorderBrush="{DynamicResource ControlElevationBorderBrush}">
+                                                <DockPanel>
+                                                    <ui:SymbolIcon Symbol="Phone20" FontSize="22" Foreground="#318BE2" Margin="0,0,14,0"/>
+                                                    <ui:Button DockPanel.Dock="Right" Content="{Binding Action}" Click="TogglePhoneJob"
+                                                               Tag="{Binding Id}" Margin="14,0,0,0" VerticalAlignment="Center"/>
+                                                    <StackPanel>
+                                                        <TextBlock FontWeight="SemiBold" Text="{Binding Title}" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Margin="0,3,0,0" Opacity="0.85" Text="{Binding Status}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Status}"/>
+                                                        <ProgressBar Loaded="OnStripeLoaded" Margin="0,7,0,0" Height="7" Maximum="100" Value="{Binding Percent}"
+                                                                     Visibility="{Binding Bar}" IsIndeterminate="{Binding Indeterminate}"/>
+                                                    </StackPanel>
+                                                </DockPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                            <ListBox x:Name="QueueListBox" Grid.Row="1" Background="Transparent" BorderThickness="0">
                                 <ListBox.ItemContainerStyle>
                                     <Style TargetType="ListBoxItem">
                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -2690,7 +2716,7 @@
                             </ListBox>
 
                             <!-- Compact dashed drop hint strip when queue already has items -->
-                            <Grid Grid.Row="1" Margin="0,8,0,2">
+                            <Grid Grid.Row="2" Margin="0,8,0,2">
                                 <Rectangle RadiusX="10" RadiusY="10" Fill="#081A73E8" Stroke="#661A73E8"
                                            StrokeThickness="1.2" StrokeDashArray="5 3" />
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="14,9">

@@ -1,0 +1,311 @@
+using LocalVault.Core;
+using LocalVault.Core.Sync;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+
+namespace LocalVault.App;
+
+internal sealed class PhoneHost : IDisposable
+{
+    const int Port = 48672;
+    readonly VaultSession vault;
+    readonly CancellationTokenSource stop = new();
+    readonly SemaphoreSlim gate = new(1);
+    readonly Dictionary<string, Source> transfers = new();
+    readonly Dictionary<string,(int Version,int Revision,Dictionary<string,PhoneStore.FolderRemaining> Counts)> totals=new();
+    readonly HashSet<string> newInventory = new();
+    readonly ConcurrentDictionary<string, CancellationTokenSource> sessions = new();
+    readonly object pairing = new();
+    string? nonce;
+    DateTime expiry;
+    WebApplication? app;
+    X509Certificate2? cert;
+    byte[]? identity;
+    Task? workers;
+    public PhoneStore Store { get; }
+    public record Transfer(int Done, int Count, long Sent, long Total, double Speed);
+    public readonly record struct Live(DateTime Seen, string Status, Transfer? Progress = null, bool Error = false);
+    public ConcurrentDictionary<string, Live> Activity { get; } = new();
+    public Func<PhoneIdentity, Task<string?>>? Approve;
+    public volatile string PreviewSession = "";
+    readonly ConcurrentDictionary<(string Device, string Album), System.Windows.Media.Imaging.BitmapSource> previews = new();
+    public int PreviewVersion;
+    public System.Windows.Media.Imaging.BitmapSource? Preview(string device, string album) =>
+        previews.GetValueOrDefault((device,album));
+    public void ClearPreviews()
+    {
+        PreviewSession = "";
+        previews.Clear();
+    }
+    record PreviewBatch(string Session, Dictionary<string,byte[]> Images);
+    void ReceivePreviews(Phone p, PreviewBatch batch)
+    {
+        if (PreviewSession.Length == 0 || PreviewSession != batch.Session) return;
+        if (batch.Images.Count > 16) throw new InvalidDataException();
+        foreach (var (id, bytes) in batch.Images)
+        {
+            if (bytes.Length is < 4 or > 65536 || !p.Albums.Any(a => a.Id == id)) continue;
+            using var stream = new MemoryStream(bytes);
+            var decoder = new System.Windows.Media.Imaging.JpegBitmapDecoder(stream,
+                System.Windows.Media.Imaging.BitmapCreateOptions.DelayCreation, System.Windows.Media.Imaging.BitmapCacheOption.None);
+            var frame = decoder.Frames[0];
+            if (frame.PixelWidth != 160 || frame.PixelHeight != 160) continue;
+            var copy = new System.Windows.Media.Imaging.WriteableBitmap(frame);
+            copy.Freeze();
+            if (PreviewSession != batch.Session) break;
+            previews[(p.Id,id)] = copy;
+        }
+        Interlocked.Increment(ref PreviewVersion);
+    }
+    public string? Error;
+    string Pin => cert!.GetCertHashString(HashAlgorithmName.SHA256);
+
+    public PhoneHost(VaultSession session)
+    {
+        vault = session;
+        Store = new(session);
+    }
+
+    X509Certificate2 Certificate()
+    {
+        var path = Path.Combine(vault.Paths.DataDirectory, "phone.key");
+        if (File.Exists(path))
+        {
+            try
+            {
+                var bytes = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
+                return X509CertificateLoader.LoadPkcs12(bytes, null, X509KeyStorageFlags.DefaultKeySet);
+            }
+            catch (CryptographicException)
+            {
+                File.Move(path, path + "." + Guid.NewGuid());
+            }
+        }
+        foreach (var d in Store.List()) Store.Save(d.Phone with { Revoked = true });
+        using var rsa = RSA.Create(2048);
+        var req = new CertificateRequest("CN=LocalVault", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var result = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
+        File.WriteAllBytes(path, ProtectedData.Protect(result.Export(X509ContentType.Pfx), null, DataProtectionScope.CurrentUser));
+        return X509CertificateLoader.LoadPkcs12(result.Export(X509ContentType.Pfx), null);
+    }
+
+    public async Task Start()
+    {
+        if (app != null) return;
+        cert = Certificate();
+        identity = File.ReadAllBytes(Path.Combine(vault.Paths.DataDirectory,"phone.key"));
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(k =>
+        {
+            k.Limits.MaxRequestBodySize = 4194304;
+            k.Limits.MaxConcurrentConnections = 24;
+            k.Listen(IPAddress.Any, Port, l => l.UseHttps(cert));
+        });
+        var server = builder.Build();
+        server.Run(Handle);
+        try { await server.StartAsync(stop.Token); }
+        catch { await server.DisposeAsync(); throw; }
+        app = server;
+        workers = Task.WhenAll(Task.Run(Discover), Task.Run(Thumbnails));
+    }
+
+    public string Invite()
+    {
+        lock (pairing)
+        {
+            nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+            expiry = DateTime.UtcNow.AddMinutes(3);
+            var ips = Dns.GetHostAddresses(Dns.GetHostName()).Where(Local).Select(a => a.ToString());
+            return JsonSerializer.Serialize(new { pin = Pin, code = nonce, ips });
+        }
+    }
+    public void CancelInvite() { lock (pairing) nonce = null; }
+    public void Disconnect(string id)
+    {
+        foreach (var k in previews.Keys.Where(k => k.Device == id)) previews.TryRemove(k, out _);
+        if (sessions.TryRemove(id, out var s)) s.Cancel();
+        Activity.TryRemove(id, out _);
+    }
+
+    static bool Local(IPAddress? ip) => ip?.GetAddressBytes() is [10, _, _, _] or [192, 168, _, _] or [172, >= 16 and <= 31, _, _] or [169, 254, _, _] or [127, _, _, _];
+
+    async Task Discover()
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                using var udp = new UdpClient(Port);
+                var query = Encoding.ASCII.GetBytes("LV2 " + Pin);
+                while (true)
+                {
+                    var msg = await udp.ReceiveAsync(stop.Token);
+                    if (Local(msg.RemoteEndPoint.Address) && msg.Buffer.SequenceEqual(query))
+                        await udp.SendAsync(query, msg.RemoteEndPoint, stop.Token);
+                }
+            }
+            catch (OperationCanceledException) { return; }
+            catch (SocketException ex) { Error = ex.Message; await Task.Delay(3000, stop.Token); }
+        }
+    }
+    async Task Thumbnails()
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                if (!vault.IsUiBusyWithDisk && await Store.Thumbnail(stop.Token)) continue;
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex) { Error = ex.Message; }
+            await Task.Delay(2000, stop.Token);
+        }
+    }
+
+    record PairRequest(string Code, string Name, string? DeviceKey, string? Model);
+    record Config(Album[]? Albums, int Revision, string? Album, bool Selected, bool? Paused, bool Scan, string? Status, bool Error, Dictionary<string, string>? Results, PhoneIdentity? Identity, Dictionary<string,bool>? Selections, Transfer? Progress);
+    record Batch(Source[] Files, bool Verify);
+    async Task<IResult> Pair(HttpRequest request)
+    {
+        var q = await request.ReadFromJsonAsync<PairRequest>();
+        var approve = Approve;
+        lock (pairing)
+        {
+            if (q == null || approve == null || nonce == null || q.Code != nonce || DateTime.UtcNow >= expiry ||
+                string.IsNullOrWhiteSpace(q.Name) || q.Name.Length > 100 || q.Name.Any(char.IsControl)) return Results.Unauthorized();
+            nonce = null;
+        }
+        var identity = new PhoneIdentity(q.Name, q.DeviceKey, q.Model);
+        if (!identity.Valid) return Results.BadRequest();
+        string? choice = await approve(identity);
+        if (choice == null || DateTime.UtcNow >= expiry || request.HttpContext.RequestAborted.IsCancellationRequested) return Results.Unauthorized();
+        if (choice != "") Disconnect(choice);
+        await gate.WaitAsync(stop.Token);
+        try
+        {
+            if (choice != "") transfers.Remove(choice);
+            return Results.Json(new { token = Store.Pair(q.Name, choice == "" ? null : choice, q.DeviceKey, q.Model), vault = Environment.MachineName });
+        }
+        finally { gate.Release(); }
+    }
+
+    async Task Handle(HttpContext context)
+    {
+        var req = context.Request;
+        if (!Local(context.Connection.RemoteIpAddress) || req.Method != "POST") { context.Response.StatusCode = 403; return; }
+        string? id = null;
+        try
+        {
+            if (!File.Exists(vault.Paths.DatabasePath) ||
+                !File.ReadAllBytes(Path.Combine(vault.Paths.DataDirectory,"phone.key")).AsSpan().SequenceEqual(identity))
+                throw new IOException("Ổ lưu trữ không khả dụng hoặc đã đổi kho");
+            if (req.Path == "/pair") { await (await Pair(req)).ExecuteAsync(context); return; }
+            string key = req.Headers.Authorization.ToString();
+            if (key.Length != 71 || !key.StartsWith("Bearer ")) throw new UnauthorizedAccessException();
+            var p = Store.Authenticate(key[7..]) ?? throw new UnauthorizedAccessException();
+            id = p.Id;
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, context.RequestAborted,
+                sessions.GetOrAdd(id, _ => new()).Token);
+            var ct = cancel.Token;
+            byte[]? data = null;
+            if (req.Path == "/chunk")
+            {
+                if (req.ContentLength is not (> 0 and <= 4194304)) throw new InvalidDataException();
+                data = new byte[req.ContentLength.Value];
+                await req.Body.ReadExactlyAsync(data, ct);
+            }
+            else if (req.ContentLength is not (> 0 and <= 2097152)) throw new InvalidDataException();
+            using var body = data == null ? await JsonDocument.ParseAsync(req.Body, cancellationToken: ct) : null;
+            await gate.WaitAsync(ct);
+            object response;
+            try
+            {
+                p = Store.Authenticate(key[7..]) ?? throw new UnauthorizedAccessException();
+                Activity[id] = Activity.TryGetValue(id, out var prior) ? prior with { Seen = DateTime.UtcNow } : new(DateTime.UtcNow, "Đã kết nối");
+                switch (req.Path.Value)
+                {
+                    case "/previews":
+                        ReceivePreviews(p,body!.Deserialize<PreviewBatch>(JsonSerializerOptions.Web)!);
+                        response = new { ok=true };
+                        break;
+                    case "/config":
+                        context.Response.Headers["X-Folder-Batch"] = "1";
+                        if (PreviewSession.Length > 0) context.Response.Headers["X-Preview-Session"] = PreviewSession;
+                        var q = body!.Deserialize<Config>(JsonSerializerOptions.Web)!;
+                        if (q.Albums != null) newInventory.Add(id);
+                        if (q.Identity != null) p = Store.Identify(p, q.Identity);
+                        if (q.Status is { Length: > 0 and < 256 } status)
+                        {
+                            if (Activity[id].Status != status && (q.Error || !status.Contains('/'))) Store.Log(id, status, q.Error);
+                            Activity[id] = new(DateTime.UtcNow, status, q.Progress, q.Error);
+                        }
+                        var updated = q.Results != null ? Store.AlbumResults(p, q.Revision, q.Results) :
+                            Store.Configure(p, q.Albums, q.Revision, q.Album, q.Selected, q.Paused, q.Scan, q.Selections);
+                        var version=Store.FolderVersion;
+                        if(!totals.TryGetValue(id,out var cached)||cached.Version!=version||cached.Revision!=updated.Revision)
+                            totals[id]=cached=(version,updated.Revision,Store.Remaining(updated));
+                        response=new {updated.Id,updated.Name,updated.Revision,updated.Paused,updated.Scan,
+                            updated.Albums,updated.Revoked,updated.DeviceKey,updated.Model,remaining=cached.Counts};
+
+                        break;
+                    case "/compare":
+                        var batch = body!.Deserialize<Batch>(JsonSerializerOptions.Web)!;
+                        if (batch.Files.Length > 500) throw new InvalidDataException();
+                        var states = Store.Compare(p, batch.Files, batch.Verify);
+                        if (newInventory.Remove(id)) Store.StartInventory(p);
+                        Store.TrackInventory(p,batch.Files,states);
+                        if (states.Contains("hash")) Store.Enqueue(p);
+                        response = new { states };
+                        break;
+                    case "/begin":
+                        var f = body!.Deserialize<Source>(JsonSerializerOptions.Web)!;
+                        var plan = await Store.Begin(p, f, ct);
+                        if (plan.State == "send") transfers[id] = f;
+                        else transfers.Remove(id);
+                        response = plan;
+                        break;
+                    case "/chunk":
+                        if (!transfers.TryGetValue(id, out var file) || req.Headers["X-Hash"] != file.Hash ||
+                            !long.TryParse(req.Headers["X-Offset"], out var offset)) throw new InvalidDataException();
+                        var result = await Store.Append(p, file, offset, data!, ct);
+                        if (result.State != "send") transfers.Remove(id);
+                        response = result;
+                        break;
+                    default: throw new InvalidDataException();
+                }
+            }
+            finally { gate.Release(); }
+            await context.Response.WriteAsJsonAsync(response, ct);
+        }
+        catch (Exception ex)
+        {
+            if (!context.Response.HasStarted) context.Response.StatusCode = ex is UnauthorizedAccessException ? 401 : ex is IOException ? 507 : 400;
+            if (id != null && ex is not OperationCanceledException)
+            {
+                try { Store.Log(id, ex.Message, true); } catch { Error = ex.Message; }
+            }
+        }
+    }
+    public void Dispose()
+    {
+        stop.Cancel();
+        if (app != null) Task.Run(async () =>
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+            try { await workers!; } catch (OperationCanceledException) { }
+        }).GetAwaiter().GetResult();
+        cert?.Dispose();
+    }
+}

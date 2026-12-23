@@ -123,3 +123,11 @@ LocalVault/
 | Phát hiện trùng lặp & yêu cầu xác nhận | Import lại tệp trùng SHA-256 (kể cả đổi tên) → vào tab `Duplicates`, so sánh cũ/mới, giữ cũ / giữ cả hai / thay thế; tuyệt đối không tự xóa/ghi đè |
 | Crash Recovery & Không sửa nguồn | Giả lập tệp `.part` dở dang + `MOVED_TO_VAULT` chưa commit → `StartupRecoveryService` phục hồi sạch; xác minh checksum thư mục nguồn không đổi |
 | `LocalVault.Setup.exe` Deploy & Safe Upgrade | Triển khai mới sang thư mục đích + nâng cấp đè `app/` kiểm chứng tự backup `vault.db` và giữ nguyên 100% `media/` |
+
+## LocalVault 2.0.0 — Sao lưu Android
+
+`PhoneHost` trong WPF chạy Kestrel HTTPS và phản hồi truy vấn UDP trên cổng 48672 khi đã có thiết bị hoặc mở màn hình quản lý. Android native Java dùng MediaStore, ZXing, TLS ghim SHA-256 của chứng chỉ, thử địa chỉ đã lưu và broadcast tìm lại PC. Không cần dịch vụ Internet. QR dùng một lần, xác nhận trên PC. Khóa TLS được DPAPI bảo vệ theo người dùng Windows. Token ngẫu nhiên cấp riêng, PC lưu hash và xác thực lại mỗi yêu cầu. Chỉ có POST pair/config/compare/begin/chunk.
+
+`PhoneStore` tạo bảng bổ sung trong vault.db cho thiết bị, nguồn, lịch sử, tệp đã xóa, nhật ký di chuyển, liên kết MP4 nhúng và hàng đợi thumbnail. Tệp tạm staging/phone được định danh bằng ID máy do PC cấp và SHA-256. Mỗi chunk được flush trước khi xác nhận. Sau khi kiểm tra toàn bộ, máy chủ tự sinh đường dẫn năm/quý, ghi nhật ký, di chuyển và tạo MediaItem. Bản nguồn chỉ được đánh dấu sau khi có bản vật lý đã xác minh. Truyền tiếp dựa vào độ dài tệp tạm. Luồng thumbnail riêng chạy tuần tự, AI dùng lịch quét hiện có.
+
+Tham khảo [vận hành và kiểm thử](PHONE_SYNC.md).

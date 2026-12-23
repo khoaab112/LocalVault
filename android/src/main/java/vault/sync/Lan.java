@@ -1,0 +1,120 @@
+package vault.sync;
+
+import android.content.SharedPreferences;
+import org.json.*;
+import javax.net.ssl.*;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.security.*;
+import java.security.cert.*;
+import java.util.*;
+
+final class Lan {
+    private final SharedPreferences prefs;
+    private final String pin;
+    private final SSLSocketFactory factory;
+    private String address;
+    volatile String previewSession="";
+    boolean folderBatch;
+    private static final int PORT=48672;
+
+    static String hex(byte[] bytes){
+        StringBuilder s=new StringBuilder();
+        for(byte b:bytes)s.append(Character.forDigit((b>>4)&15,16)).append(Character.forDigit(b&15,16));
+        return s.toString();
+    }
+
+    Lan(SharedPreferences p,String fingerprint) throws Exception {
+        prefs=p;
+        pin=fingerprint;
+        if(!pin.matches("[A-F0-9]{64}"))throw new IOException("QR không hợp lệ");
+        SSLContext tls=SSLContext.getInstance("TLS");
+        tls.init(null,new TrustManager[]{new X509TrustManager(){
+            public X509Certificate[] getAcceptedIssuers(){return new X509Certificate[0];}
+            public void checkClientTrusted(X509Certificate[] c,String s)throws CertificateException{throw new CertificateException();}
+            public void checkServerTrusted(X509Certificate[] c,String s)throws CertificateException{
+                try{
+                    c[0].checkValidity();
+                    if(!pin.equalsIgnoreCase(hex(MessageDigest.getInstance("SHA-256").digest(c[0].getEncoded()))))
+                        throw new CertificateException("Sai kho");
+                }catch(GeneralSecurityException e){throw new CertificateException(e);}
+            }
+        }},null);
+        factory=tls.getSocketFactory();
+    }
+
+    void find(JSONArray hints) throws Exception {
+        LinkedHashSet<String> ips=new LinkedHashSet<>();
+        if(hints!=null)for(int i=0;i<hints.length();i++)ips.add(hints.getString(i));
+        else ips.add(prefs.getString("ip",""));
+        try(DatagramSocket socket=new DatagramSocket()){
+            socket.setBroadcast(true);
+            socket.setSoTimeout(900);
+            byte[] query=("LV2 "+pin).getBytes(StandardCharsets.US_ASCII);
+            socket.send(new DatagramPacket(query,query.length,InetAddress.getByName("255.255.255.255"),PORT));
+            DatagramPacket reply=new DatagramPacket(new byte[128],128);
+            socket.receive(reply);
+            if(Arrays.equals(query,Arrays.copyOf(reply.getData(),reply.getLength())))ips.add(reply.getAddress().getHostAddress());
+        }catch(IOException ignored){}
+        for(String ip:ips){
+            if(!ip.matches("[0-9.]{7,15}"))continue;
+            InetAddress a=InetAddress.getByName(ip);
+            if(!a.isSiteLocalAddress()&&!a.isLinkLocalAddress())continue;
+            try(SSLSocket test=(SSLSocket)factory.createSocket()){
+                test.connect(new InetSocketAddress(a,PORT),1200);
+                test.setSoTimeout(3000);
+                test.startHandshake();
+                address=ip;
+                prefs.edit().putString("ip",ip).apply();
+                return;
+            }catch(IOException ignored){}
+        }
+        throw new IOException("Đang tìm PC");
+    }
+
+    JSONObject post(String path,JSONObject data)throws Exception {
+        byte[] bytes=data.toString().getBytes(StandardCharsets.UTF_8);
+        return request(path,bytes,bytes.length,null,0);
+    }
+
+    JSONObject request(String path,byte[] bytes,int n,String hash,long offset)throws Exception {
+        HttpsURLConnection c=(HttpsURLConnection)new URL("https://"+address+":"+PORT+"/"+path).openConnection(Proxy.NO_PROXY);
+        c.setSSLSocketFactory(factory);
+        c.setHostnameVerifier((host,session)->{
+            try{return pin.equalsIgnoreCase(hex(MessageDigest.getInstance("SHA-256").digest(session.getPeerCertificates()[0].getEncoded())));}
+            catch(Exception e){return false;}
+        });
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(185000);
+        c.setInstanceFollowRedirects(false);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        if(!path.equals("pair"))c.setRequestProperty("Authorization","Bearer "+prefs.getString("token",""));
+        c.setRequestProperty("Content-Type",hash==null?"application/json":"application/octet-stream");
+        if(hash!=null){
+            c.setRequestProperty("X-Hash",hash);
+            c.setRequestProperty("X-Offset",Long.toString(offset));
+        }
+        c.setFixedLengthStreamingMode(n);
+        try{
+            try(OutputStream out=c.getOutputStream()){out.write(bytes,0,n);}
+            int code=c.getResponseCode();
+            if(path.equals("config")){
+                folderBatch="1".equals(c.getHeaderField("X-Folder-Batch"));
+                String session=c.getHeaderField("X-Preview-Session");
+                previewSession=session==null?"":session;
+            }
+            if(code==401)throw new SecurityException("Kiểm tra quyền ghép nối hoặc album trên PC");
+            if(code==507)throw new IOException("Kiểm tra ổ đĩa và dung lượng trên PC");
+            if(code!=200)throw new IOException("PC từ chối tệp ("+code+")");
+            try(BufferedReader r=new BufferedReader(new InputStreamReader(c.getInputStream(),StandardCharsets.UTF_8))){
+                StringBuilder s=new StringBuilder();
+                for(String line;(line=r.readLine())!=null;)s.append(line);
+                JSONObject result=new JSONObject(s.toString());
+                if(!path.equals("pair")&&!path.equals("previews"))SyncService.contact=android.os.SystemClock.elapsedRealtime();
+                return result;
+            }
+        }finally{c.disconnect();}
+    }
+}

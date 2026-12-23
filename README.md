@@ -63,7 +63,7 @@ Mở PowerShell tại thư mục gốc dự án:
 # 1. Build toàn bộ giải pháp
 dotnet build LocalVault.slnx
 
-# 2. Chạy bộ kiểm thử tự động (57/57 xUnit tests)
+# 2. Chạy bộ kiểm thử tự động (xUnit)
 dotnet test LocalVault.slnx --no-build
 
 # 3. Chạy trực tiếp bản Debug (chỉ định thư mục kho tùy ý)
@@ -121,3 +121,7 @@ LocalVault/
 │   └── build-release-zip.ps1   # Đóng gói cả 2 file .zip (Setup + Update) để đăng GitHub Release
 └── assets/                     # Logo & icon ứng dụng
 ```
+
+## LocalVault 2.0.0
+
+[Build cục bộ, cài LocalVault Sync, ghép nối Android và xem kết quả thử nghiệm](PHONE_SYNC.md). Nút **Đồng bộ điện thoại** nằm bên trái **Tạo**. Hai lệnh nhập thư mục và Google Takeout nằm trong menu **Tạo**.

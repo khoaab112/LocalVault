@@ -11,6 +11,7 @@ public sealed class VaultConfig
     };
 
     public string Language { get; set; } = "vi";
+    public bool PhoneSyncTray { get; set; }
     public string Theme { get; set; } = "Dark";
     public bool IsExploreExpanded { get; set; } = true;
     public bool AutoEmptyTrashAfter30Days { get; set; } = false; // Không tự xóa rác; chỉ nhắc khi mở app nếu người dùng bật

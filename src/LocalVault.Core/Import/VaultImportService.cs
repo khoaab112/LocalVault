@@ -2571,7 +2571,7 @@ public sealed class VaultImportService
         return null;
     }
 
-    private void ApplyReadOnlyProtectionIfEnabled(string fullPath)
+    internal void ApplyReadOnlyProtectionIfEnabled(string fullPath)
     {
         if (!_config.ProtectOriginalMediaReadOnly)
             return;

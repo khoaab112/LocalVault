@@ -1,8 +1,8 @@
 <Project>
   <PropertyGroup>
-    <Version>1.8.0</Version>
-    <AssemblyVersion>1.8.0.0</AssemblyVersion>
-    <FileVersion>1.8.0.0</FileVersion>
+    <Version>2.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
     <Product>LocalVault</Product>
     <Company>LocalVault</Company>
   </PropertyGroup>
