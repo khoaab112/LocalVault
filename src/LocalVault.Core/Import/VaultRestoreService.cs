@@ -31,7 +31,10 @@ public enum BackupZipValidationKind
 public sealed class BackupZipInspection
 {
     public required string ZipPath { get; init; }
-    public string FileName => Path.GetFileName(ZipPath);
+    public bool IsFolder { get; init; }
+    public string FileName => IsFolder
+        ? Path.GetFileName(ZipPath.TrimEnd('\\', '/')) is { Length: > 0 } n ? n : ZipPath
+        : Path.GetFileName(ZipPath);
     public long ZipFileBytes { get; init; }
     public BackupZipValidationKind ValidationKind { get; init; }
     public bool IsValid => ValidationKind == BackupZipValidationKind.Valid;
@@ -363,11 +366,11 @@ public sealed class VaultRestoreService
                 string zipTempDir = Path.Combine(tempRoot, Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(zipTempDir);
 
-                using var archive = ZipFile.OpenRead(zipInfo.ZipPath);
-                var entryMap = BuildSafeEntryMap(archive, out bool hasUnsafe);
+                using var sourceContainer = BackupSourceContainer.Open(zipInfo.ZipPath, out bool hasUnsafe);
                 if (hasUnsafe)
-                    throw new InvalidDataException($"Tệp '{zipInfo.FileName}' chứa đường dẫn không an toàn.");
+                    throw new InvalidDataException($"Nguồn sao lưu '{zipInfo.FileName}' chứa đường dẫn không an toàn.");
 
+                var entryMap = sourceContainer.EntryMap;
                 if (!entryMap.TryGetValue("data/vault.db", out var dbEntry))
                     continue;
 
@@ -710,53 +713,61 @@ public sealed class VaultRestoreService
         entrySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         entryLengths = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
-        if (!File.Exists(zipPath))
+        bool isFolder = Directory.Exists(zipPath);
+        if (!isFolder && !File.Exists(zipPath))
         {
             return new BackupZipInspection
             {
                 ZipPath = zipPath,
                 ValidationKind = BackupZipValidationKind.FileNotFound,
-                ErrorMessage = "Không tìm thấy tệp."
+                ErrorMessage = "Không tìm thấy tệp hoặc thư mục sao lưu."
             };
         }
 
-        long zipBytes = GetFileLengthSafe(zipPath, 0);
-        DateTime fallbackUtc = File.GetLastWriteTimeUtc(zipPath);
+        long zipBytes = isFolder ? 0 : GetFileLengthSafe(zipPath, 0);
+        DateTime fallbackUtc = isFolder ? Directory.GetLastWriteTimeUtc(zipPath) : File.GetLastWriteTimeUtc(zipPath);
 
-        ZipArchive archive;
+        BackupSourceContainer container;
+        bool hasUnsafe;
         try
         {
-            archive = ZipFile.OpenRead(zipPath);
+            container = BackupSourceContainer.Open(zipPath, out hasUnsafe);
         }
         catch (Exception ex)
         {
             return new BackupZipInspection
             {
                 ZipPath = zipPath,
+                IsFolder = isFolder,
                 ZipFileBytes = zipBytes,
                 ValidationKind = BackupZipValidationKind.UnreadableZip,
-                ErrorMessage = $"Tệp .zip bị hỏng hoặc không đọc được: {ex.Message}"
+                ErrorMessage = isFolder
+                    ? $"Không đọc được thư mục sao lưu: {ex.Message}"
+                    : $"Tệp .zip bị hỏng hoặc không đọc được: {ex.Message}"
             };
         }
 
-        using (archive)
+        using (container)
         {
-            var entryMap = BuildSafeEntryMap(archive, out bool hasUnsafe);
             if (hasUnsafe)
             {
                 return new BackupZipInspection
                 {
                     ZipPath = zipPath,
+                    IsFolder = isFolder,
                     ZipFileBytes = zipBytes,
                     ValidationKind = BackupZipValidationKind.UnsafeEntryPath,
-                    ErrorMessage = "Tệp .zip chứa đường dẫn không an toàn."
+                    ErrorMessage = "Nguồn sao lưu chứa đường dẫn không an toàn."
                 };
             }
 
+            var entryMap = container.EntryMap;
             foreach (var kv in entryMap)
             {
                 entrySet.Add(kv.Key);
                 entryLengths[kv.Key] = kv.Value.Length;
+                if (isFolder)
+                    zipBytes += kv.Value.Length;
             }
 
             if (!entryMap.TryGetValue("data/vault.db", out var dbEntry))
@@ -768,11 +779,14 @@ public sealed class VaultRestoreService
                 return new BackupZipInspection
                 {
                     ZipPath = zipPath,
+                    IsFolder = isFolder,
                     ZipFileBytes = zipBytes,
                     ValidationKind = looksLikeTakeout ? BackupZipValidationKind.LooksLikeTakeout : BackupZipValidationKind.MissingDatabase,
                     ErrorMessage = looksLikeTakeout
                         ? "Đây là tệp Google Takeout, không phải bản sao lưu LocalVault. Hãy dùng nút 'Import Google Takeout (.zip)'."
-                        : "Không tìm thấy data/vault.db bên trong tệp .zip này."
+                        : (isFolder
+                            ? "Không tìm thấy data/vault.db bên trong thư mục sao lưu này."
+                            : "Không tìm thấy data/vault.db bên trong tệp .zip này.")
                 };
             }
 
@@ -802,6 +816,7 @@ public sealed class VaultRestoreService
                 return new BackupZipInspection
                 {
                     ZipPath = zipPath,
+                    IsFolder = isFolder,
                     ZipFileBytes = zipBytes,
                     ValidationKind = BackupZipValidationKind.MissingDatabase,
                     ErrorMessage = $"Không đọc được cơ sở dữ liệu trong bản sao lưu: {ex.Message}"
@@ -815,6 +830,7 @@ public sealed class VaultRestoreService
                 return new BackupZipInspection
                 {
                     ZipPath = zipPath,
+                    IsFolder = isFolder,
                     ZipFileBytes = zipBytes,
                     Manifest = manifest,
                     SchemaVersion = schemaVer,
@@ -845,6 +861,7 @@ public sealed class VaultRestoreService
             return new BackupZipInspection
             {
                 ZipPath = zipPath,
+                IsFolder = isFolder,
                 ZipFileBytes = zipBytes,
                 ValidationKind = BackupZipValidationKind.Valid,
                 Manifest = manifest,
@@ -858,7 +875,7 @@ public sealed class VaultRestoreService
     }
 
     private bool TryHealFileFromZip(
-        Dictionary<string, ZipArchiveEntry> entryMap,
+        Dictionary<string, BackupSourceEntry> entryMap,
         string sourceZipRelPath,
         string targetVaultRelPath,
         string? expectedSha256,
@@ -967,10 +984,73 @@ public sealed class VaultRestoreService
         return candidate;
     }
 
-    private static Dictionary<string, ZipArchiveEntry> BuildSafeEntryMap(ZipArchive archive, out bool hasUnsafePath)
+    private sealed class BackupSourceEntry
+    {
+        private readonly ZipArchiveEntry? _zipEntry;
+        private readonly string? _filePath;
+        public long Length { get; }
+
+        public BackupSourceEntry(ZipArchiveEntry zipEntry)
+        {
+            _zipEntry = zipEntry;
+            Length = zipEntry.Length;
+        }
+
+        public BackupSourceEntry(string filePath, long length)
+        {
+            _filePath = filePath;
+            Length = length;
+        }
+
+        public Stream Open() => _zipEntry is not null
+            ? _zipEntry.Open()
+            : new FileStream(_filePath!, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 128, FileOptions.SequentialScan);
+    }
+
+    private sealed class BackupSourceContainer : IDisposable
+    {
+        private readonly ZipArchive? _archive;
+        public Dictionary<string, BackupSourceEntry> EntryMap { get; }
+
+        private BackupSourceContainer(ZipArchive? archive, Dictionary<string, BackupSourceEntry> map)
+        {
+            _archive = archive;
+            EntryMap = map;
+        }
+
+        public static BackupSourceContainer Open(string path, out bool hasUnsafePath)
+        {
+            if (Directory.Exists(path))
+            {
+                hasUnsafePath = false;
+                var map = new Dictionary<string, BackupSourceEntry>(StringComparer.OrdinalIgnoreCase);
+                string rootFull = Path.GetFullPath(path);
+                foreach (string sub in new[] { "data", "media", "thumbnails", "staging" })
+                {
+                    string subDir = Path.Combine(rootFull, sub);
+                    if (!Directory.Exists(subDir)) continue;
+                    foreach (string file in Directory.EnumerateFiles(subDir, "*", SearchOption.AllDirectories))
+                    {
+                        string rel = Path.GetRelativePath(rootFull, file).Replace('\\', '/');
+                        long len = GetFileLengthSafe(file, 0);
+                        map[rel] = new BackupSourceEntry(file, len);
+                    }
+                }
+                return new BackupSourceContainer(null, map);
+            }
+
+            var archive = ZipFile.OpenRead(path);
+            var zipMap = BuildSafeEntryMap(archive, out hasUnsafePath);
+            return new BackupSourceContainer(archive, zipMap);
+        }
+
+        public void Dispose() => _archive?.Dispose();
+    }
+
+    private static Dictionary<string, BackupSourceEntry> BuildSafeEntryMap(ZipArchive archive, out bool hasUnsafePath)
     {
         hasUnsafePath = false;
-        var map = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, BackupSourceEntry>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in archive.Entries)
         {
             if (string.IsNullOrEmpty(entry.Name))
@@ -991,7 +1071,7 @@ public sealed class VaultRestoreService
             }
 
             string key = string.Join('/', parts);
-            map[key] = entry;
+            map[key] = new BackupSourceEntry(entry);
         }
         return map;
     }
@@ -1537,7 +1617,7 @@ public sealed class VaultRestoreService
         return long.MaxValue;
     }
 
-    private static long ExtractEntryToFile(ZipArchiveEntry entry, string destPath, CancellationToken ct = default)
+    private static long ExtractEntryToFile(BackupSourceEntry entry, string destPath, CancellationToken ct = default)
     {
         EnsureParentDirectory(destPath);
         using var input = entry.Open();
@@ -1554,7 +1634,7 @@ public sealed class VaultRestoreService
         return total;
     }
 
-    private static long ExtractEntryAtomic(ZipArchiveEntry entry, string destPath)
+    private static long ExtractEntryAtomic(BackupSourceEntry entry, string destPath)
     {
         string tmp = destPath + ".lv_rst_tmp";
         try
@@ -1572,7 +1652,7 @@ public sealed class VaultRestoreService
     }
 
     private static long ExtractAndHashEntry(
-        ZipArchiveEntry entry,
+        BackupSourceEntry entry,
         string destPath,
         out string sha256Hex,
         CancellationToken ct)

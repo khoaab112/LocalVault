@@ -41,7 +41,7 @@
 
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <ui:SymbolIcon Symbol="ArrowSync20" FontSize="20" Foreground="#1A73E8" Margin="0,0,10,0" />
-                        <TextBlock x:Name="TitleText" Text="Khôi phục từ .zip"
+                        <TextBlock x:Name="TitleText" Text="Khôi phục sao lưu (.zip / thư mục)"
                                    FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
                     </StackPanel>
                 </DockPanel>
@@ -50,19 +50,24 @@
             <!-- Body -->
             <StackPanel Grid.Row="1" Margin="22,18,22,16">
 
-                <!-- Step 1: Pick 1 or more backup ZIP files -->
+                <!-- Step 1: Pick 1 or more backup ZIP files or backup folders -->
                 <DockPanel Margin="0,0,0,10">
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                         <ui:Button x:Name="BtnClearZips" Content="Xóa hết"
                                    Appearance="Transparent" Padding="10,5" FontSize="12"
                                    Margin="0,0,6,0" Visibility="Collapsed"
                                    Click="OnClearZipsClick" />
+                        <ui:Button x:Name="BtnAddFolder" Content="Chọn thư mục..."
+                                   Icon="{ui:SymbolIcon FolderOpen20}" Appearance="Secondary"
+                                   Padding="11,5" CornerRadius="7" FontSize="12.5"
+                                   Margin="0,0,6,0"
+                                   Click="OnAddFolderClick" />
                         <ui:Button x:Name="BtnAddZips" Content="Chọn tệp .zip..."
                                    Icon="{ui:SymbolIcon Archive20}" Appearance="Secondary"
-                                   Padding="12,5" CornerRadius="7" FontSize="12.5"
+                                   Padding="11,5" CornerRadius="7" FontSize="12.5"
                                    Click="OnAddZipsClick" />
                     </StackPanel>
-                    <TextBlock x:Name="Step1Label" Text="1. Chọn một hoặc nhiều tệp sao lưu .zip"
+                    <TextBlock x:Name="Step1Label" Text="1. Chọn thư mục sao lưu hoặc tệp .zip"
                                FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
                 </DockPanel>
 

@@ -55,15 +55,27 @@ public partial class VaultBackupDialog : Window
         LblPreviewLive.Text = Strings.T("Ảnh động (Live)", "Live Photos");
 
         TargetSectionLabel.Text = Strings.T(
-            "3. Thư mục lưu tệp sao lưu (.zip)",
-            "3. Destination folder for backup (.zip)");
+            "3. Định dạng & thư mục lưu sao lưu",
+            "3. Format & destination folder");
+        TxtFormatFolderTitle.Text = Strings.T(
+            "Thư mục đồng bộ (Khuyên dùng cho kho lớn >100 GB)",
+            "Sync folder (Recommended for large vaults >100 GB)");
+        TxtFormatFolderDesc.Text = Strings.T(
+            "Tự bỏ qua tệp đã chép xong; nếu mất điện hoặc dừng giữa chừng chỉ cần chạy lại để chép tiếp phần còn thiếu.",
+            "Automatically skips already-copied files; safely resumes where it left off after power loss or pause.");
+        TxtFormatZipTitle.Text = Strings.T(
+            "Đóng gói tệp .zip (Hỗ trợ chia nhiều phần độc lập)",
+            "Package as .zip (Supports independent multi-part splitting)");
+        TxtFormatZipDesc.Text = Strings.T(
+            "Mỗi phần partXXX.zip là 1 gói hoàn chỉnh riêng biệt, hỏng phần nào chỉ cần xuất lại phần đó.",
+            "Each partXXX.zip is a standalone archive that can be restored individually or together.");
         TxtTargetFolder.PlaceholderText = Strings.T(
             "Chọn thư mục trên ổ đĩa dự phòng...",
             "Select a folder on a backup drive...");
         BtnBrowseTarget.Content = Strings.T("Chọn thư mục...", "Browse...");
         RestoreHintText.Text = Strings.T(
-            "Tệp .zip dùng để khôi phục trực tiếp trong LocalVault (hoặc giải nén khi cài mới).",
-            "Restore this .zip directly inside LocalVault (or extract it for a fresh setup).");
+            "Cả Thư mục đồng bộ và tệp .zip (đơn/chia phần) đều khôi phục trực tiếp trong LocalVault.",
+            "Both Sync Folder and .zip (single or multi-part) restore directly inside LocalVault.");
         BtnCancel.Content = Strings.T("Hủy", "Cancel");
         BtnStartBackup.Content = Strings.T("Bắt đầu sao lưu", "Start backup");
     }
@@ -210,10 +222,37 @@ public partial class VaultBackupDialog : Window
         return new VaultBackupRequest(BackupScopeMode.FullVault);
     }
 
+    private BackupOutputFormat GetSelectedOutputFormat() =>
+        RbFormatZip.IsChecked == true ? BackupOutputFormat.Zip : BackupOutputFormat.Folder;
+
+    private long GetSelectedMaxZipPartBytes()
+    {
+        if (CmbZipSplitSize.SelectedItem is ComboBoxItem item && int.TryParse(item.Tag?.ToString(), out int gb) && gb > 0)
+            return gb * 1024L * 1024L * 1024L;
+        return 0;
+    }
+
+    private void OnFormatOptionChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded)
+            return;
+        CmbZipSplitSize.IsEnabled = RbFormatZip.IsChecked == true;
+        RefreshPreviewAsync();
+    }
+
+    private void OnZipSplitSizeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded)
+            return;
+        if (_currentPreview is not null)
+            ApplyPreviewToUi(_currentPreview, _currentDestCheck);
+    }
+
     private void RefreshPreviewAsync()
     {
         int ver = Interlocked.Increment(ref _previewVersion);
         var req = BuildCurrentRequest();
+        var fmt = GetSelectedOutputFormat();
         string? targetFolder = _targetFolder;
 
         PreviewTotalCountText.Text = Strings.T("Đang tính toán...", "Calculating...");
@@ -223,7 +262,7 @@ public partial class VaultBackupDialog : Window
         {
             var preview = _session.BackupService.BuildPreview(req);
             BackupDestinationCheck? destCheck = !string.IsNullOrWhiteSpace(targetFolder)
-                ? _session.BackupService.CheckDestination(preview, targetFolder, BackupOutputFormat.Zip)
+                ? _session.BackupService.CheckDestination(preview, targetFolder, fmt)
                 : null;
             return (preview, destCheck);
         }).ContinueWith(t =>
@@ -263,9 +302,26 @@ public partial class VaultBackupDialog : Window
             : $"{preview.StartLocal:dd/MM/yyyy} → {preview.EndLocal:dd/MM/yyyy}";
 
         PreviewTotalSizeText.Text = VaultBackupService.FormatSize(preview.TotalBytes);
-        PreviewTotalCountText.Text = Strings.T(
-            $"{preview.TotalMediaCount:N0} mục media • đóng gói thành 1 tệp .zip tiện lưu trữ & khôi phục",
-            $"{preview.TotalMediaCount:N0} media items • packaged into 1 .zip archive");
+        if (GetSelectedOutputFormat() == BackupOutputFormat.Folder)
+        {
+            PreviewTotalCountText.Text = Strings.T(
+                $"{preview.TotalMediaCount:N0} mục media • đồng bộ trực tiếp ra thư mục (tự bỏ qua tệp đã có)",
+                $"{preview.TotalMediaCount:N0} media items • incremental folder sync (skips existing files)");
+        }
+        else
+        {
+            long maxPartBytes = GetSelectedMaxZipPartBytes();
+            int estParts = maxPartBytes > 0
+                ? VaultBackupService.EstimateZipPartCountAndSizes(preview, maxPartBytes).Count
+                : 1;
+            PreviewTotalCountText.Text = estParts > 1
+                ? Strings.T(
+                    $"{preview.TotalMediaCount:N0} mục media • dự kiến chia thành {estParts} tệp .zip độc lập",
+                    $"{preview.TotalMediaCount:N0} media items • split into ~{estParts} standalone .zip parts")
+                : Strings.T(
+                    $"{preview.TotalMediaCount:N0} mục media • đóng gói thành 1 tệp .zip",
+                    $"{preview.TotalMediaCount:N0} media items • packaged into 1 .zip archive");
+        }
 
         ValPreviewPhotoCount.Text = Strings.T($"{preview.PhotoCount:N0} ảnh", $"{preview.PhotoCount:N0} photos");
         ValPreviewPhotoSize.Text = VaultBackupService.FormatSize(preview.PhotoBytes);
@@ -376,12 +432,16 @@ public partial class VaultBackupDialog : Window
             ProgressDetailText.Text = $"{p.ProcessedFiles:N0}/{p.TotalFiles:N0} • {p.CurrentRelativePath}";
         });
 
+        var selectedFormat = GetSelectedOutputFormat();
+        long maxZipPartBytes = selectedFormat == BackupOutputFormat.Zip ? GetSelectedMaxZipPartBytes() : 0;
+
         try
         {
             var result = await _session.BackupService.ExecuteBackupAsync(
                 _currentPreview,
                 _targetFolder,
-                BackupOutputFormat.Zip,
+                selectedFormat,
+                maxZipPartBytes,
                 progress,
                 _backupCts.Token);
 
@@ -391,24 +451,40 @@ public partial class VaultBackupDialog : Window
                     owner: this,
                     title: Strings.T("Sao lưu kho", "Vault Backup"),
                     headline: Strings.T("Đã dừng sao lưu theo yêu cầu", "Backup cancelled"),
-                    subtitle: Strings.T(
-                        "Tệp .zip tạm đã được dọn sạch, không để lại dữ liệu dở dang trên ổ đích.",
-                        "Temporary .zip file has been cleaned up with no partial files left behind."),
+                    subtitle: selectedFormat == BackupOutputFormat.Folder
+                        ? Strings.T(
+                            "Các tệp đã chép xong vẫn được giữ nguyên. Lần sau chọn lại thư mục này app sẽ tự chép tiếp phần còn thiếu.",
+                            "Already-copied files are preserved. Next time you choose this folder, backup will resume automatically.")
+                        : Strings.T(
+                            result.OutputZipPaths.Count > 0
+                                ? $"Đã hoàn tất an toàn {result.OutputZipPaths.Count} phần .zip trước đó; phần đang chạy dở đã được dọn sạch."
+                                : "Tệp .zip tạm đã được dọn sạch, không để lại dữ liệu dở dang trên ổ đích.",
+                            result.OutputZipPaths.Count > 0
+                                ? $"{result.OutputZipPaths.Count} completed .zip part(s) were kept intact; the partial file was cleaned up."
+                                : "Temporary .zip file has been cleaned up with no partial files left behind."),
                     kind: ModernDialogKind.Info);
             }
             else
             {
-                string outputPathDisplay = !string.IsNullOrWhiteSpace(result.OutputZipPath)
-                    ? result.OutputZipPath
+                string outputPathDisplay = selectedFormat == BackupOutputFormat.Zip && result.OutputZipPaths.Count == 1
+                    ? result.OutputZipPaths[0]
                     : result.TargetFolder;
-                string zipSummary = Strings.T(
-                    $"Đã đóng gói {result.FilesCopied:N0} tệp vào tệp .zip ({VaultBackupService.FormatSize(result.TotalBackupBytes)}).",
-                    $"Packaged {result.FilesCopied:N0} file(s) into .zip ({VaultBackupService.FormatSize(result.TotalBackupBytes)}).");
+                string summaryLine = selectedFormat == BackupOutputFormat.Folder
+                    ? Strings.T(
+                        $"Đã chép mới {result.FilesCopied:N0} tệp ({VaultBackupService.FormatSize(result.BytesCopied)}), bỏ qua {result.FilesSkippedUpToDate:N0} tệp đã đồng bộ.",
+                        $"Copied {result.FilesCopied:N0} new file(s) ({VaultBackupService.FormatSize(result.BytesCopied)}), skipped {result.FilesSkippedUpToDate:N0} up-to-date file(s).")
+                    : result.OutputZipPaths.Count > 1
+                        ? Strings.T(
+                            $"Đã đóng gói {result.FilesCopied:N0} tệp vào {result.OutputZipPaths.Count} phần .zip độc lập (tổng {VaultBackupService.FormatSize(result.TotalBackupBytes)}).",
+                            $"Packaged {result.FilesCopied:N0} file(s) into {result.OutputZipPaths.Count} standalone .zip parts ({VaultBackupService.FormatSize(result.TotalBackupBytes)}).")
+                        : Strings.T(
+                            $"Đã đóng gói {result.FilesCopied:N0} tệp vào tệp .zip ({VaultBackupService.FormatSize(result.TotalBackupBytes)}).",
+                            $"Packaged {result.FilesCopied:N0} file(s) into .zip ({VaultBackupService.FormatSize(result.TotalBackupBytes)}).");
 
                 var bullets = new List<ModernDialogBullet>
                 {
                     new(SymbolRegular.FolderOpen20, Color.FromRgb(37, 99, 235), outputPathDisplay),
-                    new(SymbolRegular.CheckmarkCircle20, Color.FromRgb(21, 128, 61), zipSummary)
+                    new(SymbolRegular.CheckmarkCircle20, Color.FromRgb(21, 128, 61), summaryLine)
                 };
 
                 if (result.MissingSourceFiles > 0)
@@ -420,8 +496,8 @@ public partial class VaultBackupDialog : Window
                 }
 
                 string finishHint = Strings.T(
-                    $"Hoàn tất trong {result.Duration:mm\\:ss}. Dùng tính năng Khôi phục trong LocalVault để nạp lại trực tiếp tệp .zip này.",
-                    $"Finished in {result.Duration:mm\\:ss}. Use Restore inside LocalVault to import this .zip directly.");
+                    $"Hoàn tất trong {result.Duration:mm\\:ss}. Dùng tính năng Khôi phục trong LocalVault để nạp lại từ thư mục hoặc tệp .zip này.",
+                    $"Finished in {result.Duration:mm\\:ss}. Use Restore inside LocalVault to restore from this folder or .zip.");
 
                 bullets.Add(new(SymbolRegular.Info20, Color.FromRgb(100, 116, 139), finishHint));
 
@@ -473,6 +549,9 @@ public partial class VaultBackupDialog : Window
         RbRecentMonths.IsEnabled = enabled;
         RbRecentYears.IsEnabled = enabled;
         RbCustomRange.IsEnabled = enabled;
+        RbFormatFolder.IsEnabled = enabled;
+        RbFormatZip.IsEnabled = enabled;
+        CmbZipSplitSize.IsEnabled = enabled && RbFormatZip.IsChecked == true;
         TxtMonthsCount.IsEnabled = enabled && RbRecentMonths.IsChecked == true;
         TxtYearsCount.IsEnabled = enabled && RbRecentYears.IsChecked == true;
         CustomRangePicker.IsEnabled = enabled && RbCustomRange.IsChecked == true;

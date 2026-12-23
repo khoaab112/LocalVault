@@ -920,13 +920,58 @@ public sealed class VaultRepository
             """;
         cmd.Parameters.AddWithValue("$id", jobId);
         cmd.Parameters.AddWithValue("$status", status);
-        cmd.Parameters.AddWithValue("$completed", status is "completed" or "failed" ? DateTime.UtcNow.ToString("O") : DBNull.Value);
+        cmd.Parameters.AddWithValue("$completed", status is "completed" or "completed_with_errors" or "failed" ? DateTime.UtcNow.ToString("O") : DBNull.Value);
         cmd.Parameters.AddWithValue("$total", report.TotalSourceMediaFiles);
         cmd.Parameters.AddWithValue("$imported", report.ImportedCount);
         cmd.Parameters.AddWithValue("$dups", report.DuplicatePendingCount);
         cmd.Parameters.AddWithValue("$failed", report.FailedCount);
         cmd.Parameters.AddWithValue("$deferred", report.DeferredMetadataMatchedCount);
         cmd.ExecuteNonQuery();
+    });
+
+    public List<ImportJob> GetImportJobHistory(int limit = 200)
+    {
+        var list = new List<ImportJob>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, source_type, source_path, status, started_at_utc, completed_at_utc,
+                   total_files, imported_count, duplicate_count, failed_count, deferred_metadata_matched_count
+            FROM import_jobs
+            ORDER BY id DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 1000));
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new ImportJob
+            {
+                Id = r.GetInt64(0),
+                SourceType = r.IsDBNull(1) ? string.Empty : r.GetString(1),
+                SourcePath = r.IsDBNull(2) ? string.Empty : r.GetString(2),
+                Status = r.IsDBNull(3) ? "completed" : r.GetString(3),
+                StartedAtUtc = DateTime.TryParse(r.IsDBNull(4) ? null : r.GetString(4), out var st)
+                    ? DateTime.SpecifyKind(st, DateTimeKind.Utc)
+                    : DateTime.UtcNow,
+                CompletedAtUtc = !r.IsDBNull(5) && DateTime.TryParse(r.GetString(5), out var ct)
+                    ? DateTime.SpecifyKind(ct, DateTimeKind.Utc)
+                    : null,
+                TotalFiles = r.IsDBNull(6) ? 0 : r.GetInt32(6),
+                ImportedCount = r.IsDBNull(7) ? 0 : r.GetInt32(7),
+                DuplicateCount = r.IsDBNull(8) ? 0 : r.GetInt32(8),
+                FailedCount = r.IsDBNull(9) ? 0 : r.GetInt32(9),
+                DeferredMetadataMatchedCount = r.IsDBNull(10) ? 0 : r.GetInt32(10)
+            });
+        }
+        return list;
+    }
+
+    public int ClearCompletedImportJobHistory() => _factory.ExecuteWrite(conn =>
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM import_jobs WHERE status != 'running';";
+        return cmd.ExecuteNonQuery();
     });
 
     public long CreateImportItem(

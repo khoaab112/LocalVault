@@ -291,6 +291,146 @@ public sealed class QueueTaskRowViewModel : INotifyPropertyChanged
     }
 }
 
+public sealed class ImportHistoryRowViewModel
+{
+    public ImportJob Job { get; }
+    public string Title { get; }
+    public string SourcePathTooltip { get; }
+    public string[] ReimportPaths { get; }
+    public Visibility ReimportVisibility => ReimportPaths.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    public string StatusBadge { get; }
+    public SymbolRegular StatusIconSymbol { get; }
+    public Brush BadgeBackground { get; }
+    public Brush BadgeForeground { get; }
+    public SymbolRegular SourceIconSymbol { get; }
+    public Brush SourceIconBackground { get; }
+    public Brush SourceIconForeground { get; }
+    public string TimeSummary { get; }
+    public string TotalText { get; }
+    public string ImportedText { get; }
+    public string DuplicatesText { get; }
+    public string FailedText { get; }
+
+    public ImportHistoryRowViewModel(ImportJob job)
+    {
+        Job = job;
+        var rawPaths = (job.SourcePath ?? string.Empty)
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        SourcePathTooltip = rawPaths.Length > 0 ? string.Join(Environment.NewLine, rawPaths) : job.SourcePath ?? string.Empty;
+        ReimportPaths = rawPaths.Where(p => File.Exists(p) || Directory.Exists(p)).ToArray();
+
+        if (rawPaths.Length == 1)
+        {
+            string name = Path.GetFileName(rawPaths[0].TrimEnd('\\', '/'));
+            Title = string.IsNullOrWhiteSpace(name) ? rawPaths[0] : name;
+        }
+        else if (rawPaths.Length > 1)
+        {
+            string first = Path.GetFileName(rawPaths[0].TrimEnd('\\', '/'));
+            Title = Strings.T($"{first} (+{rawPaths.Length - 1} nguồn khác)", $"{first} (+{rawPaths.Length - 1} more)");
+        }
+        else
+        {
+            Title = Strings.T($"Đợt nhập #{job.Id}", $"Import batch #{job.Id}");
+        }
+
+        string st = (job.Status ?? string.Empty).ToLowerInvariant();
+        if (st == "completed" && job.DuplicateCount > 0)
+        {
+            StatusBadge = Strings.T("Hoàn tất (lưu ý)", "Completed (warnings)");
+            StatusIconSymbol = SymbolRegular.Warning16;
+            BadgeBackground = new SolidColorBrush(Color.FromRgb(255, 237, 213));
+            BadgeForeground = new SolidColorBrush(Color.FromRgb(194, 65, 12));
+        }
+        else if (st == "completed")
+        {
+            StatusBadge = Strings.T("Hoàn tất", "Completed");
+            StatusIconSymbol = SymbolRegular.CheckmarkCircle16;
+            BadgeBackground = new SolidColorBrush(Color.FromRgb(220, 252, 231));
+            BadgeForeground = new SolidColorBrush(Color.FromRgb(21, 128, 61));
+        }
+        else if (st == "completed_with_errors")
+        {
+            StatusBadge = Strings.T("Hoàn tất (có lỗi)", "Completed (errors)");
+            StatusIconSymbol = SymbolRegular.Warning16;
+            BadgeBackground = new SolidColorBrush(Color.FromRgb(255, 237, 213));
+            BadgeForeground = new SolidColorBrush(Color.FromRgb(194, 65, 12));
+        }
+        else if (st == "paused")
+        {
+            StatusBadge = Strings.T("Gián đoạn / Tạm dừng", "Interrupted / Paused");
+            StatusIconSymbol = SymbolRegular.Pause16;
+            BadgeBackground = new SolidColorBrush(Color.FromRgb(254, 243, 199));
+            BadgeForeground = new SolidColorBrush(Color.FromRgb(180, 83, 9));
+        }
+        else if (st == "failed")
+        {
+            StatusBadge = Strings.T("Lỗi", "Failed");
+            StatusIconSymbol = SymbolRegular.DismissCircle16;
+            BadgeBackground = new SolidColorBrush(Color.FromRgb(254, 226, 226));
+            BadgeForeground = new SolidColorBrush(Color.FromRgb(185, 28, 28));
+        }
+        else if (st == "running")
+        {
+            StatusBadge = Strings.T("Đang chạy", "Running");
+            StatusIconSymbol = SymbolRegular.ArrowSync16;
+            BadgeBackground = new SolidColorBrush(Color.FromRgb(219, 234, 254));
+            BadgeForeground = new SolidColorBrush(Color.FromRgb(29, 78, 216));
+        }
+        else
+        {
+            StatusBadge = job.Status ?? string.Empty;
+            StatusIconSymbol = SymbolRegular.Clock16;
+            BadgeBackground = new SolidColorBrush(Color.FromRgb(241, 245, 249));
+            BadgeForeground = new SolidColorBrush(Color.FromRgb(71, 85, 105));
+        }
+
+        string srcType = (job.SourceType ?? string.Empty).ToLowerInvariant();
+        if (srcType.Contains("zip") || srcType.Contains("rar") || Title.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) || Title.EndsWith(".rar", StringComparison.OrdinalIgnoreCase))
+        {
+            SourceIconSymbol = SymbolRegular.FolderZip24;
+            SourceIconBackground = new SolidColorBrush(Color.FromRgb(224, 242, 254));
+            SourceIconForeground = new SolidColorBrush(Color.FromRgb(14, 116, 144));
+        }
+        else if (srcType.Contains("drive"))
+        {
+            SourceIconSymbol = SymbolRegular.HardDrive20;
+            SourceIconBackground = new SolidColorBrush(Color.FromRgb(240, 249, 255));
+            SourceIconForeground = new SolidColorBrush(Color.FromRgb(3, 105, 161));
+        }
+        else if (srcType.Contains("folder"))
+        {
+            SourceIconSymbol = SymbolRegular.Folder24;
+            SourceIconBackground = new SolidColorBrush(Color.FromRgb(254, 249, 195));
+            SourceIconForeground = new SolidColorBrush(Color.FromRgb(202, 138, 4));
+        }
+        else
+        {
+            SourceIconSymbol = SymbolRegular.ImageMultiple24;
+            SourceIconBackground = new SolidColorBrush(Color.FromRgb(239, 246, 255));
+            SourceIconForeground = new SolidColorBrush(Color.FromRgb(37, 99, 235));
+        }
+
+        var localStart = job.StartedAtUtc.ToLocalTime();
+        string durText = string.Empty;
+        if (job.CompletedAtUtc is { } endUtc && endUtc >= job.StartedAtUtc)
+        {
+            var span = endUtc - job.StartedAtUtc;
+            durText = span.TotalHours >= 1
+                ? $" • {(int)span.TotalHours}g {span.Minutes}p"
+                : span.TotalMinutes >= 1
+                    ? $" • {span.Minutes}p {span.Seconds}s"
+                    : $" • {Math.Max(1, (int)Math.Round(span.TotalSeconds))}s";
+        }
+        TimeSummary = $"{localStart:dd/MM/yyyy HH:mm}{durText}";
+
+        TotalText = Strings.T($"Tổng: {job.TotalFiles:N0}", $"Total: {job.TotalFiles:N0}");
+        ImportedText = Strings.T($"Nhập mới: {job.ImportedCount:N0}", $"Imported: {job.ImportedCount:N0}");
+        DuplicatesText = Strings.T($"Trùng chờ duyệt: {job.DuplicateCount:N0}", $"Duplicates: {job.DuplicateCount:N0}");
+        FailedText = Strings.T($"Lỗi: {job.FailedCount:N0}", $"Failed: {job.FailedCount:N0}");
+    }
+}
+
 public partial class MainWindow : FluentWindow
 {
     private readonly VaultSession _session;
@@ -302,6 +442,7 @@ public partial class MainWindow : FluentWindow
     private bool _isScanningSimilarPhotos;
     private readonly ObservableCollection<Album> _albums = new();
     private readonly ObservableCollection<QueueTaskRowViewModel> _queueRows = new();
+    private bool _isViewingQueueHistory;
     private readonly LruThumbnailCache _thumbCache = CreateAdaptiveThumbnailCache();
     private readonly SemaphoreSlim _thumbLoadConcurrency; // Tự nhận diện SSD (5 luồng) vs HDD cơ (2 luồng an toàn)
 
@@ -876,9 +1017,32 @@ public partial class MainWindow : FluentWindow
             NavigateViewerByOffset(-1);
             e.Handled = true;
         }
-        else if (e.Key == Key.I && !InfoDescriptionBox.IsFocused)
+        else if (e.Key == Key.I && Keyboard.Modifiers == ModifierKeys.None && !InfoDescriptionBox.IsFocused)
         {
             OnViewerInfoToggleClick(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Delete && !InfoDescriptionBox.IsFocused)
+        {
+            OnViewerTrashClick(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.D && (Keyboard.Modifiers == ModifierKeys.Control || Keyboard.Modifiers == ModifierKeys.Shift) && !InfoDescriptionBox.IsFocused)
+        {
+            OnViewerDownloadClick(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.D && Keyboard.Modifiers == ModifierKeys.None && !InfoDescriptionBox.IsFocused)
+        {
+            if (_viewingMedia?.MediaType == MediaKind.Video)
+                SeekVideoBySeconds(5);
+            else
+                OnViewerDownloadClick(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.A && Keyboard.Modifiers == ModifierKeys.None && !InfoDescriptionBox.IsFocused && _viewingMedia?.MediaType == MediaKind.Video)
+        {
+            SeekVideoBySeconds(-5);
             e.Handled = true;
         }
         else if (e.Key == Key.A && Keyboard.Modifiers == ModifierKeys.Shift && !InfoDescriptionBox.IsFocused)
@@ -886,10 +1050,18 @@ public partial class MainWindow : FluentWindow
             OnViewerArchiveClick(this, new RoutedEventArgs());
             e.Handled = true;
         }
-        else if ((e.Key == Key.Space || e.Key == Key.K) && !InfoDescriptionBox.IsFocused && _viewingMedia?.MediaType == MediaKind.Video)
+        else if ((e.Key == Key.Space || e.Key == Key.K) && !InfoDescriptionBox.IsFocused)
         {
-            OnVideoPlayPauseClick(this, new RoutedEventArgs());
-            e.Handled = true;
+            if (_viewingMedia?.MediaType == MediaKind.Video)
+            {
+                OnVideoPlayPauseClick(this, new RoutedEventArgs());
+                e.Handled = true;
+            }
+            else if (!string.IsNullOrEmpty(_activeLiveVideoPath))
+            {
+                OnPlayLivePhotoClick(this, new RoutedEventArgs());
+                e.Handled = true;
+            }
         }
         else if (e.Key == Key.M && !InfoDescriptionBox.IsFocused && _viewingMedia?.MediaType == MediaKind.Video)
         {
@@ -2150,7 +2322,9 @@ public partial class MainWindow : FluentWindow
                 SectionTitle.Text = Strings.T("Hàng đợi nhập dữ liệu", "Import Queue");
                 QueuePanel.Visibility = Visibility.Visible;
                 PopulateQueueTargetCombo();
+                UpdateQueueSubTabsVisual();
                 ApplyQueueSnapshot(_session.ImportQueue.GetSnapshot());
+                LoadQueueHistoryAsync();
                 break;
 
             case "duplicates":
@@ -6659,7 +6833,7 @@ public partial class MainWindow : FluentWindow
         // Bottom Card: Compact Plain-Language Utilities (Theme-aware pastel styling)
         StorageCardToolsTitle.Text = Strings.T("Tiện ích", "Utilities");
         BtnFullVaultBackup.Content = Strings.T("Sao lưu", "Back up");
-        BtnRestoreFromZip.Content = Strings.T("Khôi phục từ .zip", "Restore from .zip");
+        BtnRestoreFromZip.Content = Strings.T("Khôi phục sao lưu", "Restore backup");
         TxtBtnStorageDuplicates.Text = Strings.T("Xem ảnh trùng", "Duplicates");
         TxtBtnStorageDuplicatesCount.Text = Strings.T($"{s.PendingDuplicateCount} tệp", $"{s.PendingDuplicateCount} files");
         BtnIntegrityCheck.Content = _integrityCts is not null
@@ -6935,6 +7109,125 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    private void OnQueueTabCurrentClick(object sender, RoutedEventArgs e)
+    {
+        if (!_isViewingQueueHistory) return;
+        _isViewingQueueHistory = false;
+        UpdateQueueSubTabsVisual();
+    }
+
+    private void OnQueueTabHistoryClick(object sender, RoutedEventArgs e)
+    {
+        if (_isViewingQueueHistory) return;
+        _isViewingQueueHistory = true;
+        UpdateQueueSubTabsVisual();
+        LoadQueueHistoryAsync();
+    }
+
+    private void UpdateQueueSubTabsVisual()
+    {
+        bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
+
+        QueueCurrentTabHost.Visibility = _isViewingQueueHistory ? Visibility.Collapsed : Visibility.Visible;
+        QueueHistoryTabHost.Visibility = _isViewingQueueHistory ? Visibility.Visible : Visibility.Collapsed;
+        QueueHistoryHeaderActions.Visibility = _isViewingQueueHistory ? Visibility.Visible : Visibility.Collapsed;
+
+        TxtQueueTabCurrent.Text = Strings.T("Hàng đợi hiện tại", "Current Queue");
+        TxtQueueTabHistory.Text = Strings.T("Lịch sử nhập", "Import History");
+        BtnQueueHistoryRefresh.Content = Strings.T("Làm mới", "Refresh");
+        BtnQueueHistoryClear.Content = Strings.T("Xóa lịch sử", "Clear history");
+        TxtQueueHistoryEmptyTitle.Text = Strings.T("Chưa có lịch sử nhập nào", "No import history yet");
+        TxtQueueHistoryEmptySub.Text = Strings.T(
+            "Mọi đợt nhập ảnh, video, thư mục hoặc gói Google Takeout sẽ được lưu lại tại đây để bạn tiện tra cứu.",
+            "Every folder, file, or Google Takeout import batch will be recorded here for reference.");
+
+        var activeBg = CreateFrozenBrush(isLight ? Color.FromRgb(255, 255, 255) : Color.FromRgb(51, 65, 85));
+        var activeBorder = CreateFrozenBrush(isLight ? Color.FromRgb(203, 213, 225) : Color.FromRgb(100, 116, 139));
+        var activeFg = CreateFrozenBrush(isLight ? Color.FromRgb(29, 78, 216) : Color.FromRgb(147, 197, 253));
+        var inactiveFg = CreateFrozenBrush(isLight ? Color.FromRgb(71, 85, 105) : Color.FromRgb(148, 163, 184));
+
+        BtnQueueTabCurrent.Background = !_isViewingQueueHistory ? activeBg : Brushes.Transparent;
+        BtnQueueTabCurrent.BorderBrush = !_isViewingQueueHistory ? activeBorder : Brushes.Transparent;
+        BtnQueueTabCurrent.Foreground = !_isViewingQueueHistory ? activeFg : inactiveFg;
+
+        BtnQueueTabHistory.Background = _isViewingQueueHistory ? activeBg : Brushes.Transparent;
+        BtnQueueTabHistory.BorderBrush = _isViewingQueueHistory ? activeBorder : Brushes.Transparent;
+        BtnQueueTabHistory.Foreground = _isViewingQueueHistory ? activeFg : inactiveFg;
+    }
+
+    private void LoadQueueHistoryAsync()
+    {
+        _ = Task.Run(() =>
+        {
+            var jobs = _session.Repository.GetImportJobHistory(200);
+            return jobs;
+        }).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully) return;
+            var jobs = t.Result;
+            Dispatcher.BeginInvoke(() =>
+            {
+                var rows = jobs.Select(j => new ImportHistoryRowViewModel(j)).ToList();
+                QueueTabHistoryBadgeText.Text = rows.Count.ToString();
+                QueueHistoryListBox.ItemsSource = rows;
+                QueueHistoryEmptyState.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+                QueueHistoryListBox.Visibility = rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            }, DispatcherPriority.Background);
+        }, TaskScheduler.Default);
+    }
+
+    private void OnQueueHistoryRefreshClick(object sender, RoutedEventArgs e)
+    {
+        LoadQueueHistoryAsync();
+    }
+
+    private void OnQueueHistoryClearClick(object sender, RoutedEventArgs e)
+    {
+        bool confirmed = ModernMessageDialog.ShowConfirm(
+            owner: this,
+            title: Strings.T("Xóa lịch sử nhập — LocalVault", "Clear import history — LocalVault"),
+            headline: Strings.T("Bạn muốn xóa toàn bộ lịch sử các đợt nhập đã hoàn tất?", "Clear all completed import history records?"),
+            subtitle: Strings.T(
+                "Thao tác này chỉ xóa nhật ký hiển thị trong tab Lịch sử nhập. Toàn bộ ảnh, video và album đã nhập vào kho hoàn toàn không bị ảnh hưởng.",
+                "This only removes log entries from Import History. All imported photos, videos, and albums remain untouched."),
+            warningFootnote: null,
+            kind: ModernDialogKind.Warning,
+            confirmText: Strings.T("Xóa lịch sử", "Clear history"),
+            cancelText: Strings.T("Hủy", "Cancel"));
+
+        if (!confirmed) return;
+
+        int removed = _session.Repository.ClearCompletedImportJobHistory();
+        LoadQueueHistoryAsync();
+        StatusText.Text = Strings.T(
+            $"Đã xóa {removed} mục trong lịch sử nhập hàng đợi.",
+            $"Cleared {removed} import history record(s).");
+    }
+
+    private void OnQueueHistoryReimportClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not ImportHistoryRowViewModel row || row.ReimportPaths.Length == 0)
+            return;
+
+        _isViewingQueueHistory = false;
+        UpdateQueueSubTabsVisual();
+        EnqueueWithPreValidation(row.ReimportPaths, null);
+    }
+
+    private void OnQueueHistoryReportClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not ImportHistoryRowViewModel row)
+            return;
+
+        var dlg = new ImportReportDialog(row.Job, row.Title) { Owner = this };
+        dlg.ShowDialog();
+        if (dlg.RequestedOpenDuplicates)
+        {
+            _currentSection = "duplicates";
+            RefreshCurrentView();
+        }
+    }
+
     private ImportQueueSnapshot? _latestPendingQueueSnapshot;
     private int _queueUiDispatchScheduled;
     private long _lastBackgroundSidebarStatsTicks;
@@ -7108,6 +7401,9 @@ public partial class MainWindow : FluentWindow
                 _aiYieldedToImport = false;
                 ScheduleProactiveAiAutoScan(delayMs: 2200);
             }
+
+            if (_currentSection == "queue")
+                LoadQueueHistoryAsync();
         });
     }
 
@@ -7228,6 +7524,7 @@ public partial class MainWindow : FluentWindow
             }
 
             SectionCountLabel.Text = Strings.T($"{snapshot.Tasks.Count} đợt", $"{snapshot.Tasks.Count} batch(es)");
+            QueueTabCurrentBadgeText.Text = snapshot.Tasks.Count.ToString();
             bool hasTasks = snapshot.Tasks.Count > 0;
             QueueListContainer.Visibility = hasTasks ? Visibility.Visible : Visibility.Collapsed;
             EmptyQueueDropZone.Visibility = hasTasks ? Visibility.Collapsed : Visibility.Visible;
@@ -7294,6 +7591,8 @@ public partial class MainWindow : FluentWindow
         BtnQueueClearDone.Background = CreateFrozenBrush(isLight ? Color.FromRgb(240, 253, 244) : Color.FromRgb(20, 83, 45));
         BtnQueueClearDone.BorderBrush = CreateFrozenBrush(isLight ? Color.FromRgb(187, 247, 208) : Color.FromRgb(22, 163, 74));
         BtnQueueClearDone.Foreground = CreateFrozenBrush(isLight ? Color.FromRgb(21, 128, 61) : Color.FromRgb(134, 239, 172));
+
+        UpdateQueueSubTabsVisual();
     }
 
     // --- Drag & Drop Handlers (Hỗ trợ kéo thả nhiều đợt liên tiếp, không chặn UI) ---
@@ -9333,6 +9632,38 @@ public partial class MainWindow : FluentWindow
     }
 
     private void OnCloseViewerClick(object sender, RoutedEventArgs e) => CloseViewer();
+    private void OnVideoSeekBack5Click(object sender, RoutedEventArgs e) => SeekVideoBySeconds(-5);
+    private void OnVideoSeekForward5Click(object sender, RoutedEventArgs e) => SeekVideoBySeconds(5);
+
+    private void SeekVideoBySeconds(int deltaSeconds)
+    {
+        var p = _vlcPlayer;
+        if (p is null || _viewingMedia?.MediaType != MediaKind.Video)
+            return;
+
+        try
+        {
+            long len = p.Length;
+            if (len <= 0)
+                len = _viewingMedia.DurationMs ?? 0;
+            if (len <= 0)
+                return;
+
+            long cur = Math.Max(0, p.Time);
+            long target = Math.Clamp(cur + (deltaSeconds * 1000L), 0, len);
+            double ratio = Math.Clamp((double)target / len, 0.0, 1.0);
+            SetSeekBarVisualRatio(ratio);
+            VideoTimeText.Text = $"{FormatShortTime(target)} / {FormatShortTime(len)}";
+            ShowViewerToast(deltaSeconds < 0 ? $"{deltaSeconds}s" : $"+{deltaSeconds}s");
+
+            _ = Task.Run(() =>
+            {
+                try { p.Time = target; } catch { }
+            });
+        }
+        catch { }
+    }
+
     private void OnVideoPlayPauseClick(object sender, RoutedEventArgs e)
     {
         var p = _vlcPlayer;

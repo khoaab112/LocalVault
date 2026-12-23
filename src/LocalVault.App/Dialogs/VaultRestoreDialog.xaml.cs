@@ -31,13 +31,14 @@ public partial class VaultRestoreDialog : Window
 
     private void ApplyLocalization()
     {
-        TitleText.Text = Strings.T("Khôi phục từ .zip", "Restore from .zip");
-        Step1Label.Text = Strings.T("1. Chọn một hoặc nhiều tệp sao lưu .zip", "1. Choose one or more backup .zip files");
+        TitleText.Text = Strings.T("Khôi phục sao lưu (.zip / thư mục)", "Restore backup (.zip / folder)");
+        Step1Label.Text = Strings.T("1. Chọn thư mục sao lưu hoặc tệp .zip", "1. Choose backup folder or .zip files");
+        BtnAddFolder.Content = Strings.T("Chọn thư mục...", "Select folder...");
         BtnAddZips.Content = Strings.T("Chọn tệp .zip...", "Select .zip files...");
         BtnClearZips.Content = Strings.T("Xóa hết", "Clear all");
         EmptyZipHint.Text = Strings.T(
-            "Chưa chọn tệp nào. Bạn có thể chọn nhiều tệp .zip cùng lúc — app sẽ tự gộp & bỏ qua phần trùng.",
-            "No files selected. Pick multiple .zip backups at once — duplicates are automatically skipped.");
+            "Chưa chọn nguồn nào. Bạn có thể chọn thư mục sao lưu đồng bộ hoặc nhiều tệp .zip (kể cả chia nhiều phần part001.zip...) — app tự gộp & bỏ qua phần trùng.",
+            "No sources selected. Pick a sync backup folder or multiple .zip parts (part001.zip...) — duplicates are automatically skipped.");
 
         Step2Label.Text = Strings.T("2. Khi gặp ảnh đã có trong kho", "2. When media already exists");
         TxtKeepTitle.Text = Strings.T("Giữ bản hiện tại trong kho (Khuyên dùng)", "Keep existing vault version (Recommended)");
@@ -82,6 +83,28 @@ public partial class VaultRestoreDialog : Window
         if (!IsLoaded || _currentPlan is null)
             return;
         UpdatePreviewNote(_currentPlan);
+    }
+
+    private void OnAddFolderClick(object sender, RoutedEventArgs e)
+    {
+        if (_isRestoring) return;
+
+        var dlg = new OpenFolderDialog
+        {
+            Title = Strings.T(
+                "Chọn thư mục sao lưu LocalVault (chứa data/vault.db và media/)",
+                "Select LocalVault backup folder (containing data/vault.db and media/)")
+        };
+
+        if (dlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dlg.FolderName))
+            return;
+
+        string folder = Path.GetFullPath(dlg.FolderName);
+        if (!_selectedZipPaths.Contains(folder, StringComparer.OrdinalIgnoreCase))
+        {
+            _selectedZipPaths.Add(folder);
+            RefreshInspectionAsync();
+        }
     }
 
     private void OnAddZipsClick(object sender, RoutedEventArgs e)
@@ -145,7 +168,7 @@ public partial class VaultRestoreDialog : Window
 
         BtnStartRestore.IsEnabled = false;
         BtnClearZips.Visibility = snapshot.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        PreviewStatusText.Text = Strings.T("Đang kiểm tra tệp .zip...", "Inspecting .zip files...");
+        PreviewStatusText.Text = Strings.T("Đang kiểm tra nguồn sao lưu...", "Inspecting backup sources...");
         EmptyZipHint.Visibility = snapshot.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         ZipListScroll.Visibility = snapshot.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 

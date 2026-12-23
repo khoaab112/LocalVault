@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Input;
+using LocalVault.App.Controls;
 using LocalVault.App.Localization;
 using LocalVault.Core;
 using LocalVault.Core.Import;
@@ -52,9 +53,11 @@ public partial class AppUpdateDialog : Window
             : string.Empty;
         ReleaseMetaText.Text = Strings.T($"Dung lượng tải: {sizeLabel}{dateLabel}", $"Download size: {sizeLabel}{dateLabel}");
 
-        ReleaseNotesText.Text = string.IsNullOrWhiteSpace(_update.ReleaseNotes)
+        string notes = string.IsNullOrWhiteSpace(_update.ReleaseNotes)
             ? Strings.T("Cải thiện hiệu năng và độ ổn định.", "Performance and stability improvements.")
             : _update.ReleaseNotes;
+        bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
+        ReleaseNotesViewer.Document = MarkdownDocumentBuilder.BuildFlowDocument(notes, isLight);
 
         bool canAutoDownload = !string.IsNullOrWhiteSpace(_update.DownloadUrl);
         BtnUpdateNow.IsEnabled = canAutoDownload;

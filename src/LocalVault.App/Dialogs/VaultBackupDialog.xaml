@@ -201,9 +201,48 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Step 3: Target Folder for .zip backup -->
-                <TextBlock x:Name="TargetSectionLabel" Text="3. Thư mục lưu tệp sao lưu (.zip)"
+                <!-- Step 3: Output Format (Incremental Folder vs Multi-Part ZIP) & Target Folder -->
+                <TextBlock x:Name="TargetSectionLabel" Text="3. Định dạng &amp; thư mục lưu sao lưu"
                            FontSize="13" FontWeight="SemiBold" Margin="0,16,0,8" />
+
+                <Border Padding="14,10" CornerRadius="10" Margin="0,0,0,10"
+                        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                    <StackPanel>
+                        <RadioButton x:Name="RbFormatFolder" GroupName="BackupFormat" IsChecked="True"
+                                     Margin="0,0,0,8" Checked="OnFormatOptionChanged">
+                            <StackPanel>
+                                <TextBlock x:Name="TxtFormatFolderTitle" Text="Thư mục đồng bộ (Khuyên dùng cho kho lớn >100 GB)"
+                                           FontSize="13" FontWeight="Medium" />
+                                <TextBlock x:Name="TxtFormatFolderDesc"
+                                           Text="Tự bỏ qua tệp đã chép xong; nếu mất điện hoặc dừng giữa chừng chỉ cần chạy lại để chép tiếp phần còn thiếu."
+                                           FontSize="11.5" Opacity="0.68" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </RadioButton>
+
+                        <DockPanel>
+                            <ComboBox x:Name="CmbZipSplitSize" DockPanel.Dock="Right" Width="175"
+                                      VerticalAlignment="Center" IsEnabled="False"
+                                      SelectionChanged="OnZipSplitSizeChanged">
+                                <ComboBoxItem Content="Chia nhỏ 10 GB / phần" Tag="10" />
+                                <ComboBoxItem Content="Chia nhỏ 25 GB / phần" Tag="25" IsSelected="True" />
+                                <ComboBoxItem Content="Chia nhỏ 50 GB / phần" Tag="50" />
+                                <ComboBoxItem Content="1 tệp .zip (Không chia)" Tag="0" />
+                            </ComboBox>
+
+                            <RadioButton x:Name="RbFormatZip" GroupName="BackupFormat" VerticalAlignment="Center"
+                                         Checked="OnFormatOptionChanged">
+                                <StackPanel Margin="0,0,10,0">
+                                    <TextBlock x:Name="TxtFormatZipTitle" Text="Đóng gói tệp .zip (Hỗ trợ chia nhiều phần độc lập)"
+                                               FontSize="13" FontWeight="Medium" />
+                                    <TextBlock x:Name="TxtFormatZipDesc"
+                                               Text="Mỗi phần partXXX.zip là 1 gói hoàn chỉnh riêng biệt, hỏng phần nào chỉ cần xuất lại phần đó."
+                                               FontSize="11.5" Opacity="0.68" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </RadioButton>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
 
                 <Grid>
                     <Grid.ColumnDefinitions>

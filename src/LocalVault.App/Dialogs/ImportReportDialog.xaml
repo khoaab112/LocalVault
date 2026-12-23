@@ -264,11 +264,12 @@
 
             <!-- Footer -->
             <Border Grid.Row="2" Background="#F8FAFC" CornerRadius="0,0,16,16" Padding="20,13">
-                <DockPanel>
+                <DockPanel LastChildFill="False">
                     <Button x:Name="BtnClose" DockPanel.Dock="Right" Content="Đóng"
                             Style="{StaticResource PrimaryCloseButtonStyle}"
                             Click="OnCloseClick" />
                     <Button x:Name="BtnOpenDuplicates" DockPanel.Dock="Left" Visibility="Collapsed"
+                            HorizontalAlignment="Left" Padding="14,0"
                             Content="Xem mục Trùng lặp"
                             Style="{StaticResource SecondaryActionButtonStyle}"
                             Click="OnOpenDuplicatesClick" />
