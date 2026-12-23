@@ -141,10 +141,7 @@ public partial class AppUpdateDialog : Window
 
             // Tạo bản sao lưu cơ sở dữ liệu an toàn trước khi thoát để cập nhật
             ProgressStageText.Text = Strings.T("Đang sao lưu cơ sở dữ liệu an toàn...", "Backing up database...");
-            string backupPath = System.IO.Path.Combine(
-                _session.Paths.BackupsDirectory,
-                $"pre_upgrade_{DateTime.UtcNow:yyyyMMdd_HHmmss}.db");
-            await Task.Run(() => _session.Repository.BackupDatabaseTo(backupPath), _cts.Token);
+            await Task.Run(() => _session.Repository.BackupBeforeUpgrade(_session.Paths.BackupsDirectory), _cts.Token);
 
             // Khởi chạy script cập nhật tách rời rồi đóng app để giải phóng file khóa
             _session.UpdateService.LaunchDetachedUpdater(extractedDir, Environment.ProcessId);

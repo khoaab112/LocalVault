@@ -194,13 +194,6 @@
                                                                    FontSize="10.5" FontWeight="SemiBold" />
                                                     </Border>
 
-                                                    <!-- Filename strip -->
-                                                    <Border VerticalAlignment="Bottom" Padding="6,4"
-                                                            Background="#99000000" IsHitTestVisible="False">
-                                                        <TextBlock Text="{Binding Item.OriginalFileName}" Foreground="White"
-                                                                   FontSize="10.5" TextTrimming="CharacterEllipsis" />
-                                                    </Border>
-
                                                     <!-- Selection circle top-left -->
                                                     <Grid Width="22" Height="22" HorizontalAlignment="Left" VerticalAlignment="Top"
                                                           Margin="6,6,0,0" IsHitTestVisible="False">

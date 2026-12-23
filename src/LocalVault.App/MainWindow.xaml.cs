@@ -1078,7 +1078,7 @@ public partial class MainWindow : FluentWindow
     private void InitSettingsControls()
     {
         _initializingSettings = true;
-        UpdateSettingsSegmentedButtonsVisual();
+        UpdateSegmentedButtonsVisual();
         ProtectReadOnlyCheckBox.IsChecked = _session.Config.ProtectOriginalMediaReadOnly;
         AutoTrashCheckBox.IsChecked = _session.Config.AutoEmptyTrashAfter30Days;
         AutoScanAiCheckBox.IsChecked = _session.Config.AutoScanAiAfterImport;
@@ -1095,7 +1095,7 @@ public partial class MainWindow : FluentWindow
         _initializingSettings = false;
     }
 
-    private void UpdateSettingsSegmentedButtonsVisual()
+    private void UpdateSegmentedButtonsVisual()
     {
         bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
         bool isEn = string.Equals(_session.Config.Language, "en", StringComparison.OrdinalIgnoreCase);
@@ -1116,6 +1116,8 @@ public partial class MainWindow : FluentWindow
         StyleSeg(BtnThemeDark, !isLight);
         StyleSeg(BtnLangVi, !isEn);
         StyleSeg(BtnLangEn, isEn);
+        StyleSeg(LockedFolderTab, _currentSection == "locked");
+        StyleSeg(LockedAlbumsTab, _currentSection == "locked_albums");
     }
 
     private void ApplyLocalization()
@@ -1143,8 +1145,8 @@ public partial class MainWindow : FluentWindow
 
         TxtNavQueue.Text = Strings.T("Hàng đợi", "Queue");
         TxtNavDuplicates.Text = Strings.T("Trùng lặp", "Duplicates");
-        TxtNavLocked.Text = Strings.T("Locked Folder", "Locked Folder");
-        TxtNavLockedAlbums.Text = Strings.T("Albums Locked", "Locked Albums");
+        TxtNavLocked.Text = "Locked";
+        TxtLockedAlbumsTab.Text = Strings.T("Album", "Albums");
         TxtNavTrash.Text = Strings.T("Thùng rác", "Trash");
         TxtNavStorage.Text = Strings.T("Quản lý dung lượng", "Storage Management");
         TxtNavSettings.Text = Strings.T("Cài đặt", "Settings");
@@ -1246,7 +1248,7 @@ public partial class MainWindow : FluentWindow
             BtnNavLibrary, BtnNavFavorites, BtnNavRecent,
             BtnNavPhotosOnly, BtnNavVideos, BtnNavLivePhotos,
             BtnNavAlbums, BtnNavDocuments, BtnNavScreenshots, BtnNavPeople, BtnNavPets, BtnNavPlaces, BtnNavArchive,
-            BtnNavQueue, BtnNavDuplicates, BtnNavLocked, BtnNavLockedAlbums, BtnNavTrash, BtnNavStorage, BtnNavSettings
+            BtnNavQueue, BtnNavDuplicates, BtnNavLocked, BtnNavTrash, BtnNavStorage, BtnNavSettings
         };
 
         bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
@@ -1257,7 +1259,8 @@ public partial class MainWindow : FluentWindow
 
         foreach (var btn in navButtons)
         {
-            bool selected = string.Equals(btn.Tag as string, _currentSection, StringComparison.OrdinalIgnoreCase);
+            bool selected = btn == BtnNavLocked && _currentSection == "locked_albums"
+                || string.Equals(btn.Tag as string, _currentSection, StringComparison.OrdinalIgnoreCase);
             if (selected)
             {
                 btn.Background = activeBg;
@@ -2274,8 +2277,6 @@ public partial class MainWindow : FluentWindow
         // v1.0.0: Không gọi lại SQLite cho badge phụ ở mỗi lần chuyển tab (chỉ cập nhật visual từ cache)
         ApplyMemoriesButtonVisualState(_cachedTodayMemoriesCount, _cachedTodayMemoriesYears);
 
-        bool isAlbumOverview = (_currentSection == "albums" && !_selectedAlbumId.HasValue)
-            || (_currentSection == "locked_albums" && !_selectedLockedAlbumId.HasValue);
         bool isAlbumDetail = (_currentSection == "albums" && _selectedAlbumId.HasValue)
             || (_currentSection == "locked_albums" && _selectedLockedAlbumId.HasValue);
         bool isPersonDetail = _currentSection == "people" && _selectedPersonId.HasValue;
@@ -2289,6 +2290,9 @@ public partial class MainWindow : FluentWindow
             || isPersonDetail
             || isPlaceDetail;
 
+        LockedTabs.Visibility = _currentSection is "locked" or "locked_albums" ? Visibility.Visible : Visibility.Collapsed;
+        if (LockedTabs.Visibility == Visibility.Visible)
+            UpdateSegmentedButtonsVisual();
         TimelineControlsBar.Visibility = isTimelineView ? Visibility.Visible : Visibility.Collapsed;
         SectionCountBadge.Visibility = _currentSection is "storage" or "settings" ? Visibility.Collapsed : Visibility.Visible;
         StoragePathBadge.Visibility = _currentSection == "storage" ? Visibility.Visible : Visibility.Collapsed;
@@ -2307,7 +2311,7 @@ public partial class MainWindow : FluentWindow
             : isPlaceDetail
                 ? Strings.T("Quay lại danh sách Địa điểm", "Back to Places")
                 : _currentSection == "locked_albums"
-                    ? Strings.T("Quay lại danh sách Albums Locked", "Back to Locked Albums")
+                    ? Strings.T("Quay lại danh sách album khóa", "Back to Locked Albums")
                     : Strings.T("Quay lại danh sách Album", "Back to Albums");
         BtnAlbumSort.Visibility = Visibility.Collapsed;
         BtnAddFromLibrary.Visibility = Visibility.Collapsed;
@@ -2364,10 +2368,10 @@ public partial class MainWindow : FluentWindow
                     && AlbumsCardsWrap.Children.Count > 0)
                 {
                     SectionTitle.Text = isLockedAlbumsView
-                        ? Strings.T("Albums Locked", "Locked Albums")
+                        ? "Locked"
                         : Strings.T("Album", "Albums");
                     SectionCountLabel.Text = isLockedAlbumsView
-                        ? Strings.T($"{_albums.Count} album locked", $"{_albums.Count} locked albums")
+                        ? Strings.T($"{_albums.Count} album khóa", $"{_albums.Count} locked albums")
                         : Strings.T($"{_albums.Count} album", $"{_albums.Count} albums");
                     SectionBreakdownPanel.Visibility = Visibility.Collapsed;
                     BtnAlbumSort.Visibility = Visibility.Visible;
@@ -2378,7 +2382,7 @@ public partial class MainWindow : FluentWindow
                 if (!currentActiveAlbumId.HasValue)
                 {
                     SectionTitle.Text = isLockedAlbumsView
-                        ? Strings.T("Albums Locked", "Locked Albums")
+                        ? "Locked"
                         : Strings.T("Album", "Albums");
                     SectionBreakdownPanel.Visibility = Visibility.Collapsed;
                     ShowSectionLoading(GetLoadingMessageForSection(_currentSection));
@@ -2429,9 +2433,11 @@ public partial class MainWindow : FluentWindow
                                 return;
                             }
                             SectionTitle.Text = selectedAlb.Name;
-                            BtnAddFromLibrary.Content = Strings.T("Thêm từ thư viện", "Add from Library");
+                            BtnAddFromLibrary.Content = isLockedAlbumsView
+                                ? Strings.T("Thêm từ Folder", "Add from Folder")
+                                : Strings.T("Thêm từ thư viện", "Add from Library");
                             BtnAddFromLibrary.ToolTip = isLockedAlbumsView
-                                ? Strings.T("Chọn ảnh/video từ Thư viện hoặc Locked Folder để ẩn vào album locked này", "Pick items from Library or Locked Folder to hide in this locked album")
+                                ? Strings.T("Chọn ảnh/video từ Locked → Folder", "Choose media from Locked → Folder")
                                 : Strings.T("Chọn ảnh/video đang có trong Thư viện để thêm vào album", "Pick existing library media to add to this album");
                             BtnAddFromLibrary.Visibility = Visibility.Visible;
                             MediaGridPanel.Visibility = Visibility.Visible;
@@ -2440,7 +2446,7 @@ public partial class MainWindow : FluentWindow
                         else
                         {
                             SectionCountLabel.Text = isLockedAlbumsView
-                                ? Strings.T($"{_albums.Count} album locked", $"{_albums.Count} locked albums")
+                                ? Strings.T($"{_albums.Count} album khóa", $"{_albums.Count} locked albums")
                                 : Strings.T($"{_albums.Count} album", $"{_albums.Count} albums");
 
                             if (_albums.Count == 0)
@@ -2718,7 +2724,7 @@ public partial class MainWindow : FluentWindow
                     "pets" => Strings.T("Pets", "Pets"),
                     "places" => Strings.T("Places", "Places"),
                     "archive" => Strings.T("Lưu trữ", "Archive"),
-                    "locked" => Strings.T("Locked Folder", "Locked Folder"),
+                    "locked" => "Locked",
                     "trash" => Strings.T("Thùng rác", "Trash"),
                     _ => Strings.T("Thư viện", "Library")
                 };
@@ -2800,7 +2806,7 @@ public partial class MainWindow : FluentWindow
     private Album? _hoveredDropAlbum;
     private bool _isDraggingOverAlbumsOverview;
 
-    private bool IsAlbumsOverviewScreen =>
+    private bool IsAlbumOverview =>
         (_currentSection == "albums" && !_selectedAlbumId.HasValue)
         || (_currentSection == "locked_albums" && !_selectedLockedAlbumId.HasValue);
 
@@ -2848,7 +2854,7 @@ public partial class MainWindow : FluentWindow
         createStack.Children.Add(new TextBlock
         {
             Text = _currentSection == "locked_albums"
-                ? Strings.T("Tạo album locked", "Create locked album")
+                ? Strings.T("Tạo album khóa", "Create locked album")
                 : Strings.T("Tạo album mới", "Create new album"),
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
@@ -3074,13 +3080,34 @@ public partial class MainWindow : FluentWindow
                 ToolTip = Strings.T("Tùy chọn album", "Album options")
             };
 
-            var albMenu = new ContextMenu();
-            var renameItem = new System.Windows.Controls.MenuItem { Header = Strings.T("Đổi tên album", "Rename album") };
+            var albMenu = new ContextMenu { Style = (Style)FindResource("AlbumMenuStyle") };
+            var actionStyle = (Style)FindResource("AlbumActionStyle");
+            System.Windows.Controls.MenuItem AddAction(string label, SymbolRegular symbol, Color color)
+            {
+                var item = new System.Windows.Controls.MenuItem
+                {
+                    Header = label,
+                    Style = actionStyle,
+                    Icon = new SymbolIcon(symbol) { FontSize = 19, Foreground = CreateFrozenBrush(color) }
+                };
+                albMenu.Items.Add(item);
+                return item;
+            }
+
+            var amber = Color.FromRgb(202, 127, 27);
+            var download = AddAction(Strings.T("Tải xuống", "Download"), SymbolRegular.ArrowDownload20, Color.FromRgb(14, 128, 177));
+            download.IsEnabled = capturedAlbum.MediaCount > 0;
+            download.Click += async (_, _) => await DownloadAlbumAsync(capturedAlbum);
+            var toggleLock = AddAction(
+                capturedAlbum.IsLocked ? Strings.T("Bỏ khóa", "Unlock") : Strings.T("Khóa", "Lock"),
+                capturedAlbum.IsLocked ? SymbolRegular.LockOpen20 : SymbolRegular.LockClosed20, amber);
+            toggleLock.Click += async (_, _) => await ToggleAlbumLockAsync(capturedAlbum);
+            albMenu.Items.Add(new Separator { Template = (ControlTemplate)FindResource("AlbumDivider") });
+            var renameItem = AddAction(Strings.T("Đổi tên album", "Rename album"), SymbolRegular.Edit20, amber);
             renameItem.Click += (_, _) => OnRenameAlbumClick(capturedAlbum);
-            var deleteItem = new System.Windows.Controls.MenuItem { Header = Strings.T("Xóa album (giữ nguyên ảnh gốc)", "Delete album (keep photos)") };
+            var deleteItem = AddAction(Strings.T("Xóa album (giữ nguyên ảnh gốc)", "Delete album (keep photos)"),
+                SymbolRegular.Delete20, Color.FromRgb(197, 51, 47));
             deleteItem.Click += (_, _) => OnDeleteAlbumClick(capturedAlbum);
-            albMenu.Items.Add(renameItem);
-            albMenu.Items.Add(deleteItem);
             moreBtn.ContextMenu = albMenu;
 
             moreBtn.Click += (_, ev) =>
@@ -3161,6 +3188,8 @@ public partial class MainWindow : FluentWindow
     {
         foreach (var entry in _albumCardVisuals)
         {
+            if (entry.Album.IsLocked != (_currentSection == "locked_albums") || !entry.CardBorder.IsVisible)
+                continue;
             if (entry.CardBorder.ActualWidth <= 0 || entry.CardBorder.ActualHeight <= 0)
                 continue;
             Point pt = e.GetPosition(entry.CardBorder);
@@ -3236,9 +3265,46 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    private async Task DownloadAlbumAsync(Album album)
+    {
+        try
+        {
+            var items = await Task.Run(() => _session.Repository.QueryMedia(
+                albumId: album.Id, onlyLocked: album.IsLocked, limit: int.MaxValue));
+            await DownloadMediaAsync(items);
+        }
+        catch (Exception ex) { ModernMessageDialog.ShowError(this, ex.Message); }
+    }
+
+    private async Task ToggleAlbumLockAsync(Album album)
+    {
+        bool locked = !album.IsLocked;
+        string action = locked ? Strings.T("Khóa", "Lock") : Strings.T("Bỏ khóa", "Unlock");
+        if (!ModernMessageDialog.ShowConfirm(
+            owner: this, title: "LocalVault", headline: $"{action} “{album.Name}”?",
+            subtitle: locked
+                ? Strings.T("Các tệp trong album sẽ vào Locked → Folder và ẩn khỏi Thư viện cùng các album thường khác.",
+                    "Files will move to Locked → Folder and disappear from the library and other public albums.")
+                : Strings.T("Các tệp sẽ hiển thị bên ngoài Locked, kể cả tệp dùng chung với album khóa khác.",
+                    "Files will become visible outside Locked, including items shared with other locked albums."),
+            kind: ModernDialogKind.Question, confirmText: action, cancelText: Strings.T("Hủy", "Cancel")))
+            return;
+
+        try
+        {
+            await Task.Run(() => _session.Repository.SetAlbumLocked(album.Id, locked));
+            RefreshCurrentView(forceReload: true);
+            PopulateQueueTargetCombo();
+            StatusText.Text = locked
+                ? Strings.T($"Đã khóa album “{album.Name}”.", $"Locked “{album.Name}”.")
+                : Strings.T($"Đã bỏ khóa album “{album.Name}”.", $"Unlocked “{album.Name}”.");
+        }
+        catch (Exception ex) { ModernMessageDialog.ShowError(this, ex.Message); }
+    }
+
     private void OnRenameAlbumClick(Album album)
     {
-        var existingAlbums = _session.Repository.GetAlbums();
+        var existingAlbums = _session.Repository.GetAlbums(isLocked: album.IsLocked);
         var dlg = new ModernAlbumDialog(
             title: Strings.T("Đổi tên album", "Rename album"),
             prompt: Strings.T("Nhập tên mới cho album (không được trùng tên album khác):", "Enter a new unique album name:"),
@@ -3335,7 +3401,7 @@ public partial class MainWindow : FluentWindow
         "videos" => Strings.T("Đang tải Video...", "Loading Videos..."),
         "livephotos" => Strings.T("Đang tải Live Photos...", "Loading Live Photos..."),
         "albums" => Strings.T("Đang tải Album...", "Loading Albums..."),
-        "locked_albums" => Strings.T("Đang tải Albums Locked...", "Loading Locked Albums..."),
+        "locked_albums" => Strings.T("Đang tải album khóa...", "Loading Locked Albums..."),
         "documents" => Strings.T("Đang tải Tài liệu...", "Loading Documents..."),
         "screenshots" => Strings.T("Đang tải Screenshots...", "Loading Screenshots..."),
         "people" => Strings.T("Đang tải Người...", "Loading People..."),
@@ -4311,15 +4377,15 @@ public partial class MainWindow : FluentWindow
                 break;
 
             case "favorites":
-                mainIcon = SymbolRegular.Star24;
-                secondaryIcon = SymbolRegular.Heart24;
-                badgeIcon = SymbolRegular.Star16;
-                accent = Color.FromRgb(234, 179, 8);
+                mainIcon = SymbolRegular.Heart24;
+                secondaryIcon = SymbolRegular.Image24;
+                badgeIcon = SymbolRegular.Heart16;
+                accent = Color.FromRgb(225, 29, 72);
                 title = Strings.T("Chưa có mục yêu thích nào", "No favorites yet");
                 subtitle = Strings.T(
-                    "Nhấn biểu tượng ngôi sao ☆ khi xem ảnh/video, hoặc kéo thả tệp, thư mục, .zip, .rar trực tiếp vào đây để tự động đánh dấu Yêu thích.",
-                    "Click ☆ while viewing media, or drag & drop files, folders, .zip, or .rar directly here to auto-mark as Favorite.");
-                hint = Strings.T("Tệp kéo thả vào đây vẫn được phân loại Năm/Quý bình thường và tự gắn nhãn Yêu thích (★).", "Items dropped here are organized normally and automatically starred (★).");
+                    "Nhấn biểu tượng trái tim khi xem ảnh/video, hoặc kéo thả tệp, thư mục, .zip, .rar trực tiếp vào đây để tự động đánh dấu Yêu thích.",
+                    "Click the heart while viewing media, or drag & drop files, folders, .zip, or .rar directly here to auto-mark as Favorite.");
+                hint = Strings.T("Tệp kéo thả vào đây vẫn được phân loại Năm/Quý bình thường và tự gắn nhãn Yêu thích (♥).", "Items dropped here are organized normally and automatically marked as favorites (♥).");
                 break;
 
             case "locked_albums":
@@ -4327,28 +4393,27 @@ public partial class MainWindow : FluentWindow
                 secondaryIcon = SymbolRegular.Book24;
                 badgeIcon = SymbolRegular.LockClosed16;
                 accent = Color.FromRgb(71, 85, 105);
+                hint = Strings.T("Thả tệp lên thẻ album để nhập vào Folder và thêm vào album đó.", "Drop files on an album card to import into Folder and add to that album.");
                 if (!_selectedLockedAlbumId.HasValue)
                 {
-                    title = Strings.T("Chưa có album locked nào", "No locked albums yet");
+                    title = Strings.T("Chưa có album khóa nào", "No locked albums yet");
                     subtitle = Strings.T(
-                        "Tạo album riêng tư để phân loại ảnh/video bí mật — giao diện giống Album nhưng toàn bộ ảnh đều bị ẩn hoàn toàn khỏi Thư viện chính, Album thường và Tìm kiếm.",
-                        "Create private albums to organize sensitive media — looks like Albums, hidden strictly like Locked Folder.");
-                    primaryButtonText = Strings.T("Tạo album locked", "Create locked album");
+                        "Tạo album để sắp xếp ảnh và video đã có trong Locked → Folder.",
+                        "Create an album to organize media already in Locked → Folder.");
+                    primaryButtonText = Strings.T("Tạo album khóa", "Create locked album");
                     primaryButtonIcon = SymbolRegular.Add20;
                 }
                 else
                 {
                     var selectedLockedAlb = _albums.FirstOrDefault(a => a.Id == _selectedLockedAlbumId);
                     string albName = selectedLockedAlb?.Name ?? "Album Locked";
-                    title = Strings.T($"Album locked \"{albName}\" chưa có mục nào", $"Locked album \"{albName}\" is empty");
-                    subtitle = Strings.T(
-                        "Chọn ảnh/video có sẵn trong ứng dụng hoặc kéo thả tệp, thư mục, .zip, .rar trực tiếp vào đây — ảnh sẽ chỉ hiển thị trong vùng Locked.",
-                        "Pick existing media or drag & drop files, folders, .zip, or .rar directly here — items remain hidden outside Locked.");
-                    primaryButtonText = Strings.T("Thêm từ thư viện", "Add from Library");
+                    title = Strings.T($"Album khóa \"{albName}\" chưa có mục nào", $"Locked album \"{albName}\" is empty");
+                    subtitle = Strings.T("Chọn ảnh và video có sẵn từ Locked → Folder hoặc kéo thả tệp mới vào đây.",
+                        "Choose existing media from Locked → Folder or drop new files here.");
+                    hint = Strings.T("Tệp mới sẽ vào Folder và tự động được thêm vào album này.",
+                        "New files will be imported into Folder and added to this album.");
+                    primaryButtonText = Strings.T("Thêm từ Folder", "Add from Folder");
                     primaryButtonIcon = SymbolRegular.LockClosed20;
-                    hint = Strings.T(
-                        $"Hoặc kéo thả ảnh, video, thư mục, .zip, .rar trực tiếp vào đây để ẩn vào album \"{albName}\".",
-                        $"Or drag & drop media, folders, .zip, or .rar directly here into \"{albName}\".");
                 }
                 break;
 
@@ -4463,7 +4528,7 @@ public partial class MainWindow : FluentWindow
         var options = new List<QueueTargetOption>
         {
             new("library", Strings.T("Thư viện chính (Năm / Quý)", "Main Library (Year / Quarter)"), null),
-            new("favorites", Strings.T("Yêu thích (Tự gắn dấu ★)", "Favorites (Auto-star ★)"), new ImportTargetContext(MarkAsFavorite: true)),
+            new("favorites", Strings.T("Yêu thích (Tự gắn dấu ♥)", "Favorites (Auto-favorite ♥)"), new ImportTargetContext(MarkAsFavorite: true)),
             new("locked", Strings.T("Locked Folder (Ẩn khỏi Thư viện)", "Locked Folder (Hidden from Library)"), new ImportTargetContext(MarkAsLocked: true))
         };
 
@@ -4484,29 +4549,13 @@ public partial class MainWindow : FluentWindow
         if (_currentSection == "queue")
             return (QueueTargetCombo.SelectedItem as QueueTargetOption)?.Context;
 
-        if (_currentSection == "locked")
-            return new ImportTargetContext(MarkAsLocked: true);
-
-        if (_currentSection == "locked_albums" && _selectedLockedAlbumId.HasValue)
-        {
-            var alb = _albums.FirstOrDefault(a => a.Id == _selectedLockedAlbumId.Value);
-            return new ImportTargetContext(
-                TargetAlbumId: _selectedLockedAlbumId.Value,
-                TargetAlbumName: alb?.Name ?? "Album Locked",
-                MarkAsLocked: true);
-        }
-
         if (_currentSection == "favorites")
             return new ImportTargetContext(MarkAsFavorite: true);
 
-        if (_currentSection == "albums" && _selectedAlbumId.HasValue)
-        {
-            var alb = _albums.FirstOrDefault(a => a.Id == _selectedAlbumId.Value);
-            return new ImportTargetContext(
-                TargetAlbumId: _selectedAlbumId.Value,
-                TargetAlbumName: alb?.Name ?? "Album",
-                MarkAsLocked: false);
-        }
+        bool locked = _currentSection is "locked" or "locked_albums";
+        long? albumId = ActiveAlbumId;
+        if (locked || albumId.HasValue)
+            return new ImportTargetContext(albumId, _albums.FirstOrDefault(a => a.Id == albumId)?.Name, MarkAsLocked: locked);
 
         return null;
     }
@@ -4632,30 +4681,24 @@ public partial class MainWindow : FluentWindow
         var alb = _albums.FirstOrDefault(a => a.Id == _selectedLockedAlbumId.Value);
         string albName = alb?.Name ?? "Album Locked";
 
-        var existingInAlbum = _session.Repository.QueryMedia(onlyLocked: true, albumId: _selectedLockedAlbumId.Value, limit: 100_000)
+        var existingInAlbum = _session.Repository.QueryMedia(onlyLocked: true, albumId: _selectedLockedAlbumId.Value, limit: int.MaxValue)
             .Select(m => m.Id)
             .ToHashSet();
 
-        // Cho phép chọn cả ảnh đã ở trong Locked Folder lẫn ảnh trong Thư viện chính (tự động ẩn vào Locked)
-        var lockedCandidates = _session.Repository.QueryMedia(onlyLocked: true, limit: 100_000)
-            .Where(m => !existingInAlbum.Contains(m.Id));
-        var publicCandidates = _session.Repository.QueryMedia(limit: 100_000)
-            .Where(m => !existingInAlbum.Contains(m.Id));
-        var candidates = lockedCandidates.Concat(publicCandidates)
-            .GroupBy(m => m.Id)
-            .Select(g => g.First())
+        var candidates = _session.Repository.QueryMedia(onlyLocked: true, limit: int.MaxValue)
+            .Where(m => !existingInAlbum.Contains(m.Id))
             .ToList();
 
         if (candidates.Count == 0)
         {
-            StatusText.Text = Strings.T($"Không còn ảnh/video phù hợp để thêm vào album locked \"{albName}\".", $"No remaining items to add to locked album \"{albName}\".");
+            StatusText.Text = Strings.T($"Không còn ảnh/video phù hợp để thêm vào album khóa \"{albName}\".", $"No remaining items to add to locked album \"{albName}\".");
             return;
         }
 
         var dlg = new PickLibraryMediaDialog(
-            title: Strings.T($"Thêm ảnh/video vào album locked \"{albName}\"", $"Add media to locked album \"{albName}\""),
-            subtitle: Strings.T("Chọn từ Locked Folder hoặc Thư viện — ảnh được ẩn hoàn toàn khỏi bên ngoài (không sao chép file)", "Pick from Locked Folder or Library — items stay hidden outside Locked"),
-            confirmLabelFormat: Strings.T("Ẩn vào album ({0})", "Hide in album ({0})"),
+            title: Strings.T($"Thêm ảnh/video vào album khóa \"{albName}\"", $"Add media to locked album \"{albName}\""),
+            subtitle: Strings.T("Chọn ảnh/video từ Locked → Folder", "Pick media from Locked → Folder"),
+            confirmLabelFormat: Strings.T("Thêm vào album ({0})", "Add to album ({0})"),
             iconSymbol: SymbolRegular.LockClosed20,
             libraryItems: candidates,
             thumbLoader: LoadCachedThumbnailBitmap)
@@ -4667,14 +4710,13 @@ public partial class MainWindow : FluentWindow
         {
             foreach (long id in dlg.SelectedMediaIds)
             {
-                _session.Repository.SetLocked(id, true);
                 _session.Repository.AddMediaToAlbum(_selectedLockedAlbumId.Value, id);
             }
 
             RefreshCurrentView();
             StatusText.Text = Strings.T(
-                $"Đã ẩn và thêm {dlg.SelectedMediaIds.Count} mục vào album locked \"{albName}\".",
-                $"Locked and added {dlg.SelectedMediaIds.Count} item(s) to \"{albName}\".");
+                $"Đã thêm {dlg.SelectedMediaIds.Count} mục vào album khóa \"{albName}\".",
+                $"Added {dlg.SelectedMediaIds.Count} item(s) to \"{albName}\".");
         }
     }
 
@@ -4683,8 +4725,9 @@ public partial class MainWindow : FluentWindow
         var ctx = BuildCurrentImportTargetContext();
         string title = ctx switch
         {
+            { MarkAsLocked: true, TargetAlbumName: not null } => Strings.T($"Nhập vào album khóa “{ctx.TargetAlbumName}”", $"Import into locked album “{ctx.TargetAlbumName}”"),
             { MarkAsLocked: true } => Strings.T("Chọn ảnh/video để nhập trực tiếp vào Locked Folder", "Select media to import into Locked Folder"),
-            { MarkAsFavorite: true } => Strings.T("Chọn ảnh/video để nhập & đánh dấu Yêu thích (★)", "Select media to import as Favorite (★)"),
+            { MarkAsFavorite: true } => Strings.T("Chọn ảnh/video để nhập & đánh dấu Yêu thích (♥)", "Select media to import as Favorite (♥)"),
             { TargetAlbumName: not null } => Strings.T($"Chọn ảnh/video để nhập & gắn vào album \"{ctx.TargetAlbumName}\"", $"Select media to add to \"{ctx.TargetAlbumName}\""),
             _ => Strings.T("Chọn ảnh / video để nhập vào kho", "Select media files to import")
         };
@@ -4713,13 +4756,13 @@ public partial class MainWindow : FluentWindow
         var existingAlbums = _session.Repository.GetAlbums(isLocked: createLocked);
         var dlg = new ModernAlbumDialog(
             title: createLocked
-                ? Strings.T("Tạo album locked mới", "Create new locked album")
+                ? Strings.T("Tạo album khóa mới", "Create new locked album")
                 : Strings.T("Tạo album mới", "Create new album"),
             prompt: createLocked
                 ? Strings.T("Nhập tên album riêng tư (toàn bộ ảnh sẽ ẩn khỏi Thư viện & Tìm kiếm):", "Enter a private album name (all media stays hidden):")
                 : Strings.T("Nhập tên album mới hoặc chọn nhanh gợi ý bên dưới:", "Enter a new album name or pick a suggestion:"),
             confirmButtonText: createLocked
-                ? Strings.T("Tạo album locked", "Create locked album")
+                ? Strings.T("Tạo album khóa", "Create locked album")
                 : Strings.T("Tạo album", "Create"),
             existingAlbums: existingAlbums,
             disallowDuplicate: true)
@@ -4745,7 +4788,7 @@ public partial class MainWindow : FluentWindow
                 }
                 RefreshCurrentView();
                 StatusText.Text = createLocked
-                    ? Strings.T($"Đã tạo album locked \"{name}\".", $"Created locked album \"{name}\".")
+                    ? Strings.T($"Đã tạo album khóa \"{name}\".", $"Created locked album \"{name}\".")
                     : Strings.T($"Đã tạo album \"{name}\".", $"Created album \"{name}\".");
             }
             catch (Exception ex)
@@ -5277,41 +5320,52 @@ public partial class MainWindow : FluentWindow
             if (vidCount > 0) parts.Add(Strings.T($"{vidCount} video", $"{vidCount} videos"));
             SelectionBreakdownText.Text = string.Join(" · ", parts);
 
-            if (_currentSection == "people" && _selectedPersonId.HasValue)
+            if (ActiveAlbumId.HasValue)
             {
-                BtnBulkAiDismiss.Content = Strings.T("Gỡ khỏi người", "Remove from person");
-                BtnBulkAiDismiss.ToolTip = Strings.T("Gỡ ảnh nhận nhầm khỏi nhóm người này (không xóa ảnh gốc)", "Unlink misclassified photo(s) from this person");
-                BtnBulkAiDismiss.Visibility = Visibility.Visible;
+                BtnBulkDismiss.Content = Strings.T("Loại khỏi album", "Remove from album");
+                BtnBulkDismiss.ToolTip = Strings.T("Giữ nguyên tệp gốc và các album khác", "Keep originals and other albums unchanged");
+                BtnBulkDismiss.Visibility = Visibility.Visible;
+            }
+            else if (_currentSection == "screenshots")
+            {
+                BtnBulkDismiss.Content = Strings.T("Không phải ảnh chụp màn hình", "Not a screenshot");
+                BtnBulkDismiss.ToolTip = Strings.T("Gỡ khỏi Screenshots và giữ ảnh trong Thư viện", "Remove from Screenshots and keep in Library");
+                BtnBulkDismiss.Visibility = Visibility.Visible;
+            }
+            else if (_currentSection == "people" && _selectedPersonId.HasValue)
+            {
+                BtnBulkDismiss.Content = Strings.T("Gỡ khỏi người", "Remove from person");
+                BtnBulkDismiss.ToolTip = Strings.T("Gỡ ảnh nhận nhầm khỏi nhóm người này (không xóa ảnh gốc)", "Unlink misclassified photo(s) from this person");
+                BtnBulkDismiss.Visibility = Visibility.Visible;
             }
             else if (_currentSection == "pets")
             {
-                BtnBulkAiDismiss.Content = Strings.T("Không phải thú cưng", "Not a pet");
-                BtnBulkAiDismiss.ToolTip = Strings.T("Ẩn ảnh nhận nhầm khỏi mục Thú cưng (không xóa ảnh gốc)", "Dismiss false positive from Pets");
-                BtnBulkAiDismiss.Visibility = Visibility.Visible;
+                BtnBulkDismiss.Content = Strings.T("Không phải thú cưng", "Not a pet");
+                BtnBulkDismiss.ToolTip = Strings.T("Ẩn ảnh nhận nhầm khỏi mục Thú cưng (không xóa ảnh gốc)", "Dismiss false positive from Pets");
+                BtnBulkDismiss.Visibility = Visibility.Visible;
             }
             else if (_currentSection == "documents")
             {
-                BtnBulkAiDismiss.Content = Strings.T("Không phải tài liệu", "Not a document");
-                BtnBulkAiDismiss.ToolTip = Strings.T("Gỡ ảnh khỏi mục Tài liệu (giữ nguyên văn bản OCR & ảnh gốc)", "Remove from Documents (keeps original & OCR text)");
-                BtnBulkAiDismiss.Visibility = Visibility.Visible;
+                BtnBulkDismiss.Content = Strings.T("Không phải tài liệu", "Not a document");
+                BtnBulkDismiss.ToolTip = Strings.T("Gỡ ảnh khỏi mục Tài liệu (giữ nguyên văn bản OCR & ảnh gốc)", "Remove from Documents (keeps original & OCR text)");
+                BtnBulkDismiss.Visibility = Visibility.Visible;
             }
             else
             {
-                BtnBulkAiDismiss.Visibility = Visibility.Collapsed;
+                BtnBulkDismiss.Visibility = Visibility.Collapsed;
             }
 
             bool inTrash = _currentSection == "trash";
             bool inLocked = _currentSection is "locked" or "locked_albums";
 
             // Trong Thùng rác chỉ để lại đúng 3 nút: Tải xuống, Khôi phục, Xóa vĩnh viễn
-            // Trong Locked Folder chỉ để lại đúng 3 nút: Tải xuống, Mở khóa, Xóa
-            BtnBulkAddAlbum.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
+            BtnBulkAddAlbum.Content = inLocked ? LockedAlbumActionText : Strings.T("Thêm album", "Add to album");
+            BtnBulkAddAlbum.Visibility = inTrash ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkFav.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkArchive.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkLock.Visibility = inTrash ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkDeletePermanent.Visibility = inTrash ? Visibility.Visible : Visibility.Collapsed;
-            if (inTrash || inLocked)
-                BtnBulkAiDismiss.Visibility = Visibility.Collapsed;
+
 
             BtnBulkTrash.Content = inTrash ? Strings.T("Khôi phục", "Restore") : Strings.T("Xóa", "Delete");
             BtnBulkTrash.Icon = new SymbolIcon(inTrash ? SymbolRegular.ArrowUndo20 : SymbolRegular.Delete20);
@@ -5327,8 +5381,11 @@ public partial class MainWindow : FluentWindow
                 : Strings.T("Lưu trữ", "Archive");
 
             BtnBulkLock.Content = _currentSection is "locked" or "locked_albums"
-                ? Strings.T("Mở khóa", "Unlock")
+                ? Strings.T("Bỏ khóa", "Unlock")
                 : Strings.T("Khóa", "Lock");
+
+            BtnBulkLock.ToolTip = BtnBulkLock.Content;
+            BtnBulkLock.Icon = new SymbolIcon(inLocked ? SymbolRegular.LockOpen20 : SymbolRegular.LockClosed20);
 
             bool allFav = selectedItems.Count > 0 && selectedItems.All(m => m.IsFavorite);
             BtnBulkFav.Content = allFav ? Strings.T("Bỏ yêu thích", "Unfavorite") : Strings.T("Yêu thích", "Favorite");
@@ -5345,14 +5402,17 @@ public partial class MainWindow : FluentWindow
 
     private void OnClearSelectionClick(object sender, RoutedEventArgs e) => ClearSelection();
 
+    private static string LockedAlbumActionText => Strings.T("Thêm vào album khóa", "Add to locked album");
+
     private void OnBulkAddToAlbumClick(object sender, RoutedEventArgs e)
     {
         var selected = GetSelectedMediaItems();
         if (selected.Count == 0) return;
 
-        var existingAlbums = _session.Repository.GetAlbums();
+        bool locked = _currentSection is "locked" or "locked_albums";
+        var existingAlbums = _session.Repository.GetAlbums(isLocked: locked);
         var dlg = new ModernAlbumDialog(
-            title: Strings.T($"Thêm {selected.Count} mục vào album", $"Add {selected.Count} items to album"),
+            title: locked ? LockedAlbumActionText : Strings.T($"Thêm {selected.Count} mục vào album", $"Add {selected.Count} items to album"),
             prompt: Strings.T("Chọn album có sẵn hoặc gõ tên album mới:", "Choose an existing album or type a new name:"),
             confirmButtonText: Strings.T("Thêm", "Add"),
             existingAlbums: existingAlbums,
@@ -5364,7 +5424,13 @@ public partial class MainWindow : FluentWindow
         if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.AlbumName))
         {
             string albumName = dlg.AlbumName;
-            long albumId = _session.Repository.GetOrCreateAlbum(albumName);
+            long albumId;
+            try { albumId = _session.Repository.GetOrCreateAlbum(albumName, isLocked: locked); }
+            catch (InvalidOperationException ex)
+            {
+                ModernMessageDialog.ShowError(this, ex.Message);
+                return;
+            }
             foreach (var item in selected)
                 _session.Repository.AddMediaToAlbum(albumId, item.Id);
 
@@ -5376,8 +5442,10 @@ public partial class MainWindow : FluentWindow
     }
 
     private async void OnBulkDownloadClick(object sender, RoutedEventArgs e)
+        => await DownloadMediaAsync(GetSelectedMediaItems(), clearSelection: true);
+
+    private async Task DownloadMediaAsync(List<MediaItem> selected, bool clearSelection = false)
     {
-        var selected = GetSelectedMediaItems();
         if (selected.Count == 0) return;
 
         var dlg = new OpenFolderDialog
@@ -5426,7 +5494,7 @@ public partial class MainWindow : FluentWindow
             }
         });
 
-        ClearSelection();
+        if (clearSelection) ClearSelection();
         string liveNote = liveCompanionCount > 0
             ? Strings.T($" (kèm {liveCompanionCount} video Live Photo)", $" (including {liveCompanionCount} Live Photo video(s))")
             : string.Empty;
@@ -5473,7 +5541,7 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        // Ở các màn khác: cập nhật trực tiếp biểu tượng ★ tại chỗ, không giật lưới!
+        // Ở các màn khác: cập nhật trực tiếp biểu tượng ♥ tại chỗ, không giật lưới!
         var selectedIds = new HashSet<long>(selected.Select(m => m.Id));
         foreach (var item in selected)
             item.IsFavorite = targetFav;
@@ -6840,6 +6908,9 @@ public partial class MainWindow : FluentWindow
             ? Strings.T("Dừng kiểm tra", "Stop check")
             : Strings.T("Kiểm tra toàn vẹn", "Verify integrity");
         BtnVacuumDatabase.Content = Strings.T("Tối ưu dữ liệu", "Optimize data");
+        BtnVacuumDatabase.ToolTip = Strings.T(
+            "Tối ưu cơ sở dữ liệu và xóa các bản sao trước cập nhật, chỉ giữ 2 bản mới nhất.",
+            "Optimize the database and delete all but the two newest pre-upgrade backups.");
 
         ApplyStorageUtilityButtonsTheme(isLight);
 
@@ -7336,7 +7407,9 @@ public partial class MainWindow : FluentWindow
     {
         bool isLockedTask = task.TargetContext?.MarkAsLocked == true;
         if (isLockedTask)
-            return _currentSection is "locked" or "locked_albums" or "storage";
+            return _currentSection is "locked" or "storage"
+                || (_currentSection == "locked_albums" && task.TargetContext?.TargetAlbumId is long targetId
+                    && (!_selectedLockedAlbumId.HasValue || _selectedLockedAlbumId == targetId));
 
         if (_currentSection == "albums")
         {
@@ -7379,8 +7452,12 @@ public partial class MainWindow : FluentWindow
         RefreshSidebarStatsAsync();
         Dispatcher.BeginInvoke(() =>
         {
-            // Không tự RefreshCurrentView() để tránh làm nhảy trang, mất vùng chọn hoặc gián đoạn lúc người dùng đang xem ảnh!
-            // Số ảnh mới đã hiển thị ngay trên nút Làm mới (↻) để người dùng chủ động bấm khi sẵn sàng.
+            bool importedToFolder = task.TargetContext?.MarkAsLocked == true && task.Report?.ImportedCount > 0;
+            if (importedToFolder && _currentSection is ("locked" or "locked_albums")
+                && DoesTaskAffectCurrentView(task) && _selectedMediaIds.Count == 0
+                && ViewerOverlay.Visibility != Visibility.Visible)
+                RefreshCurrentView(forceReload: true);
+
             if (task.Status == QueueTaskStatus.Failed && !string.IsNullOrWhiteSpace(task.ErrorMessage))
             {
                 StatusText.Text = Strings.T($"Lỗi đợt '{task.Title}': {task.ErrorMessage}", $"Failed '{task.Title}': {task.ErrorMessage}");
@@ -7390,6 +7467,9 @@ public partial class MainWindow : FluentWindow
                 string refreshHint = _pendingNewMediaCount > 0
                     ? Strings.T(" — Bấm nút Làm mới (↻) hoặc F5 để hiển thị.", " — Click Refresh (↻) or F5 to view.")
                     : string.Empty;
+                if (importedToFolder && _currentSection == "locked_albums" && task.TargetContext?.TargetAlbumId is null)
+                    refreshHint = Strings.T(" — Đã nhập vào Locked → Folder. Chọn Thêm từ Folder để thêm vào album.",
+                        " — Imported into Locked → Folder. Choose Add from Folder to add to an album.");
                 StatusText.Text = Strings.T(
                     $"Xong '{task.Title}': +{r.ImportedCount} mới, {r.DuplicatePendingCount} trùng chờ duyệt, {r.RejectedInvalidCount} bị loại.{refreshHint}",
                     $"Finished '{task.Title}': +{r.ImportedCount} imported, {r.DuplicatePendingCount} duplicates, {r.RejectedInvalidCount} rejected.{refreshHint}");
@@ -7404,7 +7484,7 @@ public partial class MainWindow : FluentWindow
 
             if (_currentSection == "queue")
                 LoadQueueHistoryAsync();
-        });
+        }, DispatcherPriority.Background);
     }
 
     private void ApplyQueueSnapshot(ImportQueueSnapshot snapshot)
@@ -7599,12 +7679,12 @@ public partial class MainWindow : FluentWindow
 
     private void MainWindow_PreviewDragEnter(object sender, DragEventArgs e)
     {
-        if (IsAlbumsOverviewScreen && ViewerOverlay.Visibility != Visibility.Visible && e.Data.GetDataPresent(DataFormats.FileDrop))
+        if (IsAlbumOverview && ViewerOverlay.Visibility != Visibility.Visible && e.Data.GetDataPresent(DataFormats.FileDrop))
         {
             DropOverlay.Visibility = Visibility.Collapsed;
             var targetAlbum = FindAlbumCardUnderDragPoint(e);
             UpdateAlbumOverviewDragSpotlight(targetAlbum, isDraggingOnAlbums: true);
-            e.Effects = targetAlbum is not null ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Effects = targetAlbum is not null || _currentSection == "locked_albums" ? DragDropEffects.Copy : DragDropEffects.None;
             e.Handled = true;
             return;
         }
@@ -7617,15 +7697,16 @@ public partial class MainWindow : FluentWindow
                 DropOverlayTitle.Text = Strings.T(
                     "Thả vào đây để nhập trực tiếp vào Locked Folder",
                     "Drop here to import directly into Locked Folder");
-                DropOverlaySubtitle.Text = Strings.T(
-                    "Ảnh & video sẽ được ẩn hoàn toàn khỏi Thư viện chính, Album và Tìm kiếm — chỉ hiển thị trong Locked Folder",
-                    "Items will stay hidden from Library, Albums, and Search — visible only inside Locked Folder");
+                DropOverlaySubtitle.Text = ctx.TargetAlbumId.HasValue
+                    ? Strings.T($"Tệp sẽ được tự động thêm vào album khóa “{ctx.TargetAlbumName}”.",
+                        $"Files will also be added to the locked album “{ctx.TargetAlbumName}”.")
+                    : Strings.T("Tệp sẽ chỉ hiển thị trong Locked → Folder.", "Files will appear only in Locked → Folder.");
             }
             else if (ctx is { MarkAsFavorite: true })
             {
                 DropOverlayTitle.Text = Strings.T(
-                    "Thả vào đây để nhập & tự đánh dấu Yêu thích (★)",
-                    "Drop here to import & mark as Favorite (★)");
+                    "Thả vào đây để nhập & tự đánh dấu Yêu thích (♥)",
+                    "Drop here to import & mark as Favorite (♥)");
                 DropOverlaySubtitle.Text = Strings.T(
                     "Hỗ trợ Ảnh, Video, Thư mục, .ZIP và .RAR • Phân loại Năm/Quý bình thường và tự gắn Yêu thích",
                     "Supports Photos, Videos, Folders, .ZIP & .RAR • Organized normally and auto-starred");
@@ -7662,12 +7743,12 @@ public partial class MainWindow : FluentWindow
 
     private void MainWindow_PreviewDragOver(object sender, DragEventArgs e)
     {
-        if (IsAlbumsOverviewScreen && ViewerOverlay.Visibility != Visibility.Visible && e.Data.GetDataPresent(DataFormats.FileDrop))
+        if (IsAlbumOverview && ViewerOverlay.Visibility != Visibility.Visible && e.Data.GetDataPresent(DataFormats.FileDrop))
         {
             DropOverlay.Visibility = Visibility.Collapsed;
             var targetAlbum = FindAlbumCardUnderDragPoint(e);
             UpdateAlbumOverviewDragSpotlight(targetAlbum, isDraggingOnAlbums: true);
-            e.Effects = targetAlbum is not null ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Effects = targetAlbum is not null || _currentSection == "locked_albums" ? DragDropEffects.Copy : DragDropEffects.None;
             e.Handled = true;
             return;
         }
@@ -7690,20 +7771,20 @@ public partial class MainWindow : FluentWindow
     {
         DropOverlay.Visibility = Visibility.Collapsed;
 
-        if (IsAlbumsOverviewScreen && ViewerOverlay.Visibility != Visibility.Visible)
+        if (IsAlbumOverview && ViewerOverlay.Visibility != Visibility.Visible)
         {
             var targetAlbum = FindAlbumCardUnderDragPoint(e);
             UpdateAlbumOverviewDragSpotlight(null, isDraggingOnAlbums: false);
 
-            if (targetAlbum is null)
+            if (targetAlbum is null && _currentSection != "locked_albums")
                 return;
 
             if (e.Data.GetData(DataFormats.FileDrop) is not string[] albumDroppedPaths || albumDroppedPaths.Length == 0)
                 return;
 
             e.Handled = true;
-            bool dropToLocked = _currentSection == "locked_albums";
-            var albumCtx = new ImportTargetContext(targetAlbum.Id, targetAlbum.Name, MarkAsLocked: dropToLocked);
+            var albumCtx = new ImportTargetContext(targetAlbum?.Id, targetAlbum?.Name,
+                MarkAsLocked: _currentSection == "locked_albums");
             EnqueueWithPreValidation(albumDroppedPaths, albumCtx);
             return;
         }
@@ -7724,17 +7805,15 @@ public partial class MainWindow : FluentWindow
     private bool IsCurrentScreenDropAllowed() =>
         _currentSection == "library"
         || _currentSection == "favorites"
-        || _currentSection == "locked"
+        || _currentSection is "locked" or "locked_albums"
         || _currentSection == "queue"
-        || (_currentSection == "albums" && _selectedAlbumId.HasValue)
-        || (_currentSection == "locked_albums" && _selectedLockedAlbumId.HasValue);
+        || (_currentSection == "albums" && _selectedAlbumId.HasValue);
 
     private bool CanAcceptFileDrop(DragEventArgs e)
     {
         if (ViewerOverlay.Visibility == Visibility.Visible)
             return false;
 
-        // Chỉ cho phép kéo thả ở 3 màn hình đích rõ ràng: Thư viện, Album đã được tạo & đang mở, và Locked Folder!
         if (!IsCurrentScreenDropAllowed())
             return false;
 
@@ -8068,17 +8147,17 @@ public partial class MainWindow : FluentWindow
 
     private void UpdateViewerTopBarStates(MediaItem item)
     {
-        IconViewerFav.Symbol = item.IsFavorite ? SymbolRegular.Star20 : SymbolRegular.Star20;
         IconViewerFav.Filled = item.IsFavorite;
         IconViewerFav.Foreground = item.IsFavorite
-            ? new SolidColorBrush(Color.FromRgb(255, 213, 79))
+            ? new SolidColorBrush(Color.FromRgb(239, 51, 75))
             : Brushes.White;
 
         IconViewerTrash.Symbol = item.TrashedAtUtc.HasValue ? SymbolRegular.ArrowUndo20 : SymbolRegular.Delete20;
         BtnViewerTrash.ToolTip = item.TrashedAtUtc.HasValue ? "Khôi phục từ Thùng rác" : "Đưa vào Thùng rác";
 
         TxtMenuArchive.Text = item.IsArchived ? "Bỏ lưu trữ (Unarchive)" : "Lưu trữ (Archive)";
-        TxtMenuLock.Text = item.IsLocked ? "Đưa ra khỏi Locked Folder" : "Chuyển vào Locked Folder";
+        TxtMenuAddToAlbum.Text = item.IsLocked ? LockedAlbumActionText : Strings.T("Thêm vào album", "Add to album");
+        TxtMenuLock.Text = item.IsLocked ? Strings.T("Bỏ khóa", "Unlock") : Strings.T("Khóa", "Lock");
         TxtMenuDocument.Text = item.IsDocument ? "Bỏ đánh dấu Tài liệu" : "Đánh dấu là Tài liệu";
     }
 
@@ -8420,11 +8499,12 @@ public partial class MainWindow : FluentWindow
     private void OnViewerAddToAlbumClick(object sender, RoutedEventArgs e)
     {
         ViewerMorePopup.IsOpen = false;
-        if (_viewingMedia is null) return;
+        if (_viewingMedia is null || _viewingMedia.TrashedAtUtc.HasValue) return;
 
-        var existingAlbums = _session.Repository.GetAlbums();
+        bool locked = _viewingMedia.IsLocked;
+        var existingAlbums = _session.Repository.GetAlbums(isLocked: locked);
         var dlg = new ModernAlbumDialog(
-            title: Strings.T("Thêm vào album", "Add to album"),
+            title: locked ? LockedAlbumActionText : Strings.T("Thêm vào album", "Add to album"),
             prompt: Strings.T("Chọn album có sẵn hoặc gõ tên album mới:", "Choose an existing album or type a new name:"),
             confirmButtonText: Strings.T("Thêm", "Add"),
             existingAlbums: existingAlbums,
@@ -8436,7 +8516,13 @@ public partial class MainWindow : FluentWindow
         if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.AlbumName))
         {
             string albumName = dlg.AlbumName;
-            long albumId = _session.Repository.GetOrCreateAlbum(albumName);
+            long albumId;
+            try { albumId = _session.Repository.GetOrCreateAlbum(albumName, isLocked: locked); }
+            catch (InvalidOperationException ex)
+            {
+                ModernMessageDialog.ShowError(this, ex.Message);
+                return;
+            }
             _session.Repository.AddMediaToAlbum(albumId, _viewingMedia.Id);
             _needsGridRefreshOnViewerClose = true;
             ShowViewerToast($"Đã thêm vào album \"{albumName}\"");
@@ -9921,8 +10007,8 @@ public partial class MainWindow : FluentWindow
         SetBusy(true, Strings.T("Đang tối ưu dữ liệu...", "Optimizing data..."));
         try
         {
-            var (beforeBytes, afterBytes) = await Task.Run(() => _session.OptimizeDatabase());
-            long savedBytes = Math.Max(0, beforeBytes - afterBytes);
+            var (beforeBytes, afterBytes, deleted, failed, backupBytes) = await Task.Run(() => _session.OptimizeDatabase());
+            long savedBytes = Math.Max(0, beforeBytes - afterBytes + backupBytes);
             string beforeStr = FormatStorageHuman(beforeBytes);
             string afterStr = FormatStorageHuman(afterBytes);
             string savedStr = FormatStorageHuman(savedBytes);
@@ -9938,15 +10024,20 @@ public partial class MainWindow : FluentWindow
             ModernMessageDialog.ShowInfo(
                 owner: this,
                 title: Strings.T("Tối ưu dữ liệu", "Optimize Data"),
-                headline: Strings.T("Tối ưu dữ liệu hoàn tất!", "Data optimization complete!"),
+                headline: failed == 0
+                    ? Strings.T("Tối ưu dữ liệu hoàn tất!", "Data optimization complete!")
+                    : Strings.T($"Không thể xóa {failed} bản sao cũ.", $"Could not delete {failed} old backups."),
                 bullets: new[]
                 {
                     new ModernDialogBullet(SymbolRegular.Checkmark16, Color.FromRgb(22, 163, 74),
                         Strings.T($"Dung lượng dữ liệu: {beforeStr} → {afterStr}", $"Data size: {beforeStr} → {afterStr}")),
                     new ModernDialogBullet(SymbolRegular.Sparkle20, Color.FromRgb(37, 99, 235),
-                        Strings.T($"Đã giải phóng: {savedStr}", $"Reclaimed: {savedStr}"))
+                        Strings.T($"Tổng dung lượng đã giải phóng: {savedStr}", $"Total reclaimed: {savedStr}")),
+                    new ModernDialogBullet(SymbolRegular.Database20, Color.FromRgb(109, 40, 217),
+                        Strings.T($"Đã xóa {deleted} bản sao trước cập nhật ({FormatStorageHuman(backupBytes)}). Giữ tối đa 2 bản gần nhất.",
+                            $"Deleted {deleted} pre-upgrade backups ({FormatStorageHuman(backupBytes)}). Keeping up to 2 latest backups."))
                 },
-                kind: ModernDialogKind.Success,
+                kind: failed == 0 ? ModernDialogKind.Success : ModernDialogKind.Warning,
                 okText: Strings.T("Đóng", "Close"));
         }
         catch (Exception ex)
@@ -10018,7 +10109,7 @@ public partial class MainWindow : FluentWindow
         _session.Config.Theme = tag;
         _session.SaveConfig();
         ApplicationThemeManager.Apply(tag == "Light" ? ApplicationTheme.Light : ApplicationTheme.Dark);
-        UpdateSettingsSegmentedButtonsVisual();
+        UpdateSegmentedButtonsVisual();
         ApplyMemoriesButtonVisualState(_cachedTodayMemoriesCount, _cachedTodayMemoriesYears);
         ApplyQueueThemeColors();
         UpdateActiveNavHighlight();
@@ -10041,7 +10132,7 @@ public partial class MainWindow : FluentWindow
         _session.Config.Language = tag;
         _session.SaveConfig();
         Strings.CurrentLanguage = tag;
-        UpdateSettingsSegmentedButtonsVisual();
+        UpdateSegmentedButtonsVisual();
         ApplyLocalization();
         RefreshCurrentView();
     }
@@ -11030,12 +11121,37 @@ public partial class MainWindow : FluentWindow
         PetsFilterChipsPanel.Children.Add(btn);
     }
 
-    private async void OnBulkAiDismissClick(object sender, RoutedEventArgs e)
+    private long? ActiveAlbumId => _currentSection switch
+    {
+        "albums" => _selectedAlbumId,
+        "locked_albums" => _selectedLockedAlbumId,
+        _ => null
+    };
+
+    private async void OnBulkDismissClick(object sender, RoutedEventArgs e)
     {
         var selected = GetSelectedMediaItems();
         if (selected.Count == 0) return;
 
-        if (_currentSection == "people" && _selectedPersonId.HasValue)
+        if (ActiveAlbumId is long albumId)
+        {
+            await AnimateRemoveFromCurrentTimelineAsync(selected, () =>
+            {
+                _session.Repository.RemoveFromAlbum(albumId, selected.Select(item => item.Id));
+                return Task.CompletedTask;
+            }, Strings.T($"Đã loại {selected.Count} mục khỏi album và giữ nguyên tệp gốc.",
+                $"Removed {selected.Count} item(s) from the album. Originals kept."));
+        }
+        else if (_currentSection == "screenshots")
+        {
+            await AnimateRemoveFromCurrentTimelineAsync(selected, () =>
+            {
+                _session.Repository.DismissScreenshots(selected.Select(item => item.Id));
+                return Task.CompletedTask;
+            }, Strings.T($"Đã loại {selected.Count} mục khỏi Screenshots và giữ nguyên tệp gốc.",
+                $"Removed {selected.Count} item(s) from Screenshots. Originals kept."));
+        }
+        else if (_currentSection == "people" && _selectedPersonId.HasValue)
         {
             long personId = _selectedPersonId.Value;
             await AnimateRemoveFromCurrentTimelineAsync(

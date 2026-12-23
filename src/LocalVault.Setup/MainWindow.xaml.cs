@@ -118,14 +118,14 @@ public partial class MainWindow : FluentWindow
                         : payloadVer;
                     ModeTitleText.Text = $"Có bản cập nhật mới ({verDiff}) tại {vp.VaultRoot}";
                     ModeDescText.Text = "Chỉ cập nhật phần mềm — tự sao lưu dữ liệu và giữ nguyên toàn bộ ảnh, video.";
-                    ModeSafetyText.Text = "✓ Tự động sao lưu cơ sở dữ liệu cũ, tuyệt đối không can thiệp vào ảnh/video hiện có.";
+                    ModeSafetyText.Text = "✓ Giữ hai bản sao cơ sở dữ liệu gần nhất. Ảnh và video được giữ nguyên.";
                     BtnDeploy.Content = $"Cập nhật ({payloadVer})";
                     break;
 
                 case DeployPlanKind.UpToDate:
                     ModeTitleText.Text = $"Đã là phiên bản mới nhất ({installedVer})";
                     ModeDescText.Text = $"Thư mục {vp.VaultRoot} đang chạy cùng phiên bản với bộ cài này. Bạn có thể bấm 'Nạp lại' nếu muốn cập nhật bản vá/tối ưu mới nhất.";
-                    ModeSafetyText.Text = "✓ Nạp lại chỉ thay tệp ứng dụng & sao lưu DB, tuyệt đối giữ nguyên toàn bộ ảnh/video.";
+                    ModeSafetyText.Text = "✓ Nạp lại sẽ giữ hai bản sao cơ sở dữ liệu gần nhất và giữ nguyên ảnh, video.";
                     BtnDeploy.Content = $"Nạp lại ({payloadVer})";
                     break;
 
@@ -196,12 +196,16 @@ public partial class MainWindow : FluentWindow
             _lastDeployedVaultRoot = result.TargetVaultRoot;
             BtnLaunchNow.Visibility = Visibility.Visible;
 
-            string msg = result.IsUpgrade
-                ? $"Cập nhật hoàn tất!\nBản sao lưu dữ liệu cũ được lưu tại:\n{result.BackupDatabasePath}"
-                : $"Cài đặt LocalVault hoàn tất tại:\n{result.TargetVaultRoot}";
-
             ProgressLabel.Text = "Hoàn tất!";
-            MessageBox.Show(msg, "Cài đặt LocalVault", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (result.IsUpgrade && result.BackupDatabasePath is string backupPath)
+            {
+                var dialog = new UpgradeCompleteDialog(backupPath) { Owner = this };
+                if (dialog.ShowDialog() == true)
+                    LaunchInstalledApp();
+            }
+            else
+                MessageBox.Show($"Cài đặt LocalVault hoàn tất tại:\n{result.TargetVaultRoot}",
+                    "Cài đặt LocalVault", MessageBoxButton.OK, MessageBoxImage.Information);
             UpdateModePreview();
         }
         catch (Exception ex)
@@ -215,7 +219,9 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private void OnLaunchNowClick(object sender, RoutedEventArgs e)
+    private void OnLaunchNowClick(object sender, RoutedEventArgs e) => LaunchInstalledApp();
+
+    private void LaunchInstalledApp()
     {
         if (string.IsNullOrWhiteSpace(_lastDeployedVaultRoot))
             return;
@@ -224,15 +230,21 @@ public partial class MainWindow : FluentWindow
         string directApp = Path.Combine(_lastDeployedVaultRoot, "app", "LocalVault.App.exe");
         string exeToRun = File.Exists(launcher) ? launcher : directApp;
 
-        if (File.Exists(exeToRun))
+        try
         {
-            Process.Start(new ProcessStartInfo
+            using var process = Process.Start(new ProcessStartInfo
             {
                 FileName = exeToRun,
                 WorkingDirectory = Path.GetDirectoryName(exeToRun),
                 UseShellExecute = false
             });
-            Close();
+            if (process is not null)
+                Close();
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            MessageBox.Show(this, $"Không thể mở LocalVault. {ex.Message}", "Cài đặt LocalVault",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 }

@@ -1302,7 +1302,7 @@ public sealed class VaultRestoreService
                    is_favorite, is_archived, trashed_at_utc,
                    live_video_relative_path, live_pair_key, live_video_sha256, live_video_file_size,
                    is_locked, ai_faces_scanned, ai_pets_scanned,
-                   ai_doc_scanned, is_document, is_doc_manual_override, ocr_text, ocr_text_normalized
+                   ai_doc_scanned, is_document, is_doc_manual_override, ocr_text, ocr_text_normalized, screenshot_dismissed
             FROM media_items;
             """;
         using var r = cmd.ExecuteReader();
@@ -1351,7 +1351,8 @@ public sealed class VaultRestoreService
                 IsDocument: r.GetInt32(39) != 0,
                 IsDocManualOverride: r.GetInt32(40) != 0,
                 OcrText: r.IsDBNull(41) ? null : r.GetString(41),
-                OcrTextNormalized: r.IsDBNull(42) ? null : r.GetString(42)));
+                OcrTextNormalized: r.IsDBNull(42) ? null : r.GetString(42),
+                ScreenshotDismissed: r.GetInt32(43) != 0));
         }
         return list;
     }
@@ -1428,7 +1429,7 @@ public sealed class VaultRestoreService
                 is_favorite, is_archived, trashed_at_utc,
                 live_video_relative_path, live_pair_key, live_video_sha256, live_video_file_size,
                 is_locked, ai_faces_scanned, ai_pets_scanned,
-                ai_doc_scanned, is_document, is_doc_manual_override, ocr_text, ocr_text_normalized)
+                ai_doc_scanned, is_document, is_doc_manual_override, ocr_text, ocr_text_normalized, screenshot_dismissed)
             VALUES (
                 $sha, $ph, $per, $rel, $thumb,
                 $orig, $type, $ext, $sz, $w, $h, $dur, $ori,
@@ -1438,7 +1439,7 @@ public sealed class VaultRestoreService
                 $fav, $arc, $trash,
                 $lrel, $lpk, $lsha, $lsz,
                 $lock, $af, $ap,
-                $ad, $idoc, $idmo, $ocr, $ocrn);
+                $ad, $idoc, $idmo, $ocr, $ocrn, $dismissed);
             SELECT last_insert_rowid();
             """;
         cmd.Parameters.AddWithValue("$sha", row.Sha256);
@@ -1480,6 +1481,7 @@ public sealed class VaultRestoreService
         cmd.Parameters.AddWithValue("$ap", row.AiPetsScanned ? 1 : 0);
         cmd.Parameters.AddWithValue("$ad", row.AiDocScanned ? 1 : 0);
         cmd.Parameters.AddWithValue("$idoc", row.IsDocument ? 1 : 0);
+        cmd.Parameters.AddWithValue("$dismissed", row.ScreenshotDismissed ? 1 : 0);
         cmd.Parameters.AddWithValue("$idmo", row.IsDocManualOverride ? 1 : 0);
         cmd.Parameters.AddWithValue("$ocr", (object?)row.OcrText ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$ocrn", (object?)row.OcrTextNormalized ?? DBNull.Value);
@@ -1503,6 +1505,7 @@ public sealed class VaultRestoreService
                     longitude = COALESCE($lng, longitude),
                     place_country = COALESCE($pc, place_country),
                     place_city = COALESCE($pci, place_city),
+                    screenshot_dismissed = MAX(screenshot_dismissed, $dismissed),
                     ocr_text = COALESCE($ocr, ocr_text),
                     ocr_text_normalized = COALESCE($ocrn, ocr_text_normalized)
                 WHERE id = $id;
@@ -1517,6 +1520,7 @@ public sealed class VaultRestoreService
             cmd.Parameters.AddWithValue("$lng", (object?)incoming.Longitude ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$pc", (object?)incoming.PlaceCountry ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$pci", (object?)incoming.PlaceCity ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$dismissed", incoming.ScreenshotDismissed ? 1 : 0);
             cmd.Parameters.AddWithValue("$ocr", (object?)incoming.OcrText ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$ocrn", (object?)incoming.OcrTextNormalized ?? DBNull.Value);
             cmd.ExecuteNonQuery();
@@ -1771,5 +1775,5 @@ public sealed class VaultRestoreService
         string? LiveVideoRelativePath, string? LivePairKey, string? LiveVideoSha256, long? LiveVideoFileSize,
         bool IsLocked, bool AiFacesScanned, bool AiPetsScanned,
         bool AiDocScanned, bool IsDocument, bool IsDocManualOverride,
-        string? OcrText, string? OcrTextNormalized);
+        string? OcrText, string? OcrTextNormalized, bool ScreenshotDismissed);
 }

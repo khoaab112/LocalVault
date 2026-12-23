@@ -554,7 +554,7 @@ public sealed class VaultRepository
             clauses.Add("m.latitude IS NOT NULL AND m.longitude IS NOT NULL");
 
         if (onlyScreenshotsHeuristic)
-            clauses.Add("(LOWER(m.original_file_name) LIKE '%screenshot%' OR LOWER(m.original_file_name) LIKE '%screen shot%' OR LOWER(m.original_file_name) LIKE 'snip%' OR LOWER(m.original_file_name) LIKE 'capture%' OR LOWER(m.original_file_name) LIKE '%anh chup man hinh%')");
+            clauses.Add("m.screenshot_dismissed = 0 AND (LOWER(m.original_file_name) LIKE '%screenshot%' OR LOWER(m.original_file_name) LIKE '%screen shot%' OR LOWER(m.original_file_name) LIKE 'snip%' OR LOWER(m.original_file_name) LIKE 'capture%' OR LOWER(m.original_file_name) LIKE '%anh chup man hinh%')");
 
         if (kindFilter.HasValue)
         {
@@ -829,18 +829,64 @@ public sealed class VaultRepository
         return Convert.ToInt64(ins.ExecuteScalar());
     });
 
+    public void RemoveFromAlbum(long albumId, IEnumerable<long> mediaIds) =>
+        UpdateMediaSelection(mediaIds, "DELETE FROM album_media WHERE album_id = $album AND media_id = $id;", albumId);
+
+    public void DismissScreenshots(IEnumerable<long> mediaIds) =>
+        UpdateMediaSelection(mediaIds, "UPDATE media_items SET screenshot_dismissed = 1 WHERE id = $id;");
+
+    private void UpdateMediaSelection(IEnumerable<long> ids, string sql, long? albumId = null) =>
+        _factory.ExecuteWriteTransaction((conn, tx) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = sql;
+            if (albumId.HasValue)
+                cmd.Parameters.AddWithValue("$album", albumId.Value);
+            var id = cmd.Parameters.Add("$id", SqliteType.Integer);
+            foreach (long mediaId in ids)
+            {
+                id.Value = mediaId;
+                cmd.ExecuteNonQuery();
+            }
+        });
+
+    public void SetAlbumLocked(long albumId, bool locked) => _factory.ExecuteWriteTransaction((conn, tx) =>
+    {
+        // Media belongs to the same Locked Folder even when shared by several albums.
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE media_items SET is_locked = $locked
+            WHERE trashed_at_utc IS NULL AND is_locked <> $locked
+              AND id IN (SELECT media_id FROM album_media WHERE album_id = $albumId)
+              AND EXISTS (SELECT 1 FROM albums WHERE id = $albumId AND is_locked <> $locked);
+
+            UPDATE albums SET is_locked = $locked WHERE id = $albumId AND is_locked <> $locked;
+            """;
+        cmd.Parameters.AddWithValue("$albumId", albumId);
+        cmd.Parameters.AddWithValue("$locked", locked ? 1 : 0);
+        cmd.ExecuteNonQuery();
+    });
+
     public void AddMediaToAlbum(long albumId, long mediaId) => _factory.ExecuteWrite(conn =>
+        LinkAlbumMedia(conn, null, albumId, mediaId, DateTime.UtcNow.ToString("O")));
+
+    private static void LinkAlbumMedia(SqliteConnection conn, SqliteTransaction? tx, long albumId, long mediaId, string addedAt)
     {
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             INSERT OR IGNORE INTO album_media(album_id, media_id, added_at_utc)
-            VALUES ($albumId, $mediaId, $now);
+            SELECT a.id, m.id, $now FROM albums a JOIN media_items m ON m.id = $mediaId
+            WHERE a.id = $albumId AND a.is_locked = m.is_locked
+              AND (a.is_locked = 0 OR m.trashed_at_utc IS NULL);
             """;
         cmd.Parameters.AddWithValue("$albumId", albumId);
         cmd.Parameters.AddWithValue("$mediaId", mediaId);
-        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+        cmd.Parameters.AddWithValue("$now", addedAt);
         cmd.ExecuteNonQuery();
-    });
+    }
 
     public List<Album> GetAlbums(bool isLocked = false)
     {
@@ -1168,19 +1214,8 @@ public sealed class VaultRepository
             }
         }
 
-        void LinkAlbum(long albId)
-        {
-            using var linkCmd = conn.CreateCommand();
-            linkCmd.Transaction = tx;
-            linkCmd.CommandText = """
-                INSERT OR IGNORE INTO album_media(album_id, media_id, added_at_utc)
-                VALUES ($albumId, $mediaId, $now);
-                """;
-            linkCmd.Parameters.AddWithValue("$albumId", albId);
-            linkCmd.Parameters.AddWithValue("$mediaId", item.Id);
-            linkCmd.Parameters.AddWithValue("$now", nowIso);
-            linkCmd.ExecuteNonQuery();
-        }
+        // The media row already belongs to Library or Locked Folder at this point.
+        void LinkAlbum(long albId) => LinkAlbumMedia(conn, tx, albId, item.Id, nowIso);
 
         if (explicitAlbumId.HasValue)
             LinkAlbum(explicitAlbumId.Value);
@@ -1645,6 +1680,69 @@ public sealed class VaultRepository
     });
 
     // --- Backup & Stats ---
+
+    private const string LatestUpgrade = "pre_upgrade_latest.db";
+    private const string PreviousUpgrade = "pre_upgrade_previous.db";
+
+    public static (int Deleted, int Failed, long Bytes) TrimUpgradeBackups(string backupsDirectory)
+    {
+        var dir = new DirectoryInfo(backupsDirectory);
+        if (!dir.Exists)
+            return default;
+        if (dir.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new IOException("Không thể dọn bản sao qua liên kết thư mục.");
+
+        static bool IsUpgradeBackup(FileInfo file) =>
+            !file.Attributes.HasFlag(FileAttributes.ReparsePoint) &&
+            (file.Name is LatestUpgrade or PreviousUpgrade ||
+             DateTime.TryParseExact(file.Name, "'pre_upgrade_'yyyyMMdd_HHmmss'.db'",
+                 CultureInfo.InvariantCulture, DateTimeStyles.None, out _));
+
+        var expired = dir.EnumerateFiles("pre_upgrade_*.db", SearchOption.TopDirectoryOnly)
+            .Where(IsUpgradeBackup)
+            .OrderByDescending(f => f.LastWriteTimeUtc)
+            .ThenByDescending(f => f.Name, StringComparer.Ordinal)
+            .Skip(2).ToList();
+
+        int deleted = 0, failed = 0;
+        long bytes = 0;
+        foreach (var file in expired)
+        {
+            try
+            {
+                long size = file.Length;
+                file.Delete();
+                bytes += size;
+                deleted++;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                failed++;
+            }
+        }
+        return (deleted, failed, bytes);
+    }
+
+    public string BackupBeforeUpgrade(string backupsDirectory)
+    {
+        Directory.CreateDirectory(backupsDirectory);
+        string latest = Path.Combine(backupsDirectory, LatestUpgrade);
+        string staging = Path.Combine(backupsDirectory, $"pre_upgrade_{Guid.NewGuid():N}.tmp");
+        try
+        {
+            BackupDatabaseTo(staging);
+            // Publish only a complete SQLite snapshot, on the same volume as the previous one.
+            if (File.Exists(latest))
+                File.Replace(staging, latest, Path.Combine(backupsDirectory, PreviousUpgrade));
+            else
+                File.Move(staging, latest);
+            return latest;
+        }
+        finally
+        {
+            File.Delete(staging);
+        }
+    }
 
     public void BackupDatabaseTo(string backupFilePath)
     {

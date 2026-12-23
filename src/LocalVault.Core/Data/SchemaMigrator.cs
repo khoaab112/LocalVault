@@ -4,7 +4,7 @@ namespace LocalVault.Core.Data;
 
 public static class SchemaMigrator
 {
-    public const int LatestSchemaVersion = 10;
+    public const int LatestSchemaVersion = 11;
 
     public static void EnsureSchema(SqliteConnectionFactory factory)
     {
@@ -70,6 +70,19 @@ public static class SchemaMigrator
         if (currentVersion < 10)
         {
             ApplyV10(conn);
+        }
+
+        if (currentVersion < 11)
+        {
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                ALTER TABLE media_items ADD COLUMN screenshot_dismissed INTEGER NOT NULL DEFAULT 0;
+                INSERT INTO schema_migrations(version, applied_at_utc) VALUES (11, datetime('now'));
+                """;
+            cmd.ExecuteNonQuery();
+            tx.Commit();
         }
     }
 

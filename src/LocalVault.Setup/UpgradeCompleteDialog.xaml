@@ -1,0 +1,53 @@
+<Window x:Class="LocalVault.Setup.UpgradeCompleteDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+        Title="Cài đặt LocalVault" Width="620" SizeToContent="Height"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        ResizeMode="NoResize" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        FontFamily="Segoe UI" Foreground="#172033">
+    <Border Background="White" BorderBrush="#D8DEE7" BorderThickness="1" CornerRadius="12" Margin="14">
+        <Border.Effect><DropShadowEffect BlurRadius="15" ShadowDepth="3" Opacity="0.24"/></Border.Effect>
+        <StackPanel>
+            <Border Background="#F1F5F9" CornerRadius="11,11,0,0" Padding="14,5,6,5" MouseLeftButtonDown="DragTitle">
+                <DockPanel>
+                    <ui:Button DockPanel.Dock="Right" IsCancel="True" ToolTip="Đóng" Appearance="Transparent" Padding="9">
+                        <ui:SymbolIcon Symbol="Dismiss16" FontSize="16" Foreground="#334155"/>
+                    </ui:Button>
+                    <Image Source="pack://application:,,,/Assets/logo.png" Width="20" Height="20" Margin="0,0,10,0"/>
+                    <TextBlock Text="Cài đặt LocalVault" FontSize="15" FontWeight="SemiBold" Foreground="#172033" VerticalAlignment="Center"/>
+                </DockPanel>
+            </Border>
+            <DockPanel Margin="26,24">
+                <Border Background="#10B981" Width="44" Height="44" CornerRadius="22" VerticalAlignment="Top" Margin="0,0,16,0">
+                    <ui:SymbolIcon Symbol="Checkmark24" Foreground="White" FontSize="25" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+                <StackPanel>
+                    <TextBlock Text="Cập nhật hoàn tất!" FontSize="20" Foreground="#111827" FontWeight="SemiBold"/>
+                    <TextBlock Text="Bản sao cơ sở dữ liệu trước khi cập nhật được lưu tại" Foreground="#475569" Margin="0,6,0,12" FontSize="14"/>
+                    <Border CornerRadius="8" Background="#F1F5F9" BorderBrush="#DCE3ED" BorderThickness="1" Padding="10,4,3,4">
+                        <DockPanel>
+                            <ui:Button DockPanel.Dock="Right" Appearance="Transparent" ToolTip="Sao chép đường dẫn" Click="CopyPath">
+                                <ui:SymbolIcon x:Name="CopyIcon" Symbol="Copy20" FontSize="17" Foreground="#64748B"/>
+                            </ui:Button>
+                            <ui:SymbolIcon Symbol="Database20" FontSize="17" Foreground="#64748B" Margin="0,0,9,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="PathLabel" FontFamily="Consolas" FontSize="14" Foreground="#172033" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                        </DockPanel>
+                    </Border>
+                    <TextBlock Text="LocalVault giữ hai bản sao gần nhất. Tệp .db không chứa ảnh hay video gốc."
+                               TextWrapping="Wrap" Foreground="#536479" FontSize="12.5" Margin="0,9,0,0"/>
+                </StackPanel>
+            </DockPanel>
+            <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" CornerRadius="0,0,11,11" Padding="22,14">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <ui:Button Background="White" Foreground="#334155" MouseOverBackground="#E2E8F0" BorderBrush="#CBD5E1" Click="OpenApp"
+                               Icon="{ui:SymbolIcon Play20}" Content="Mở app" Padding="14,8" Margin="0,0,10,0" CornerRadius="7" FontWeight="SemiBold"/>
+                    <ui:Button Background="White" Foreground="#334155" MouseOverBackground="#E2E8F0" BorderBrush="#CBD5E1" Click="OpenFolder"
+                               Icon="{ui:SymbolIcon FolderOpen20}" Content="Mở thư mục" Padding="14,8" Margin="0,0,10,0" CornerRadius="7" FontWeight="SemiBold"/>
+                    <ui:Button IsDefault="True" Background="#086DC1" MouseOverBackground="#075DA5" Foreground="White" Width="76"
+                               HorizontalContentAlignment="Center" CornerRadius="7" Click="Confirm" Content="OK" Padding="14,8" FontWeight="SemiBold"/>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </Border>
+</Window>

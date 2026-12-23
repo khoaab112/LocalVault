@@ -267,12 +267,13 @@ public sealed class VaultSession : IDisposable
         }
     }
 
-    public (long SizeBeforeBytes, long SizeAfterBytes) OptimizeDatabase()
+    public (long SizeBeforeBytes, long SizeAfterBytes, int Deleted, int Failed, long BackupBytes) OptimizeDatabase()
     {
         long before = GetDatabaseTotalBytes();
         Repository.VacuumDatabase();
         long after = GetDatabaseTotalBytes();
-        return (before, after);
+        var cleanup = VaultRepository.TrimUpgradeBackups(Paths.BackupsDirectory);
+        return (before, after, cleanup.Deleted, cleanup.Failed, cleanup.Bytes);
     }
 
     private long GetDatabaseTotalBytes()
