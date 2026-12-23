@@ -19,6 +19,55 @@
         PreviewDrop="MainWindow_PreviewDrop">
 
     <ui:FluentWindow.Resources>
+        <Style x:Key="AlbumMenuStyle" TargetType="ContextMenu">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Margin="12,8,12,16" Padding="0,4" MinWidth="270" CornerRadius="10"
+                                Background="{DynamicResource ApplicationBackgroundBrush}"
+                                BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="14" ShadowDepth="4" Opacity="0.18" />
+                            </Border.Effect>
+                            <ItemsPresenter />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="AlbumActionStyle" TargetType="MenuItem">
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontWeight" Value="Normal" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="Row" Background="Transparent" CornerRadius="6" Margin="4,1"
+                                BorderBrush="Transparent" BorderThickness="1" Padding="10,8" MinHeight="38">
+                            <DockPanel>
+                                <ContentPresenter ContentSource="Icon" Width="20" Margin="0,0,12,0" VerticalAlignment="Center" />
+                                <ContentPresenter ContentSource="Header" VerticalAlignment="Center" />
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="#12647B94" />
+                                <Setter TargetName="Row" Property="BorderBrush" Value="#30647B94" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Row" Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <ControlTemplate x:Key="AlbumDivider" TargetType="Separator">
+            <Border Height="1" Margin="0,3" Background="{DynamicResource ControlElevationBorderBrush}" />
+        </ControlTemplate>
+
         <Style x:Key="SidebarNavButtonStyle" TargetType="ui:Button">
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
@@ -238,7 +287,7 @@
 
                             <ui:Button x:Name="BtnNavFavorites" Style="{StaticResource SidebarNavButtonStyle}" Click="OnNavClick" Tag="favorites">
                                 <StackPanel Orientation="Horizontal">
-                                    <ui:SymbolIcon Symbol="Heart20" FontSize="17" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                    <ui:SymbolIcon Symbol="Heart20" Filled="True" Foreground="#EF334B" FontSize="17" Margin="0,0,11,0" VerticalAlignment="Center" />
                                     <TextBlock x:Name="TxtNavFavorites" Text="Yêu thích" FontSize="13" VerticalAlignment="Center" />
                                 </StackPanel>
                             </ui:Button>
@@ -375,21 +424,7 @@
                             <ui:Button x:Name="BtnNavLocked" Style="{StaticResource SidebarNavButtonStyle}" Click="OnNavClick" Tag="locked">
                                 <StackPanel Orientation="Horizontal">
                                     <ui:SymbolIcon Symbol="LockClosed20" FontSize="17" Margin="0,0,11,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="TxtNavLocked" Text="Locked Folder" FontSize="13" VerticalAlignment="Center" />
-                                </StackPanel>
-                            </ui:Button>
-
-                            <ui:Button x:Name="BtnNavLockedAlbums" Style="{StaticResource SidebarNavButtonStyle}" Click="OnNavClick" Tag="locked_albums">
-                                <StackPanel Orientation="Horizontal">
-                                    <Grid Width="19" Height="19" Margin="0,0,9,0" VerticalAlignment="Center">
-                                        <ui:SymbolIcon Symbol="Book20" FontSize="16" HorizontalAlignment="Left" VerticalAlignment="Top" />
-                                        <Border Background="{DynamicResource ApplicationBackgroundBrush}" CornerRadius="5"
-                                                Width="10" Height="10" HorizontalAlignment="Right" VerticalAlignment="Bottom">
-                                            <ui:SymbolIcon Symbol="LockClosed16" FontSize="9" Foreground="#475569"
-                                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        </Border>
-                                    </Grid>
-                                    <TextBlock x:Name="TxtNavLockedAlbums" Text="Albums Locked" FontSize="13" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="TxtNavLocked" Text="Locked" FontSize="13" VerticalAlignment="Center" />
                                 </StackPanel>
                             </ui:Button>
 
@@ -426,8 +461,7 @@
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <!-- Top Toolbar (Fixed 46px height so toggling Selection Action Bar causes ZERO vertical layout jump!) -->
-                <Grid Grid.Row="0" Height="46" Margin="0,0,0,12">
+                <Grid Grid.Row="0" MinHeight="46" Margin="0,0,0,12">
                     <Grid x:Name="DefaultTopToolbar" VerticalAlignment="Center">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
@@ -440,35 +474,56 @@
                                         PlaceholderText="Tìm theo nội dung ảnh (biển, mèo, hóa đơn...), tên tệp, năm..."
                                         Margin="0,0,10,0" KeyDown="SearchBox_KeyDown" />
 
-                            <!-- On-This-Day Memories Button (lights up + badge + inviting pulse when today has memories!) -->
+                            <!-- On-This-Day Memories Button (Warm Gold Pill + Stacked Photo Vector Icon + Crimson Badge) -->
                             <Grid x:Name="MemoriesButtonHost" Margin="0,0,12,0" VerticalAlignment="Center"
                                   RenderTransformOrigin="0.5,0.5">
                                 <Grid.RenderTransform>
                                     <ScaleTransform x:Name="MemoriesPulseScale" ScaleX="1" ScaleY="1" />
                                 </Grid.RenderTransform>
                                 <Grid.Effect>
-                                    <DropShadowEffect x:Name="MemoriesGlowEffect" Color="#F59E0B"
-                                                      BlurRadius="16" ShadowDepth="0" Opacity="0" />
+                                    <DropShadowEffect x:Name="MemoriesGlowEffect" Color="#C9A75A"
+                                                      BlurRadius="14" ShadowDepth="1" Direction="270" Opacity="0" />
                                 </Grid.Effect>
 
-                                <ui:Button x:Name="BtnMemories" Padding="13,7" CornerRadius="18" Cursor="Hand"
+                                <ui:Button x:Name="BtnMemories" Padding="14,6" CornerRadius="19" BorderThickness="1.3" Cursor="Hand"
                                            ToolTip="Kỷ niệm — Ảnh &amp; video ngày này các năm trước"
                                            Click="OnMemoriesClick">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <ui:SymbolIcon x:Name="MemoriesIcon" Symbol="Sparkle20" FontSize="15"
-                                                       Margin="0,0,6,0" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="TxtBtnMemories" Text="Kỷ niệm" FontSize="12.5"
-                                                   FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <!-- Stacked Photos + Sparkle Vector Icon -->
+                                        <Viewbox Width="18" Height="18" Margin="0,0,7,0" VerticalAlignment="Center">
+                                            <Canvas Width="24" Height="24">
+                                                <!-- Back photo frame (slightly tilted right) -->
+                                                <Path x:Name="MemoriesIconBackFrame"
+                                                      Data="M 7,3 L 20,5 C 21,5.15 21.6,6 21.45,7 L 20.1,16 C 19.95,17 19.1,17.6 18.1,17.45 L 16.5,17.2"
+                                                      Stroke="#B88A3E" StrokeThickness="1.5" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                                <!-- Front photo frame (slightly tilted left) -->
+                                                <Path x:Name="MemoriesIconFrontFrame"
+                                                      Data="M 3,8.5 C 2.85,7.5 3.5,6.6 4.5,6.45 L 15.5,5 C 16.5,4.85 17.4,5.5 17.55,6.5 L 18.8,16 C 18.95,17 18.3,17.9 17.3,18.05 L 6.3,19.5 C 5.3,19.65 4.4,19 4.25,18 Z"
+                                                      Stroke="#B88A3E" StrokeThickness="1.5" StrokeLineJoin="Round" />
+                                                <!-- Inner landscape mountain + sun -->
+                                                <Path x:Name="MemoriesIconLandscape"
+                                                      Data="M 6.2,16.8 L 9.5,12.2 L 12.2,15 L 14,13.2 L 16.5,15.5"
+                                                      Stroke="#B88A3E" StrokeThickness="1.4" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                                <Ellipse x:Name="MemoriesIconSun" Width="2.6" Height="2.6" Canvas.Left="11.5" Canvas.Top="8.5" Fill="#B88A3E" />
+                                                <!-- 4-point sparkle bottom right -->
+                                                <Path x:Name="MemoriesIconSparkle"
+                                                      Data="M 20.5,15.2 L 21.3,17.7 L 23.8,18.5 L 21.3,19.3 L 20.5,21.8 L 19.7,19.3 L 17.2,18.5 L 19.7,17.7 Z"
+                                                      Fill="#C99A45" />
+                                            </Canvas>
+                                        </Viewbox>
+                                        <TextBlock x:Name="TxtBtnMemories" Text="Kỷ niệm" FontSize="13.5"
+                                                   FontFamily="Georgia, Cambria, Segoe UI"
+                                                   FontWeight="Bold" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </ui:Button>
 
                                 <Border x:Name="MemoriesCountBadge" Visibility="Collapsed"
-                                        HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-6,-6,0"
-                                        MinWidth="20" Height="20" Padding="5,0" CornerRadius="10"
-                                        Background="#EA580C" BorderBrush="#FFFFFF" BorderThickness="1.5"
+                                        HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-7,-7,0"
+                                        MinWidth="24" Height="21" Padding="6,0" CornerRadius="10.5"
+                                        Background="#A51C1C" BorderBrush="#FFFFFF" BorderThickness="1.8"
                                         IsHitTestVisible="False">
                                     <TextBlock x:Name="MemoriesCountBadgeText" Text="0"
-                                               Foreground="#FFFFFF" FontSize="10.5" FontWeight="Bold"
+                                               Foreground="#FFFFFF" FontSize="11" FontWeight="Bold"
                                                HorizontalAlignment="Center" VerticalAlignment="Center" />
                                 </Border>
                             </Grid>
@@ -540,14 +595,13 @@
                         </StackPanel>
                     </Grid>
 
-                    <!-- Contextual Selection Action Bar (Exact 46px height matching DefaultTopToolbar -> 0px jump!) -->
-                    <Border x:Name="SelectionActionBar" Visibility="Collapsed" Height="46" VerticalAlignment="Center"
-                            CornerRadius="12" Padding="10,0,10,0"
+                    <Border x:Name="SelectionActionBar" Visibility="Collapsed" MinHeight="46" VerticalAlignment="Center"
+                            CornerRadius="12" Padding="10,4"
                             Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1">
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
 
                             <!-- Left: Circular (X) + "Đã chọn 141 mục" + "71 ảnh · 70 video" + "Bỏ chọn" -->
@@ -598,8 +652,7 @@
                                 </Button>
                             </StackPanel>
 
-                            <!-- Right: ALL bulk actions directly visible & compact so none clip at 1040px width -->
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <WrapPanel Grid.Column="1" HorizontalAlignment="Right" Margin="8,0,0,0" ItemHeight="36" VerticalAlignment="Center">
                                 <ui:Button x:Name="BtnBulkAddAlbum" Content="Thêm album"
                                            Icon="{ui:SymbolIcon BookAdd20}"
                                            Background="#DBEAFE" MouseOverBackground="#BFDBFE"
@@ -608,11 +661,14 @@
                                            Margin="0,0,5,0" Click="OnBulkAddToAlbumClick" />
 
                                 <ui:Button x:Name="BtnBulkFav" Content="Yêu thích"
-                                           Icon="{ui:SymbolIcon Star20}"
                                            Background="#FFFFFFFF" MouseOverBackground="#F8FAFC"
                                            BorderBrush="#CBD5E1" Foreground="#1E293B"
                                            Padding="8,5" CornerRadius="8" FontSize="12" FontWeight="Medium"
-                                           Margin="0,0,5,0" Click="OnBulkFavoriteClick" />
+                                           Margin="0,0,5,0" Click="OnBulkFavoriteClick">
+                                    <ui:Button.Icon>
+                                        <ui:SymbolIcon Symbol="Heart20" Filled="True" Foreground="#E11D48" />
+                                    </ui:Button.Icon>
+                                </ui:Button>
 
                                 <ui:Button x:Name="BtnBulkDownload" Content="Tải xuống"
                                            Icon="{ui:SymbolIcon ArrowDownload20}"
@@ -635,12 +691,12 @@
                                            Padding="8,5" CornerRadius="8" FontSize="12" FontWeight="Medium"
                                            Margin="0,0,5,0" ToolTip="Chuyển vào Locked Folder" Click="OnBulkLockClick" />
 
-                                <ui:Button x:Name="BtnBulkAiDismiss" Content="Gỡ khỏi nhóm"
+                                <ui:Button x:Name="BtnBulkDismiss" Content="Gỡ khỏi nhóm"
                                            Icon="{ui:SymbolIcon DismissCircle20}"
                                            Background="#FFFBEB" MouseOverBackground="#FEF3C7"
                                            BorderBrush="#FCD34D" Foreground="#B45309"
                                            Padding="8,5" CornerRadius="8" FontSize="12" FontWeight="SemiBold"
-                                           Margin="0,0,5,0" Visibility="Collapsed" Click="OnBulkAiDismissClick" />
+                                           Margin="0,0,5,0" Visibility="Collapsed" Click="OnBulkDismissClick" />
 
                                 <ui:Button x:Name="BtnBulkTrash" Content="Xóa"
                                            Icon="{ui:SymbolIcon Delete20}"
@@ -656,16 +712,40 @@
                                            Padding="9,5" CornerRadius="8" FontSize="12" FontWeight="SemiBold"
                                            Margin="5,0,0,0" ToolTip="Xóa vĩnh viễn các mục đã chọn (không thể khôi phục)"
                                            Click="OnBulkDeletePermanentClick" />
-                            </StackPanel>
+                            </WrapPanel>
                         </Grid>
                     </Border>
                 </Grid>
 
                 <!-- Section Header + Count Badge + Density Switcher + Quick Filter -->
                 <StackPanel Grid.Row="1" Margin="0,0,0,8">
+                    <Border x:Name="LockedTabs" HorizontalAlignment="Left" Margin="0,0,0,8" Visibility="Collapsed" Padding="3" CornerRadius="9"
+                            Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                            BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                        <UniformGrid Columns="2" MinWidth="210">
+                            <ui:Button x:Name="LockedFolderTab" Padding="12,6" CornerRadius="7" BorderThickness="1"
+                                       HorizontalAlignment="Stretch" Cursor="Hand" Tag="locked" Click="OnNavClick">
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <ui:SymbolIcon Symbol="Folder20" FontSize="15" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                    <TextBlock Text="Folder" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ui:Button>
+                            <ui:Button x:Name="LockedAlbumsTab" Padding="12,6" CornerRadius="7" BorderThickness="1"
+                                       HorizontalAlignment="Stretch" Cursor="Hand" Tag="locked_albums" Click="OnNavClick">
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <ui:SymbolIcon Symbol="Book20" FontSize="15" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="TxtLockedAlbumsTab" Text="Album" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ui:Button>
+                        </UniformGrid>
+                    </Border>
                     <DockPanel>
                         <!-- Right Header Controls: Places View Toggle + Compact AI Scan Buttons + Timeline Density -->
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ui:Button x:Name="BtnMapOnly" Visibility="{Binding Visibility, ElementName=PlacesMapPanel}"
+                                       Icon="{ui:SymbolIcon EyeOff20}" ToolTip="Ẩn hai thanh công cụ bản đồ"
+                                       Padding="10,5" Height="34" CornerRadius="9" Margin="0,0,6,0"
+                                       Click="OnMapOnlyClick" />
                             <Border x:Name="PlacesViewModeBar" Visibility="Collapsed" CornerRadius="10" Padding="3"
                                     Background="{DynamicResource ControlFillColorDefaultBrush}"
                                     BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1"
@@ -701,11 +781,11 @@
                                         Margin="0,0,8,0">
                                     <StackPanel Orientation="Horizontal">
                                         <ui:Button x:Name="BtnDensityLarge" Icon="{ui:SymbolIcon Square20}" Appearance="Transparent" BorderThickness="0"
-                                                   Padding="7,5" ToolTip="Ảnh lớn" Click="OnDensityClick" Tag="large" />
-                                        <ui:Button x:Name="BtnDensityMedium" Icon="{ui:SymbolIcon Grid20}" Appearance="Secondary" BorderThickness="0"
-                                                   Padding="7,5" ToolTip="Ảnh vừa (mặc định)" Click="OnDensityClick" Tag="medium" />
+                                                   CornerRadius="6" Padding="7,5" ToolTip="Ảnh lớn" Click="OnDensityClick" Tag="large" />
+                                        <ui:Button x:Name="BtnDensityMedium" Icon="{ui:SymbolIcon Grid20}" Appearance="Primary" BorderThickness="0"
+                                                   CornerRadius="6" Padding="7,5" ToolTip="Ảnh vừa (mặc định)" Click="OnDensityClick" Tag="medium" />
                                         <ui:Button x:Name="BtnDensityCompact" Icon="{ui:SymbolIcon Apps20}" Appearance="Transparent" BorderThickness="0"
-                                                   Padding="7,5" ToolTip="Ảnh nhỏ gọn" Click="OnDensityClick" Tag="compact" />
+                                                   CornerRadius="6" Padding="7,5" ToolTip="Ảnh nhỏ gọn" Click="OnDensityClick" Tag="compact" />
                                     </StackPanel>
                                 </Border>
 
@@ -888,7 +968,7 @@
                             <ComboBox x:Name="FilterPlaceCombo" MinWidth="148" MaxWidth="200" Margin="0,2,10,2" FontSize="12"
                                       ToolTip="Lọc theo địa điểm" SelectionChanged="OnStructuredFilterChanged" />
 
-                            <CheckBox x:Name="ChkFilterFavOnly" Content="★ Yêu thích" FontSize="12.5"
+                            <CheckBox x:Name="ChkFilterFavOnly" Content="♥ Yêu thích" FontSize="12.5"
                                       VerticalAlignment="Center" Margin="0,2,10,2"
                                       Checked="OnStructuredFilterChanged" Unchecked="OnStructuredFilterChanged" />
 
@@ -982,13 +1062,24 @@
                 <!-- View 1b: Modern Albums Overview Card Grid (matching user mockup Ảnh 2) -->
                 <ScrollViewer x:Name="AlbumsGridPanel" Grid.Row="2" Visibility="Collapsed"
                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              PreviewMouseWheel="CardGridScrollViewer_PreviewMouseWheel"
                               Padding="0,8,4,16">
                     <WrapPanel x:Name="AlbumsCardsWrap" Orientation="Horizontal" />
                 </ScrollViewer>
 
+                <!-- v1.0.0: Màn hình Loading dùng chung khi chuyển sang các tab Khám phá (Album, Người, Địa điểm...) -->
+                <StackPanel x:Name="SectionLoadingOverlay" Grid.Row="2" Visibility="Collapsed"
+                            Panel.ZIndex="40"
+                            HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-30,0,0">
+                    <ui:ProgressRing IsIndeterminate="True" Width="36" Height="36" Margin="0,0,0,12" />
+                    <TextBlock x:Name="SectionLoadingText" Text="Đang tải dữ liệu..."
+                               FontSize="13.5" FontWeight="Medium" Opacity="0.78" HorizontalAlignment="Center" />
+                </StackPanel>
+
                 <!-- View 1c: Google Photos-style People Circular Avatar Grid -->
                 <ScrollViewer x:Name="PeopleOverviewPanel" Grid.Row="2" Visibility="Collapsed"
                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              PreviewMouseWheel="CardGridScrollViewer_PreviewMouseWheel"
                               Padding="4,10,8,16">
                     <WrapPanel x:Name="PeopleCardsWrap" Orientation="Horizontal" />
                 </ScrollViewer>
@@ -996,6 +1087,7 @@
                 <!-- View 1d: Google Photos-style Places Square Tile Grid (matching Ảnh 2) -->
                 <ScrollViewer x:Name="PlacesOverviewPanel" Grid.Row="2" Visibility="Collapsed"
                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              PreviewMouseWheel="CardGridScrollViewer_PreviewMouseWheel"
                               Padding="0,8,4,16">
                     <WrapPanel x:Name="PlacesCardsWrap" Orientation="Horizontal" />
                 </ScrollViewer>
@@ -1036,6 +1128,7 @@
                              ScrollViewer.VerticalScrollBarVisibility="Hidden"
                              ScrollViewer.CanContentScroll="True"
                              ScrollViewer.ScrollChanged="TimelineListBox_ScrollChanged"
+                             PreviewMouseWheel="TimelineListBox_PreviewMouseWheel"
                              VirtualizingPanel.IsVirtualizing="True"
                              VirtualizingPanel.VirtualizationMode="Recycling"
                              VirtualizingPanel.CacheLengthUnit="Page"
@@ -1193,13 +1286,14 @@
                                                                            RenderOptions.BitmapScalingMode="LowQuality" />
                                                                 </Border>
 
-                                                                <!-- Favorite Star (Bottom-Left) -->
+                                                                <!-- Favorite badge -->
                                                                 <Border HorizontalAlignment="Left" VerticalAlignment="Bottom"
-                                                                        Margin="7,0,0,7" Padding="5,1" CornerRadius="10"
-                                                                        Background="#66000000"
+                                                                        Margin="7,0,0,7" Width="26" Height="26" CornerRadius="13"
+                                                                        Background="#F5FFFFFF"
                                                                         Visibility="{Binding FavoriteBadgeVisibility}"
                                                                         IsHitTestVisible="False">
-                                                                    <TextBlock Text="★" Foreground="#FFD54F" FontSize="13" />
+                                                                    <ui:SymbolIcon Symbol="Heart16" Filled="True" Foreground="#E11D48" FontSize="16"
+                                                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                                 </Border>
                                                             </Grid>
                                                         </Border>
@@ -1998,121 +2092,265 @@
                             </Grid.ColumnDefinitions>
 
                             <!-- Card 1: Drive Info -->
-                            <Border Grid.Column="0" Padding="18,16" CornerRadius="12"
+                            <Border Grid.Column="0" Padding="20,18" CornerRadius="14"
                                     Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                     BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                                 <StackPanel>
-                                    <TextBlock x:Name="StorageCardOverviewTitle" Text="Thông tin ổ đĩa"
-                                               FontSize="14.5" FontWeight="SemiBold" Margin="0,0,0,12" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,16">
+                                        <ui:SymbolIcon Symbol="HardDrive20" FontSize="19" Foreground="#3B82F6" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageCardOverviewTitle" Text="Thông tin ổ đĩa"
+                                                   FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </StackPanel>
 
-                                    <TextBlock x:Name="StorageLblVaultRoot" Text="Vị trí lưu:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValVaultRoot" Text="" FontSize="13.5" FontWeight="Medium"
-                                               TextTrimming="CharacterEllipsis" Margin="0,2,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Folder20" FontSize="14" Foreground="#64748B" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblVaultRoot" Text="Vị trí lưu:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="StorageValVaultRoot" Text="" FontSize="14" FontWeight="SemiBold"
+                                               TextTrimming="CharacterEllipsis" Margin="21,3,0,12" />
 
-                                    <TextBlock x:Name="StorageLblDriveType" Text="Ổ đĩa:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValDriveType" Text="" FontSize="13.5" FontWeight="Medium"
-                                               TextWrapping="Wrap" Margin="0,2,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="HardDrive16" FontSize="14" Foreground="#64748B" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblDriveType" Text="Ổ đĩa:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="StorageValDriveType" Text="" FontSize="14" FontWeight="SemiBold"
+                                               TextWrapping="Wrap" Margin="21,3,0,12" />
 
-                                    <TextBlock x:Name="StorageLblDriveCapacity" Text="Đã sử dụng:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValDriveCapacity" Text="" FontSize="13.5" FontWeight="Medium"
-                                               TextWrapping="Wrap" Margin="0,2,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="DataHistogram20" FontSize="14" Foreground="#3B82F6" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblDriveCapacity" Text="Đã sử dụng:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="StorageValDriveCapacity" Text="" FontSize="14" FontWeight="SemiBold"
+                                               TextWrapping="Wrap" Margin="21,3,0,7" />
+                                    <!-- Drive Usage Progress Track -->
+                                    <Grid Height="7" Margin="21,0,6,14">
+                                        <Border x:Name="StorageDriveUsedTrack" CornerRadius="3.5" Background="#E2E8F0" />
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition x:Name="StorageDriveUsedBarCol" Width="26*" />
+                                                <ColumnDefinition x:Name="StorageDriveFreeBarCol" Width="74*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Border x:Name="StorageDriveUsedBarFill" Grid.Column="0" CornerRadius="3.5" Background="#3B82F6" />
+                                        </Grid>
+                                    </Grid>
 
-                                    <TextBlock x:Name="StorageLblHealth" Text="Tình trạng:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValHealth" Text="Bình thường" FontSize="13.5" FontWeight="Medium"
-                                               Margin="0,2,0,0" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon x:Name="StorageHealthIcon" Symbol="ShieldCheckmark20" FontSize="14" Foreground="#10B981" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblHealth" Text="Tình trạng:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <Border x:Name="StorageValHealthBadge" HorizontalAlignment="Left" Margin="21,5,0,0"
+                                            Padding="10,4" CornerRadius="8" Background="#DCFCE7">
+                                        <TextBlock x:Name="StorageValHealth" Text="✓ Bình thường" FontSize="12.5" FontWeight="SemiBold"
+                                                   Foreground="#15803D" />
+                                    </Border>
                                 </StackPanel>
                             </Border>
 
                             <!-- Card 2: Usage Breakdown by Type -->
-                            <Border Grid.Column="2" Padding="18,16" CornerRadius="12"
+                            <Border Grid.Column="2" Padding="20,18" CornerRadius="14"
                                     Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                     BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                                 <StackPanel>
-                                    <TextBlock x:Name="StorageCardFoldersTitle" Text="Chi tiết dung lượng"
-                                               FontSize="14.5" FontWeight="SemiBold" Margin="0,0,0,12" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,14">
+                                        <ui:SymbolIcon Symbol="DataBarVertical20" FontSize="19" Foreground="#3B82F6" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageCardFoldersTitle" Text="Chi tiết dung lượng"
+                                                   FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </StackPanel>
 
-                                    <TextBlock x:Name="StorageLblVideoSize" Text="Video:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValVideoSize" Text="" FontSize="13.5" FontWeight="Medium"
-                                               Margin="0,2,0,10" />
+                                    <!-- Mini Segmented Bar with Percentage Labels -->
+                                    <Grid x:Name="StorageMiniBarGrid" Height="22" Margin="0,0,0,14">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition x:Name="StorageMiniVideoCol" Width="16*" />
+                                            <ColumnDefinition x:Name="StorageMiniPhotoCol" Width="5*" />
+                                            <ColumnDefinition x:Name="StorageMiniLiveCol" Width="6*" />
+                                            <ColumnDefinition x:Name="StorageMiniAppCol" Width="2*" />
+                                            <ColumnDefinition x:Name="StorageMiniOtherCol" Width="0" />
+                                            <ColumnDefinition x:Name="StorageMiniFreeCol" Width="71*" />
+                                        </Grid.ColumnDefinitions>
 
-                                    <TextBlock x:Name="StorageLblPhotoSize" Text="Ảnh:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValPhotoSize" Text="" FontSize="13.5" FontWeight="Medium"
-                                               Margin="0,2,0,10" />
+                                        <Border x:Name="StorageMiniVideoSeg" Grid.Column="0" Background="#3B82F6" CornerRadius="5,2,2,5" Margin="0,0,2,0">
+                                            <TextBlock x:Name="StorageMiniVideoPct" Text="" Foreground="#FFFFFF" FontSize="10" FontWeight="SemiBold"
+                                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <Border x:Name="StorageMiniPhotoSeg" Grid.Column="1" Background="#10B981" CornerRadius="2" Margin="0,0,2,0">
+                                            <TextBlock x:Name="StorageMiniPhotoPct" Text="" Foreground="#FFFFFF" FontSize="10" FontWeight="SemiBold"
+                                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <Border x:Name="StorageMiniLiveSeg" Grid.Column="2" Background="#A855F7" CornerRadius="2" Margin="0,0,2,0">
+                                            <TextBlock x:Name="StorageMiniLivePct" Text="" Foreground="#FFFFFF" FontSize="10" FontWeight="SemiBold"
+                                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <Border x:Name="StorageMiniAppSeg" Grid.Column="3" Background="#F59E0B" CornerRadius="2" Margin="0,0,2,0">
+                                            <TextBlock x:Name="StorageMiniAppPct" Text="" Foreground="#FFFFFF" FontSize="10" FontWeight="SemiBold"
+                                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <Border x:Name="StorageMiniOtherSeg" Grid.Column="4" Background="#94A3B8" CornerRadius="2" Margin="0,0,2,0" Visibility="Collapsed">
+                                            <TextBlock x:Name="StorageMiniOtherPct" Text="" Foreground="#FFFFFF" FontSize="10" FontWeight="SemiBold"
+                                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <Border x:Name="StorageMiniFreeSeg" Grid.Column="5" Background="#E5E7EB" CornerRadius="2,5,5,2">
+                                            <TextBlock x:Name="StorageMiniFreePct" Text="" Foreground="#475569" FontSize="10" FontWeight="SemiBold"
+                                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
 
-                                    <TextBlock x:Name="StorageLblLiveSize" Text="Ảnh động (Live):" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValLiveSize" Text="" FontSize="13.5" FontWeight="Medium"
-                                               Margin="0,2,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Video20" FontSize="14" Foreground="#3B82F6" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblVideoSize" Text="Video:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="StorageValVideoSize" Text="" FontSize="14" FontWeight="SemiBold"
+                                               Margin="21,3,0,12" />
 
-                                    <TextBlock x:Name="StorageLblAppSize" Text="Ứng dụng &amp; hệ thống:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValAppSize" Text="" FontSize="13.5" FontWeight="Medium"
-                                               Margin="0,2,0,0" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Image20" FontSize="14" Foreground="#10B981" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblPhotoSize" Text="Ảnh:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="StorageValPhotoSize" Text="" FontSize="14" FontWeight="SemiBold"
+                                               Margin="21,3,0,12" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Sparkle20" FontSize="14" Foreground="#A855F7" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblLiveSize" Text="Ảnh động (Live):" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="StorageValLiveSize" Text="" FontSize="14" FontWeight="SemiBold"
+                                               Margin="21,3,0,12" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Settings20" FontSize="14" Foreground="#D97706" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblAppSize" Text="Ứng dụng &amp; hệ thống:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="StorageValAppSize" Text="" FontSize="14" FontWeight="SemiBold"
+                                               Margin="21,3,0,0" />
                                 </StackPanel>
                             </Border>
 
                             <!-- Card 3: Library Summary -->
-                            <Border Grid.Column="4" Padding="18,16" CornerRadius="12"
+                            <Border Grid.Column="4" Padding="20,18" CornerRadius="14"
                                     Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                     BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                                 <StackPanel>
-                                    <TextBlock x:Name="StorageCardStatsTitle" Text="Thư viện"
-                                               FontSize="14.5" FontWeight="SemiBold" Margin="0,0,0,12" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,16">
+                                        <ui:SymbolIcon Symbol="ImageMultiple20" FontSize="19" Foreground="#8B5CF6" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageCardStatsTitle" Text="Thư viện"
+                                                   FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </StackPanel>
 
-                                    <TextBlock x:Name="StorageLblTotalMedia" Text="Tổng số mục:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValTotalMedia" Text="" FontSize="13.5" FontWeight="Medium"
-                                               TextWrapping="Wrap" Margin="0,2,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Library20" FontSize="14" Foreground="#3B82F6" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblTotalMedia" Text="Tổng số mục:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="StorageValTotalMedia" Text="" FontSize="14.5" FontWeight="Bold"
+                                               TextWrapping="Wrap" Margin="21,3,0,7" />
 
-                                    <TextBlock x:Name="StorageLblAlbums" Text="Album:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValAlbums" Text="0" FontSize="13.5" FontWeight="Medium"
-                                               Margin="0,2,0,10" />
+                                    <!-- Breakdown Pill Badges (Photos / Videos / Live) -->
+                                    <WrapPanel Orientation="Horizontal" Margin="21,0,0,12">
+                                        <Border x:Name="StoragePillPhotos" Padding="8,3" CornerRadius="7" Margin="0,0,6,4" Background="#DCFCE7">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="Image16" FontSize="12" Foreground="#15803D" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                <TextBlock x:Name="StoragePillPhotosText" Text="0 ảnh" FontSize="11.5" FontWeight="SemiBold" Foreground="#15803D" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border x:Name="StoragePillVideos" Padding="8,3" CornerRadius="7" Margin="0,0,6,4" Background="#DBEAFE">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="Video16" FontSize="12" Foreground="#1D4ED8" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                <TextBlock x:Name="StoragePillVideosText" Text="0 video" FontSize="11.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border x:Name="StoragePillLive" Padding="8,3" CornerRadius="7" Margin="0,0,0,4" Background="#F3E8FF" Visibility="Collapsed">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="Sparkle16" FontSize="12" Foreground="#7E22CE" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                <TextBlock x:Name="StoragePillLiveText" Text="0 Live" FontSize="11.5" FontWeight="SemiBold" Foreground="#7E22CE" />
+                                            </StackPanel>
+                                        </Border>
+                                    </WrapPanel>
 
-                                    <TextBlock x:Name="StorageLblDuplicates" Text="Ảnh trùng chờ duyệt:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValDuplicates" Text="Không có" FontSize="13.5" FontWeight="Medium"
-                                               Margin="0,2,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Folder20" FontSize="14" Foreground="#F59E0B" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblAlbums" Text="Album:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="StorageValAlbums" Text="0" FontSize="14" FontWeight="SemiBold"
+                                               Margin="21,3,0,12" />
 
-                                    <TextBlock x:Name="StorageLblTrash" Text="Thùng rác:" FontSize="12" Opacity="0.62" />
-                                    <TextBlock x:Name="StorageValTrash" Text="Trống" FontSize="13.5" FontWeight="Medium"
-                                               Margin="0,2,0,0" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="People20" FontSize="14" Foreground="#F97316" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblDuplicates" Text="Ảnh trùng chờ duyệt:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <Border x:Name="StorageValDuplicatesBadge" HorizontalAlignment="Left" Margin="21,4,0,12"
+                                            Padding="9,3" CornerRadius="7" Background="#FEF3C7">
+                                        <TextBlock x:Name="StorageValDuplicates" Text="Không có" FontSize="12.5" FontWeight="SemiBold"
+                                                   Foreground="#B45309" />
+                                    </Border>
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Delete20" FontSize="14" Foreground="#64748B" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="StorageLblTrash" Text="Thùng rác:" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <Border x:Name="StorageValTrashBadge" HorizontalAlignment="Left" Margin="21,4,0,0"
+                                            Padding="9,3" CornerRadius="7" Background="#F1F5F9">
+                                        <TextBlock x:Name="StorageValTrash" Text="Trống" FontSize="12.5" FontWeight="SemiBold"
+                                                   Foreground="#475569" />
+                                    </Border>
                                 </StackPanel>
                             </Border>
                         </Grid>
 
                         <!-- Bottom Card: Compact Plain-Language Utilities -->
-                        <Border Padding="18,16" CornerRadius="12"
+                        <Border Padding="20,18" CornerRadius="14"
                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                             <StackPanel>
                                 <TextBlock x:Name="StorageCardToolsTitle" Text="Tiện ích"
-                                           FontSize="14.5" FontWeight="SemiBold" Margin="0,0,0,12" />
+                                           FontSize="15.5" FontWeight="SemiBold" Margin="0,0,0,14" />
 
                                 <WrapPanel Orientation="Horizontal">
                                     <ui:Button x:Name="BtnFullVaultBackup" Content="Sao lưu"
-                                               Icon="{ui:SymbolIcon FolderSync20}" Appearance="Primary"
-                                               Padding="14,7" CornerRadius="8" Margin="0,0,10,6"
+                                               Icon="{ui:SymbolIcon Save20}" Appearance="Primary"
+                                               FontSize="13" FontWeight="SemiBold"
+                                               Padding="16,9" CornerRadius="10" Margin="0,0,10,6"
                                                ToolTip="Sao lưu ảnh, video và dữ liệu (toàn bộ hoặc theo thời gian) sang ổ đĩa khác"
                                                Click="OnFullVaultBackupClick" />
 
-                                    <ui:Button x:Name="BtnRestoreFromZip" Content="Khôi phục từ .zip"
+                                    <ui:Button x:Name="BtnRestoreFromZip" Content="Khôi phục sao lưu"
                                                Icon="{ui:SymbolIcon ArrowSync20}"
-                                               Padding="13,7" CornerRadius="8" Margin="0,0,10,6"
-                                               ToolTip="Khôi phục &amp; gộp thông minh từ một hoặc nhiều tệp sao lưu .zip"
+                                               FontSize="13" FontWeight="SemiBold"
+                                               Padding="15,9" CornerRadius="10" Margin="0,0,10,6"
+                                               Background="#F0FDFA" BorderBrush="#99F6E4" Foreground="#0F766E"
+                                               MouseOverBackground="#CCFBF1" MouseOverBorderBrush="#5EEAD4"
+                                               ToolTip="Khôi phục &amp; gộp thông minh từ thư mục sao lưu đồng bộ hoặc một/nhiều tệp .zip"
                                                Click="OnRestoreFromZipClick" />
 
-                                    <ui:Button x:Name="BtnStorageOpenDuplicates" Content="Xem ảnh trùng (0)"
-                                               Icon="{ui:SymbolIcon Copy16}"
-                                               Padding="13,7" CornerRadius="8" Margin="0,0,10,6"
+                                    <ui:Button x:Name="BtnStorageOpenDuplicates"
+                                               Padding="15,8" CornerRadius="10" Margin="0,0,10,6"
+                                               Background="#FFF7ED" BorderBrush="#FED7AA" Foreground="#9A3412"
+                                               MouseOverBackground="#FFEDD5" MouseOverBorderBrush="#FDBA74"
                                                ToolTip="Mở danh sách ảnh trùng để lọc và giải phóng dung lượng"
-                                               Click="OnStorageOpenDuplicatesClick" />
+                                               Click="OnStorageOpenDuplicatesClick">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ui:SymbolIcon Symbol="ImageMultiple20" FontSize="16" Foreground="#C2410C" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="TxtBtnStorageDuplicates" Text="Xem ảnh trùng" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                            <Border x:Name="BadgeBtnStorageDuplicates" Margin="9,0,0,0" Padding="8,2" CornerRadius="9"
+                                                    Background="#FFEDD5" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtBtnStorageDuplicatesCount" Text="0 tệp" FontSize="11.5" FontWeight="SemiBold" Foreground="#9A3412" />
+                                            </Border>
+                                        </StackPanel>
+                                    </ui:Button>
 
                                     <ui:Button x:Name="BtnIntegrityCheck" Content="Kiểm tra toàn vẹn"
                                                Icon="{ui:SymbolIcon ShieldCheckmark20}"
-                                               Padding="13,7" CornerRadius="8" Margin="0,0,10,6"
+                                               FontSize="13" FontWeight="SemiBold"
+                                               Padding="15,9" CornerRadius="10" Margin="0,0,10,6"
+                                               Background="#F0FDF4" BorderBrush="#BBF7D0" Foreground="#15803D"
+                                               MouseOverBackground="#DCFCE7" MouseOverBorderBrush="#86EFAC"
                                                ToolTip="Đối chiếu toàn bộ tệp gốc trên ổ cứng với mã SHA-256 để phát hiện tệp thiếu hoặc hỏng (bit-rot)"
                                                Click="OnIntegrityCheckClick" />
 
                                     <ui:Button x:Name="BtnVacuumDatabase" Content="Tối ưu dữ liệu"
                                                Icon="{ui:SymbolIcon Sparkle20}"
-                                               Padding="13,7" CornerRadius="8" Margin="0,0,0,6"
-                                               ToolTip="Dọn gọn dữ liệu hệ thống để tiết kiệm dung lượng và mở nhanh hơn"
+                                               FontSize="13" FontWeight="SemiBold"
+                                               Padding="15,9" CornerRadius="10" Margin="0,0,0,6"
+                                               Background="#F5F3FF" BorderBrush="#DDD6FE" Foreground="#6D28D9"
+                                               MouseOverBackground="#EDE9FE" MouseOverBorderBrush="#C4B5FD"
+                                               ToolTip="Tối ưu cơ sở dữ liệu và chỉ giữ 2 bản sao trước cập nhật mới nhất"
                                                Click="OnVacuumDatabaseClick" />
                                 </WrapPanel>
                             </StackPanel>
@@ -2120,9 +2358,10 @@
                     </StackPanel>
                 </ScrollViewer>
 
-                <!-- View 5: Modern Import Queue Control Center (KPIs + Target Selector + Dashed Dropzone + RAR/ZIP Validation) -->
+                <!-- View 5: Modern Import Queue Control Center (KPIs + Target Selector + History Tab + Dashed Dropzone) -->
                 <Grid x:Name="QueuePanel" Grid.Row="2" Visibility="Collapsed">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
@@ -2131,73 +2370,132 @@
 
                     <!-- Row 0: 4 KPI Summary Cards -->
                     <UniformGrid Grid.Row="0" Columns="4" Margin="0,0,0,12">
-                        <Border Padding="14,11" CornerRadius="10" Margin="0,0,10,0"
+                        <Border Padding="16,13" CornerRadius="12" Margin="0,0,10,0"
                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
-                            <StackPanel>
-                                <TextBlock Text="Đang chạy / Chờ" FontSize="11.5" Opacity="0.65" />
-                                <TextBlock x:Name="QueueStatActiveText" Text="0 đợt" FontSize="20" FontWeight="Bold"
-                                           Foreground="#1A73E8" Margin="0,3,0,2" />
-                                <TextBlock Text="Xử lý tuần tự 1 luồng (bảo vệ HDD)" FontSize="11" Opacity="0.58" TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                    <TextBlock Text="Đang chạy / Chờ" FontSize="11.5" Opacity="0.65" />
+                                    <TextBlock x:Name="QueueStatActiveText" Text="0 đợt" FontSize="20" FontWeight="Bold"
+                                               Foreground="#1A73E8" Margin="0,3,0,3" />
+                                    <TextBlock Text="Xử lý tuần tự 1 luồng (bảo vệ HDD)" FontSize="11" Opacity="0.58" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <Border x:Name="QueueKpiIconActive" Grid.Column="1" Width="38" Height="38" CornerRadius="10"
+                                        Background="#EFF6FF" VerticalAlignment="Top">
+                                    <ui:SymbolIcon Symbol="HourglassHalf20" FontSize="18" Foreground="#2563EB"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                            </Grid>
                         </Border>
 
-                        <Border Padding="14,11" CornerRadius="10" Margin="0,0,10,0"
+                        <Border Padding="16,13" CornerRadius="12" Margin="0,0,10,0"
                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
-                            <StackPanel>
-                                <TextBlock Text="Tốc độ &amp; Ước tính" FontSize="11.5" Opacity="0.65" />
-                                <TextBlock x:Name="QueueStatSpeedText" Text="Sẵn sàng" FontSize="20" FontWeight="Bold"
-                                           Margin="0,3,0,2" />
-                                <TextBlock x:Name="QueueStatEtaText" Text="Chưa có tác vụ đang chạy" FontSize="11" Opacity="0.58" TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                    <TextBlock Text="Tốc độ &amp; Ước tính" FontSize="11.5" Opacity="0.65" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,3,0,3">
+                                        <Ellipse x:Name="QueueStatSpeedDot" Width="8" Height="8" Fill="#22C55E"
+                                                 VerticalAlignment="Center" Margin="0,1,7,0" />
+                                        <TextBlock x:Name="QueueStatSpeedText" Text="Sẵn sàng" FontSize="20" FontWeight="Bold"
+                                                   Foreground="#16A34A" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="QueueStatEtaText" Text="Chưa có tác vụ đang chạy" FontSize="11" Opacity="0.58" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <Border x:Name="QueueKpiIconSpeed" Grid.Column="1" Width="38" Height="38" CornerRadius="10"
+                                        Background="#F0FDF4" VerticalAlignment="Top">
+                                    <ui:SymbolIcon Symbol="Timer20" FontSize="18" Foreground="#16A34A"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                            </Grid>
                         </Border>
 
-                        <Border Padding="14,11" CornerRadius="10" Margin="0,0,10,0"
+                        <Border Padding="16,13" CornerRadius="12" Margin="0,0,10,0"
                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
-                            <StackPanel>
-                                <TextBlock Text="Đã nhập (phiên này)" FontSize="11.5" Opacity="0.65" />
-                                <TextBlock x:Name="QueueStatImportedText" Text="+0 mục" FontSize="20" FontWeight="Bold"
-                                           Foreground="#059669" Margin="0,3,0,2" />
-                                <TextBlock Text="Đã xác minh SHA-256 &amp; khóa Read-Only" FontSize="11" Opacity="0.58" TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                    <TextBlock Text="Đã nhập (phiên này)" FontSize="11.5" Opacity="0.65" />
+                                    <TextBlock x:Name="QueueStatImportedText" Text="+0 mục" FontSize="20" FontWeight="Bold"
+                                               Foreground="#0D9488" Margin="0,3,0,3" />
+                                    <TextBlock Text="Đã xác minh SHA-256 &amp; khóa Read-Only" FontSize="11" Opacity="0.58" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <Border x:Name="QueueKpiIconImported" Grid.Column="1" Width="38" Height="38" CornerRadius="10"
+                                        Background="#F0FDFA" VerticalAlignment="Top">
+                                    <ui:SymbolIcon Symbol="ArrowDownload20" FontSize="18" Foreground="#0D9488"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                            </Grid>
                         </Border>
 
-                        <Border Padding="14,11" CornerRadius="10"
+                        <Border Padding="16,13" CornerRadius="12"
                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
-                            <StackPanel>
-                                <TextBlock Text="Trùng lặp &amp; Kiểm duyệt" FontSize="11.5" Opacity="0.65" />
-                                <TextBlock x:Name="QueueStatReviewText" Text="0 trùng • 0 loại" FontSize="20" FontWeight="Bold"
-                                           Foreground="#D97706" Margin="0,3,0,2" />
-                                <TextBlock Text="Không tự xóa tệp trùng lặp hay tệp gốc" FontSize="11" Opacity="0.58" TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                    <TextBlock Text="Trùng lặp &amp; Kiểm duyệt" FontSize="11.5" Opacity="0.65" />
+                                    <TextBlock x:Name="QueueStatReviewText" Text="0 trùng • 0 loại" FontSize="20" FontWeight="Bold"
+                                               Foreground="#D97706" Margin="0,3,0,3" />
+                                    <TextBlock Text="Không tự xóa tệp trùng lặp hay tệp gốc" FontSize="11" Opacity="0.58" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <Border x:Name="QueueKpiIconReview" Grid.Column="1" Width="38" Height="38" CornerRadius="10"
+                                        Background="#FFFBEB" VerticalAlignment="Top">
+                                    <ui:SymbolIcon Symbol="People20" FontSize="18" Foreground="#D97706"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                            </Grid>
                         </Border>
                     </UniformGrid>
 
                     <!-- Row 1: Target Destination + Quick Add + Queue Controls -->
-                    <Border Grid.Row="1" Padding="14,10" CornerRadius="10" Margin="0,0,0,10"
+                    <Border Grid.Row="1" Padding="14,10" CornerRadius="12" Margin="0,0,0,10"
                             Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                             BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                         <DockPanel>
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                                 <ui:Button x:Name="BtnQueueAddFiles" Content="Tệp" Icon="{ui:SymbolIcon ImageAdd20}"
-                                           Padding="10,6" CornerRadius="7" Margin="0,0,6,0"
+                                           Padding="11,6" CornerRadius="8" Margin="0,0,6,0" FontWeight="Medium"
+                                           Background="#EFF6FF" BorderBrush="#BFDBFE" Foreground="#1D4ED8"
+                                           MouseOverBackground="#DBEAFE" MouseOverBorderBrush="#93C5FD"
                                            ToolTip="Chọn ảnh hoặc video lẻ để xếp vào hàng đợi" Click="OnQueueAddFilesClick" />
                                 <ui:Button x:Name="BtnQueueAddFolder" Content="Thư mục" Icon="{ui:SymbolIcon FolderOpen20}"
-                                           Padding="10,6" CornerRadius="7" Margin="0,0,6,0"
+                                           Padding="11,6" CornerRadius="8" Margin="0,0,6,0" FontWeight="Medium"
+                                           Background="#FEFCE8" BorderBrush="#FDE047" Foreground="#A16207"
+                                           MouseOverBackground="#FEF9C3" MouseOverBorderBrush="#FACC15"
                                            ToolTip="Chọn thư mục chứa ảnh/video/ZIP/RAR" Click="OnQueueAddFolderClick" />
                                 <ui:Button x:Name="BtnQueueAddArchive" Content="ZIP / RAR" Icon="{ui:SymbolIcon FolderZip24}"
-                                           Padding="10,6" CornerRadius="7" Margin="0,0,6,0"
+                                           Padding="11,6" CornerRadius="8" Margin="0,0,6,0" FontWeight="Medium"
+                                           Background="#FAF5FF" BorderBrush="#E9D5FF" Foreground="#7E22CE"
+                                           MouseOverBackground="#F3E8FF" MouseOverBorderBrush="#D8B4FE"
                                            ToolTip="Chọn tệp nén .zip (Google Takeout) hoặc .rar" Click="OnQueueAddArchiveClick" />
                                 <ui:Button x:Name="BtnQueueDriveScan" Content="Quét ổ đĩa" Icon="{ui:SymbolIcon HardDrive20}"
-                                           Padding="10,6" CornerRadius="7" Margin="0,0,10,0"
+                                           Padding="11,6" CornerRadius="8" Margin="0,0,10,0" FontWeight="Medium"
+                                           Background="#F0F9FF" BorderBrush="#BAE6FD" Foreground="#0369A1"
+                                           MouseOverBackground="#E0F2FE" MouseOverBorderBrush="#7DD3FC"
                                            ToolTip="Quét xem trước ảnh &amp; video sẵn có trên ổ cứng (Copy hoặc Move cùng ổ)" Click="OnOpenDriveScannerClick" />
                                 <Border Width="1" Height="22" Background="{DynamicResource ControlElevationBorderBrush}" Margin="0,0,10,0" />
-                                <ui:Button x:Name="BtnQueuePauseResume" Content="Tạm dừng" Padding="11,6" CornerRadius="7"
-                                           Margin="0,0,6,0" Click="OnQueuePauseResumeClick" />
-                                <ui:Button x:Name="BtnQueueClearDone" Content="Xóa đã xong" Padding="11,6" CornerRadius="7"
+                                <ui:Button x:Name="BtnQueuePauseResume" Content="Tạm dừng" Padding="11,6" CornerRadius="8"
+                                           Margin="0,0,6,0" FontWeight="Medium" Click="OnQueuePauseResumeClick" />
+                                <ui:Button x:Name="BtnQueueClearDone" Content="Xóa đã xong" Padding="11,6" CornerRadius="8"
+                                           FontWeight="Medium"
+                                           Background="#F0FDF4" BorderBrush="#BBF7D0" Foreground="#15803D"
+                                           MouseOverBackground="#DCFCE7" MouseOverBorderBrush="#86EFAC"
                                            Click="OnQueueClearDoneClick" />
                             </StackPanel>
 
@@ -2210,8 +2508,51 @@
                         </DockPanel>
                     </Border>
 
-                    <!-- Row 2: Validation Feedback Banner (hiển thị ngay khi lọc bỏ file sai định dạng/rác) -->
-                    <Border x:Name="QueueValidationBanner" Grid.Row="2" Visibility="Collapsed"
+                    <!-- Row 2: Queue Sub-Tabs (Hàng đợi hiện tại | Lịch sử nhập) -->
+                    <DockPanel Grid.Row="2" Margin="0,0,0,10">
+                        <StackPanel x:Name="QueueHistoryHeaderActions" DockPanel.Dock="Right" Orientation="Horizontal"
+                                    VerticalAlignment="Center" Visibility="Collapsed">
+                            <ui:Button x:Name="BtnQueueHistoryRefresh" Content="Làm mới" Icon="{ui:SymbolIcon ArrowClockwise16}"
+                                       Padding="10,5" CornerRadius="8" Margin="0,0,6,0" FontSize="12"
+                                       Click="OnQueueHistoryRefreshClick" />
+                            <ui:Button x:Name="BtnQueueHistoryClear" Content="Xóa lịch sử" Icon="{ui:SymbolIcon Delete20}"
+                                       Padding="10,5" CornerRadius="8" FontSize="12"
+                                       Click="OnQueueHistoryClearClick" />
+                        </StackPanel>
+
+                        <Border x:Name="QueueTabTrack" HorizontalAlignment="Left" Padding="3" CornerRadius="10"
+                                Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                                BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                            <StackPanel Orientation="Horizontal">
+                                <ui:Button x:Name="BtnQueueTabCurrent" Padding="13,6" CornerRadius="7" BorderThickness="1"
+                                           Cursor="Hand" Click="OnQueueTabCurrentClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="ArrowSyncCircle20" FontSize="14.5" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtQueueTabCurrent" Text="Hàng đợi hiện tại" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <Border x:Name="QueueTabCurrentBadge" Margin="7,0,0,0" Padding="6,1" CornerRadius="8"
+                                                Background="#DBEAFE" VerticalAlignment="Center">
+                                            <TextBlock x:Name="QueueTabCurrentBadgeText" Text="0" FontSize="11" FontWeight="Bold" Foreground="#1D4ED8" />
+                                        </Border>
+                                    </StackPanel>
+                                </ui:Button>
+
+                                <ui:Button x:Name="BtnQueueTabHistory" Padding="13,6" CornerRadius="7" BorderThickness="1"
+                                           Margin="3,0,0,0" Cursor="Hand" Click="OnQueueTabHistoryClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="History20" FontSize="14.5" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtQueueTabHistory" Text="Lịch sử nhập" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <Border x:Name="QueueTabHistoryBadge" Margin="7,0,0,0" Padding="6,1" CornerRadius="8"
+                                                Background="#F1F5F9" VerticalAlignment="Center">
+                                            <TextBlock x:Name="QueueTabHistoryBadgeText" Text="0" FontSize="11" FontWeight="Bold" Foreground="#475569" />
+                                        </Border>
+                                    </StackPanel>
+                                </ui:Button>
+                            </StackPanel>
+                        </Border>
+                    </DockPanel>
+
+                    <!-- Row 3: Validation Feedback Banner (hiển thị ngay khi lọc bỏ file sai định dạng/rác) -->
+                    <Border x:Name="QueueValidationBanner" Grid.Row="3" Visibility="Collapsed"
                             Padding="13,9" CornerRadius="9" Margin="0,0,0,10"
                             Background="#FFFBEB" BorderBrush="#FCD34D" BorderThickness="1">
                         <DockPanel>
@@ -2228,8 +2569,10 @@
                         </DockPanel>
                     </Border>
 
-                    <!-- Row 3: Queue List OR Interactive Dashed Dropzone -->
-                    <Grid Grid.Row="3">
+                    <!-- Row 4: Current Queue View OR Import History View -->
+                    <Grid Grid.Row="4">
+                        <!-- Tab 1: Current Session Queue -->
+                        <Grid x:Name="QueueCurrentTabHost" Visibility="Visible">
                         <Grid x:Name="QueueListContainer" Visibility="Collapsed">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="*" />
@@ -2254,44 +2597,89 @@
                                 </ListBox.ItemContainerStyle>
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
-                                        <Border Padding="16,13" CornerRadius="10"
+                                        <Border Padding="16,13" CornerRadius="12"
                                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
                                                     <ColumnDefinition Width="*" />
                                                     <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
 
-                                                <StackPanel Grid.Column="0" Margin="0,0,14,0">
+                                                <!-- Left Source Type Icon Badge -->
+                                                <Border Grid.Column="0" Width="40" Height="40" CornerRadius="10"
+                                                        Background="{Binding SourceIconBackground}"
+                                                        Margin="0,0,14,0" VerticalAlignment="Center">
+                                                    <ui:SymbolIcon Symbol="{Binding SourceIconSymbol}" FontSize="20"
+                                                                   Foreground="{Binding SourceIconForeground}"
+                                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                </Border>
+
+                                                <StackPanel Grid.Column="1" Margin="0,0,14,0" VerticalAlignment="Center">
                                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                         <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                                        <Border Margin="10,0,0,0" Padding="8,2" CornerRadius="10"
+                                                        <Border Margin="10,0,0,0" Padding="8,2.5" CornerRadius="10"
                                                                 Background="{Binding BadgeBackground}" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding StatusBadge}" Foreground="{Binding BadgeForeground}"
-                                                                       FontSize="11" FontWeight="SemiBold" />
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="{Binding StatusIconSymbol}" FontSize="12"
+                                                                               Foreground="{Binding BadgeForeground}"
+                                                                               Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding StatusBadge}" Foreground="{Binding BadgeForeground}"
+                                                                           FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                            </StackPanel>
                                                         </Border>
                                                     </StackPanel>
 
                                                     <TextBlock Text="{Binding MetricsLine}" Visibility="{Binding MetricsVisibility}"
                                                                FontSize="12" FontWeight="Medium" Foreground="#1A73E8" Margin="0,5,0,0" />
 
-                                                    <TextBlock Text="{Binding DetailLine}" FontSize="12" Opacity="0.76" Margin="0,3,0,0" TextWrapping="Wrap" />
+                                                    <!-- Colored Report Stat Pills when Task has Report -->
+                                                    <WrapPanel Orientation="Horizontal" Margin="0,7,0,0" Visibility="{Binding ReportPillsVisibility}">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#DCFCE7">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="ArrowDownload16" FontSize="11.5" Foreground="#15803D" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding ReportImportedText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#15803D" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#FEF3C7">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="Warning16" FontSize="11.5" Foreground="#B45309" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding ReportDuplicatesText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#B45309" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#F1F5F9">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="Prohibited16" FontSize="11.5" Foreground="#DC2626" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding ReportRejectedText}" FontSize="11.5" FontWeight="Medium" Foreground="#475569" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,0,2" Background="#F1F5F9">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="DismissCircle16" FontSize="11.5" Foreground="#DC2626" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding ReportFailedText}" FontSize="11.5" FontWeight="Medium" Foreground="#475569" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                    </WrapPanel>
+
+                                                    <TextBlock Text="{Binding DetailLine}" Visibility="{Binding DetailLineVisibility}"
+                                                               FontSize="12" Opacity="0.76" Margin="0,4,0,0" TextWrapping="Wrap" />
 
                                                     <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProgressPercent, Mode=OneWay}"
                                                                  IsIndeterminate="{Binding IsIndeterminate, Mode=OneWay}"
                                                                  Height="6" Margin="0,8,0,0" Visibility="{Binding ProgressVisibility}" />
                                                 </StackPanel>
 
-                                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                                                     <ui:Button Content="Thử lại" Icon="{ui:SymbolIcon ArrowClockwise16}" Appearance="Primary"
-                                                               Padding="11,6" CornerRadius="7" Margin="0,0,6,0"
+                                                               Padding="11,6" CornerRadius="8" Margin="0,0,6,0"
                                                                Visibility="{Binding RetryButtonVisibility}"
                                                                Tag="{Binding TaskId}" Click="OnQueueRetryItemClick" />
-                                                    <ui:Button Content="Báo cáo" Padding="11,6" CornerRadius="7" Margin="0,0,6,0"
+                                                    <ui:Button Content="Báo cáo" Icon="{ui:SymbolIcon DataHistogram20}"
+                                                               Padding="11,6" CornerRadius="8" Margin="0,0,6,0"
                                                                Visibility="{Binding ReportButtonVisibility}"
                                                                Tag="{Binding TaskId}" Click="OnQueueShowReportClick" />
-                                                    <ui:Button Content="Hủy" Appearance="Danger" Padding="11,6" CornerRadius="7"
+                                                    <ui:Button Content="Hủy" Appearance="Danger" Padding="11,6" CornerRadius="8"
                                                                Visibility="{Binding CancelButtonVisibility}"
                                                                Tag="{Binding TaskId}" Click="OnQueueCancelItemClick" />
                                                 </StackPanel>
@@ -2361,127 +2749,467 @@
                                            FontSize="11.5" Opacity="0.56" HorizontalAlignment="Center" TextAlignment="Center" />
                             </StackPanel>
                         </Grid>
+                        </Grid>
+
+                        <!-- Tab 2: Persistent Import History (from SQLite import_jobs) -->
+                        <Grid x:Name="QueueHistoryTabHost" Visibility="Collapsed">
+                            <ListBox x:Name="QueueHistoryListBox" Background="Transparent" BorderThickness="0"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <ListBox.ItemContainerStyle>
+                                    <Style TargetType="ListBoxItem">
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        <Setter Property="Padding" Value="0" />
+                                        <Setter Property="Margin" Value="0,0,0,8" />
+                                        <Setter Property="Focusable" Value="False" />
+                                        <Setter Property="Template">
+                                            <Setter.Value>
+                                                <ControlTemplate TargetType="ListBoxItem">
+                                                    <ContentPresenter />
+                                                </ControlTemplate>
+                                            </Setter.Value>
+                                        </Setter>
+                                    </Style>
+                                </ListBox.ItemContainerStyle>
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Padding="16,13" CornerRadius="12"
+                                                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                                BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+
+                                                <Border Grid.Column="0" Width="40" Height="40" CornerRadius="10"
+                                                        Background="{Binding SourceIconBackground}"
+                                                        Margin="0,0,14,0" VerticalAlignment="Center">
+                                                    <ui:SymbolIcon Symbol="{Binding SourceIconSymbol}" FontSize="20"
+                                                                   Foreground="{Binding SourceIconForeground}"
+                                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                </Border>
+
+                                                <StackPanel Grid.Column="1" Margin="0,0,14,0" VerticalAlignment="Center">
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding Title}" ToolTip="{Binding SourcePathTooltip}"
+                                                                   FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"
+                                                                   MaxWidth="420" TextTrimming="CharacterEllipsis" />
+                                                        <Border Margin="10,0,0,0" Padding="8,2.5" CornerRadius="10"
+                                                                Background="{Binding BadgeBackground}" VerticalAlignment="Center">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="{Binding StatusIconSymbol}" FontSize="12"
+                                                                               Foreground="{Binding BadgeForeground}"
+                                                                               Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding StatusBadge}" Foreground="{Binding BadgeForeground}"
+                                                                           FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                        <TextBlock Text="{Binding TimeSummary}" FontSize="11.5" Opacity="0.58"
+                                                                   Margin="10,0,0,0" VerticalAlignment="Center" />
+                                                    </StackPanel>
+
+                                                    <WrapPanel Orientation="Horizontal" Margin="0,7,0,0">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#EFF6FF">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="DocumentMultiple20" FontSize="11.5" Foreground="#1D4ED8" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding TotalText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#DCFCE7">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="ArrowDownload16" FontSize="11.5" Foreground="#15803D" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding ImportedText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#15803D" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#FEF3C7">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="Warning16" FontSize="11.5" Foreground="#B45309" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding DuplicatesText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#B45309" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,0,2" Background="#F1F5F9">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <ui:SymbolIcon Symbol="DismissCircle16" FontSize="11.5" Foreground="#DC2626" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding FailedText}" FontSize="11.5" FontWeight="Medium" Foreground="#475569" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                    </WrapPanel>
+                                                </StackPanel>
+
+                                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <ui:Button Content="Nhập lại" Icon="{ui:SymbolIcon ArrowClockwise16}"
+                                                               Padding="11,6" CornerRadius="8" Margin="0,0,6,0"
+                                                               Visibility="{Binding ReimportVisibility}"
+                                                               Tag="{Binding}" Click="OnQueueHistoryReimportClick" />
+                                                    <ui:Button Content="Báo cáo" Icon="{ui:SymbolIcon DataHistogram20}"
+                                                               Padding="11,6" CornerRadius="8"
+                                                               Tag="{Binding}" Click="OnQueueHistoryReportClick" />
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+
+                            <Border x:Name="QueueHistoryEmptyState" Visibility="Collapsed" CornerRadius="14" Padding="32"
+                                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <ui:SymbolIcon Symbol="History20" FontSize="36" Opacity="0.4" Margin="0,0,0,10" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="TxtQueueHistoryEmptyTitle" Text="Chưa có lịch sử nhập nào"
+                                               FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="TxtQueueHistoryEmptySub"
+                                               Text="Mọi đợt nhập ảnh, video, thư mục hoặc gói Google Takeout sẽ được lưu lại tại đây để bạn tiện tra cứu."
+                                               FontSize="12.5" Opacity="0.65" Margin="0,6,0,0" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="460" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
                     </Grid>
                 </Grid>
 
                 <!-- View 4: Settings -->
                 <ScrollViewer x:Name="SettingsPanel" Grid.Row="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-                    <StackPanel MaxWidth="680" HorizontalAlignment="Left">
-                        <Border Padding="18" CornerRadius="10"
+                    <StackPanel MaxWidth="980" HorizontalAlignment="Stretch" Margin="0,4,10,20">
+                        <!-- Card 1: Theme, Language & Core Toggles -->
+                        <Border Padding="22,18" CornerRadius="14"
                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                             <StackPanel>
-                                <TextBlock Text="Giao diện &amp; Ngôn ngữ" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,12" />
-                                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                                    <TextBlock Text="Giao diện (Theme):" Width="180" VerticalAlignment="Center" />
-                                    <ComboBox x:Name="ThemeCombo" Width="180" SelectionChanged="ThemeCombo_SelectionChanged">
-                                        <ComboBoxItem Content="Dark" Tag="Dark" />
-                                        <ComboBoxItem Content="Light" Tag="Light" />
-                                    </ComboBox>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,16">
+                                    <ui:SymbolIcon Symbol="Color20" FontSize="19" Foreground="#F59E0B" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="SettingsAppearanceTitle" Text="Giao diện &amp; Ngôn ngữ" FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                                 </StackPanel>
-                                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                                    <TextBlock Text="Ngôn ngữ (Language):" Width="180" VerticalAlignment="Center" />
-                                    <ComboBox x:Name="LanguageCombo" Width="180" SelectionChanged="LanguageCombo_SelectionChanged">
-                                        <ComboBoxItem Content="Tiếng Việt" Tag="vi" />
-                                        <ComboBoxItem Content="English" Tag="en" />
-                                    </ComboBox>
-                                </StackPanel>
-                                <CheckBox x:Name="ProtectReadOnlyCheckBox"
-                                          Checked="ProtectReadOnlyCheckBox_Changed" Unchecked="ProtectReadOnlyCheckBox_Changed" Margin="0,6,0,6">
-                                    <TextBlock Text="Khóa chỉ đọc (Read-Only) cho ảnh/video gốc trong thư mục media/ để chống ghi đè và xóa nhầm"
-                                               TextWrapping="Wrap" />
-                                </CheckBox>
-                                <CheckBox x:Name="AutoTrashCheckBox"
-                                          Checked="AutoTrashCheckBox_Changed" Unchecked="AutoTrashCheckBox_Changed" Margin="0,2,0,6">
-                                    <TextBlock Text="Nhắc nhẹ trên thanh trạng thái khi có tệp trong Thùng rác quá 30 ngày (tuyệt đối không tự xóa vĩnh viễn)"
-                                               TextWrapping="Wrap" />
-                                </CheckBox>
-                                <CheckBox x:Name="AutoScanAiCheckBox"
-                                          Checked="AutoScanAiCheckBox_Changed" Unchecked="AutoScanAiCheckBox_Changed" Margin="0,2,0,0">
-                                    <TextBlock Text="Chủ động tự quét AI Local (People &amp; Pets) cho ảnh/video mới sau khi nhập xong (tự tạm nhường ổ HDD khi có đợt import mới)"
-                                               TextWrapping="Wrap" />
-                                </CheckBox>
+
+                                <!-- Segmented Controls Row: Theme (Sáng/Tối) & Language (Tiếng Việt/English) -->
+                                <Grid Margin="0,0,0,18">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="24" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <DockPanel Grid.Column="0">
+                                        <TextBlock x:Name="SettingsLblTheme" Text="Giao diện" FontSize="13.5" VerticalAlignment="Center" Margin="0,0,16,0" />
+                                        <Border x:Name="ThemeSegmentedTrack" HorizontalAlignment="Right" Padding="3" CornerRadius="9"
+                                                Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                                                BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                            <UniformGrid Columns="2" MinWidth="210">
+                                                <ui:Button x:Name="BtnThemeLight" Padding="12,6" CornerRadius="7" BorderThickness="1"
+                                                           HorizontalAlignment="Stretch" Cursor="Hand" Click="OnThemeLightClick">
+                                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                        <ui:SymbolIcon Symbol="WeatherSunny20" FontSize="15" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                                        <TextBlock x:Name="TxtThemeLight" Text="Sáng" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </ui:Button>
+                                                <ui:Button x:Name="BtnThemeDark" Padding="12,6" CornerRadius="7" BorderThickness="1"
+                                                           HorizontalAlignment="Stretch" Cursor="Hand" Click="OnThemeDarkClick">
+                                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                        <ui:SymbolIcon Symbol="WeatherMoon20" FontSize="15" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                                        <TextBlock x:Name="TxtThemeDark" Text="Tối" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </ui:Button>
+                                            </UniformGrid>
+                                        </Border>
+                                    </DockPanel>
+
+                                    <DockPanel Grid.Column="2">
+                                        <TextBlock x:Name="SettingsLblLanguage" Text="Ngôn ngữ" FontSize="13.5" VerticalAlignment="Center" Margin="0,0,16,0" />
+                                        <Border x:Name="LanguageSegmentedTrack" HorizontalAlignment="Right" Padding="3" CornerRadius="9"
+                                                Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                                                BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                            <UniformGrid Columns="2" MinWidth="230">
+                                                <ui:Button x:Name="BtnLangVi" Padding="12,6" CornerRadius="7" BorderThickness="1"
+                                                           HorizontalAlignment="Stretch" Cursor="Hand" Click="OnLangViClick">
+                                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                        <Border Width="18" Height="12" CornerRadius="2" Background="#DA251D" Margin="0,0,6,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="★" FontSize="8" Foreground="#FFFF00" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-1,0,0" />
+                                                        </Border>
+                                                        <TextBlock Text="Tiếng Việt" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </ui:Button>
+                                                <ui:Button x:Name="BtnLangEn" Padding="12,6" CornerRadius="7" BorderThickness="1"
+                                                           HorizontalAlignment="Stretch" Cursor="Hand" Click="OnLangEnClick">
+                                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                        <Border Width="18" Height="12" CornerRadius="2" Background="#1E3A8A" Margin="0,0,6,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="EN" FontSize="7.5" FontWeight="Bold" Foreground="#FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                        </Border>
+                                                        <TextBlock Text="English" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </ui:Button>
+                                            </UniformGrid>
+                                        </Border>
+                                    </DockPanel>
+                                </Grid>
+
+                                <!-- Toggle 1: Read-Only protection -->
+                                <DockPanel Margin="0,4,0,12">
+                                    <ui:ToggleSwitch x:Name="ProtectReadOnlyCheckBox" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                                     Checked="ProtectReadOnlyCheckBox_Changed" Unchecked="ProtectReadOnlyCheckBox_Changed" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <ui:SymbolIcon Symbol="LockClosed20" FontSize="17" Foreground="#2563EB" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtSettingReadOnly" Text="Bảo vệ ảnh &amp; video gốc (Chống vô tình sửa, xóa)"
+                                                   FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <!-- Toggle 2: Trash 30-day reminder -->
+                                <DockPanel Margin="0,2,0,12">
+                                    <ui:ToggleSwitch x:Name="AutoTrashCheckBox" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                                     Checked="AutoTrashCheckBox_Changed" Unchecked="AutoTrashCheckBox_Changed" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <ui:SymbolIcon Symbol="Alert20" FontSize="17" Foreground="#F59E0B" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtSettingTrashReminder" Text="Thông báo khi Thùng rác chứa mục quá 30 ngày"
+                                                   FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <!-- Toggle 3: Proactive AI People & Pets scan -->
+                                <DockPanel Margin="0,2,0,0">
+                                    <ui:ToggleSwitch x:Name="AutoScanAiCheckBox" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                                     Checked="AutoScanAiCheckBox_Changed" Unchecked="AutoScanAiCheckBox_Changed" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <ui:SymbolIcon Symbol="Sparkle20" FontSize="17" Foreground="#8B5CF6" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtSettingAutoAi" Text="Tự động nhận diện khuôn mặt &amp; thú cưng"
+                                                   FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
                             </StackPanel>
                         </Border>
 
-                        <!-- Rolling Google Takeout Inbox Watcher Card -->
-                        <Border Padding="18" CornerRadius="10" Margin="0,14,0,0"
+                        <!-- Card 2: Rolling Google Takeout Inbox Watcher -->
+                        <Border Padding="22,18" CornerRadius="14" Margin="0,14,0,0"
                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                             <StackPanel>
-                                <TextBlock Text="Tự động nhập Google Takeout (takeout_inbox/)" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                <TextBlock FontSize="12.5" Opacity="0.72" TextWrapping="Wrap" Margin="0,0,0,10"
-                                           Text="Đặt thư mục tải xuống của trình duyệt vào takeout_inbox/ bên dưới. Ứng dụng tự bỏ qua tệp .crdownload/.part đang tải dở và chỉ xếp vào Hàng đợi khi gói .zip đã tải xong 100%." />
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,6">
+                                    <ui:SymbolIcon Symbol="FolderArrowRight20" FontSize="19" Foreground="#3B82F6" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="SettingsTakeoutTitle" Text="Tự động nhập từ Google Takeout" FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                                <TextBlock x:Name="SettingsTakeoutDesc" FontSize="12.5" Opacity="0.72" TextWrapping="Wrap" Margin="0,0,0,12"
+                                           Text="Tự động đưa ảnh &amp; video từ thư mục tải xuống vào kho ngay khi tải xong." />
 
-                                <TextBox x:Name="TakeoutInboxPathBox" IsReadOnly="True" FontSize="12" Margin="0,0,0,10" />
+                                <TextBox x:Name="TakeoutInboxPathBox" IsReadOnly="True" FontSize="13" Margin="0,0,0,10" />
 
-                                <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
-                                    <ui:Button Content="Mở thư mục takeout_inbox" Icon="{ui:SymbolIcon FolderOpen20}"
-                                               Padding="12,6" CornerRadius="7" Margin="0,0,8,0" Click="OnOpenTakeoutInboxClick" />
-                                    <ui:Button Content="Quét ngay" Icon="{ui:SymbolIcon ArrowClockwise16}"
-                                               Padding="12,6" CornerRadius="7" Click="OnScanTakeoutInboxNowClick" />
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                                    <ui:Button x:Name="BtnOpenTakeoutInbox" Content="Mở" Icon="{ui:SymbolIcon FolderOpen20}"
+                                               Padding="13,6" CornerRadius="8" Margin="0,0,8,0" Click="OnOpenTakeoutInboxClick" />
+                                    <ui:Button x:Name="BtnScanTakeoutInbox" Content="Quét" Icon="{ui:SymbolIcon ArrowClockwise16}"
+                                               Padding="13,6" CornerRadius="8" Click="OnScanTakeoutInboxNowClick" />
                                 </StackPanel>
 
-                                <CheckBox x:Name="AutoDeleteTakeoutZipCheckBox"
-                                          Checked="AutoDeleteTakeoutZipCheckBox_Changed"
-                                          Unchecked="AutoDeleteTakeoutZipCheckBox_Changed">
-                                    <TextBlock Text="Tự xóa gói .zip trong takeout_inbox/ sau khi đã nhập xong 0 lỗi và xác minh SHA-256 thành công 100% (mặc định tắt để an toàn)"
-                                               TextWrapping="Wrap" />
-                                </CheckBox>
+                                <DockPanel>
+                                    <ui:ToggleSwitch x:Name="AutoDeleteTakeoutZipCheckBox" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                                     Checked="AutoDeleteTakeoutZipCheckBox_Changed"
+                                                     Unchecked="AutoDeleteTakeoutZipCheckBox_Changed" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <ui:SymbolIcon Symbol="Delete20" FontSize="17" Foreground="#64748B" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtSettingAutoDeleteZip" Text="Xóa file tải về (.zip) sau khi đã nhập thành công"
+                                                   FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
                             </StackPanel>
                         </Border>
 
-                        <!-- Offline Bilingual Semantic Search (SigLIP 2) Card -->
-                        <Border Padding="18" CornerRadius="10" Margin="0,14,0,0"
+                        <!-- Card 3: Offline Bilingual Semantic Search (SigLIP 2) -->
+                        <Border Padding="22,18" CornerRadius="14" Margin="0,14,0,0"
                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                             <StackPanel>
-                                <TextBlock Text="Tìm kiếm thông minh bằng ngôn ngữ tự nhiên (Việt – Anh)" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                <TextBlock FontSize="12.5" Opacity="0.72" TextWrapping="Wrap" Margin="0,0,0,10"
-                                           Text="Cho phép gõ mô tả nội dung ảnh bằng tiếng Việt hoặc tiếng Anh ngay trên ô tìm kiếm (ví dụ: &quot;biển hoàng hôn&quot;, &quot;con mèo&quot;, &quot;hóa đơn&quot;, &quot;bữa ăn&quot;). Chạy 100% offline, đọc từ ảnh xem trước nhẹ nhàng cho ổ cứng." />
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,6">
+                                    <ui:SymbolIcon Symbol="Search20" FontSize="19" Foreground="#0284C7" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="SettingsSemanticTitle" Text="Tìm kiếm thông minh" FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                                <TextBlock x:Name="SettingsSemanticDesc" FontSize="12.5" Opacity="0.72" TextWrapping="Wrap" Margin="0,0,0,12"
+                                           Text="Tìm kiếm bằng cách mô tả ảnh (ví dụ: 'hoàng hôn', 'con mèo', 'bữa ăn'). Hoạt động hoàn toàn offline, không cần internet." />
 
-                                <TextBlock x:Name="SemanticIndexStatusText" Text="Trạng thái: Đang kiểm tra..."
-                                           FontSize="12.5" FontWeight="Medium" Margin="0,0,0,8" />
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,8">
+                                    <ui:SymbolIcon x:Name="SemanticIndexStatusIcon" Symbol="CheckmarkCircle20" FontSize="16"
+                                                   Foreground="#16A34A" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="SemanticIndexStatusText" Text="Trạng thái: Đang kiểm tra..."
+                                               FontSize="13" FontWeight="Medium" VerticalAlignment="Center" />
+                                </StackPanel>
 
-                                <ProgressBar x:Name="SemanticIndexProgressBar" Visibility="Collapsed"
-                                             Minimum="0" Maximum="100" Value="0" Height="5" Margin="0,0,0,10" />
+                                <ProgressBar x:Name="SemanticIndexProgressBar" Visibility="Visible"
+                                             Minimum="0" Maximum="100" Value="0" Height="5" Margin="0,0,0,12"
+                                             Foreground="#22C55E" />
 
                                 <StackPanel Orientation="Horizontal">
-                                    <ui:Button x:Name="BtnSemanticIndexToggle" Content="Lập chỉ mục tìm kiếm AI"
+                                    <ui:Button x:Name="BtnSemanticIndexToggle" Content="Phân tích ảnh"
                                                Icon="{ui:SymbolIcon Sparkle20}" Appearance="Primary"
-                                               Padding="13,7" CornerRadius="8" Click="OnSemanticIndexToggleClick" />
+                                               Padding="15,8" CornerRadius="8" FontWeight="SemiBold" Click="OnSemanticIndexToggleClick" />
                                 </StackPanel>
                             </StackPanel>
                         </Border>
 
-                        <!-- App Update Card -->
-                        <Border Padding="18" CornerRadius="10" Margin="0,14,0,0"
+                        <!-- Card 4: App Update -->
+                        <Border Padding="22,18" CornerRadius="14" Margin="0,14,0,0"
                                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
                             <StackPanel>
                                 <DockPanel Margin="0,0,0,6">
-                                    <Border DockPanel.Dock="Right" Padding="9,3" CornerRadius="10"
+                                    <Border DockPanel.Dock="Right" Padding="10,3" CornerRadius="10"
                                             Background="{DynamicResource ControlFillColorSecondaryBrush}" VerticalAlignment="Center">
                                         <TextBlock x:Name="SettingsCurrentVersionBadge" Text="v0.5.0" FontSize="11.5" FontWeight="SemiBold" />
                                     </Border>
-                                    <TextBlock x:Name="SettingsUpdateCardTitle" Text="Cập nhật ứng dụng" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="ArrowSyncCircle20" FontSize="19" Foreground="#10B981" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="SettingsUpdateCardTitle" Text="Cập nhật ứng dụng" FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </StackPanel>
                                 </DockPanel>
-                                <TextBlock x:Name="SettingsUpdateStatusText" FontSize="12.5" Opacity="0.74" TextWrapping="Wrap" Margin="0,0,0,10"
-                                           Text="Khi có mạng và phát hành bản mới, nút cập nhật sẽ hiện ngay cạnh tên LocalVault ở góc trên trái." />
-                                <CheckBox x:Name="AutoCheckUpdatesCheckBox" Margin="0,0,0,10"
-                                          Checked="AutoCheckUpdatesCheckBox_Changed" Unchecked="AutoCheckUpdatesCheckBox_Changed">
-                                    <TextBlock x:Name="TxtAutoCheckUpdates" Text="Tự kiểm tra cập nhật khi mở ứng dụng (khi không có mạng sẽ tự bỏ qua)"
-                                               TextWrapping="Wrap" />
-                                </CheckBox>
+                                <TextBlock x:Name="SettingsUpdateStatusText" FontSize="12.5" Opacity="0.72" TextWrapping="Wrap" Margin="0,0,0,12"
+                                           Text="Tự động kiểm tra và thông báo khi có phiên bản mới." />
+
+                                <DockPanel Margin="0,0,0,14">
+                                    <ui:ToggleSwitch x:Name="AutoCheckUpdatesCheckBox" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                                     Checked="AutoCheckUpdatesCheckBox_Changed" Unchecked="AutoCheckUpdatesCheckBox_Changed" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <ui:SymbolIcon Symbol="ArrowSync20" FontSize="17" Foreground="#64748B" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtAutoCheckUpdates" Text="Tự kiểm tra cập nhật khi mở ứng dụng"
+                                                   FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
+
                                 <StackPanel Orientation="Horizontal">
-                                    <ui:Button x:Name="BtnCheckUpdatesNow" Content="Kiểm tra cập nhật"
-                                               Icon="{ui:SymbolIcon ArrowSync20}" Padding="12,6" CornerRadius="7"
+                                    <ui:Button x:Name="BtnCheckUpdatesNow" Content="Kiểm tra ngay"
+                                               Icon="{ui:SymbolIcon ArrowSync20}" Padding="13,7" CornerRadius="8"
                                                Click="OnCheckUpdatesNowClick" />
                                     <ui:Button x:Name="BtnOpenUpdateFromSettings" Content="Cập nhật ngay"
                                                Icon="{ui:SymbolIcon ArrowCircleUp20}" Appearance="Primary"
-                                               Padding="12,6" CornerRadius="7" Margin="8,0,0,0"
+                                               Padding="13,7" CornerRadius="8" Margin="8,0,0,0"
                                                Visibility="Collapsed" Click="OnUpdatePillClick" />
                                 </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Card 5: Guide & Keyboard Shortcuts -->
+                        <Border Padding="22,18" CornerRadius="14" Margin="0,14,0,0"
+                                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,6">
+                                    <ui:SymbolIcon Symbol="Keyboard20" FontSize="19" Foreground="#6366F1" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="SettingsGuideTitle" Text="Hướng dẫn &amp; Phím tắt" FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                                <TextBlock x:Name="SettingsGuideDesc" FontSize="12.5" Opacity="0.72" TextWrapping="Wrap" Margin="0,0,0,14"
+                                           Text="Các phím tắt nhanh khi xem ảnh, video, ảnh động (Live Photo) và khi chọn nhiều mục trong thư viện." />
+
+                                <!-- Viewer Shortcuts Grid -->
+                                <TextBlock x:Name="SettingsGuideViewerSub" Text="Khi đang xem ảnh / video / Live Photo"
+                                           FontSize="13" FontWeight="SemiBold" Margin="0,0,0,8" />
+
+                                <Grid Margin="0,0,0,14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" MinWidth="135" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <Border Grid.Row="0" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="Space / K" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideSpace" Grid.Row="0" Grid.Column="1" Text="Phát / Tạm dừng video hoặc bật / dừng ảnh động (Live Photo)" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="1" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="A / D" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideAD" Grid.Row="1" Grid.Column="1" Text="Tua lùi 5 giây (A) / tua tới 5 giây (D) khi đang xem video" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="2" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="← / →" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideArrows" Grid.Row="2" Grid.Column="1" Text="Chuyển sang ảnh / video trước hoặc tiếp theo" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="3" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="I" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideI" Grid.Row="3" Grid.Column="1" Text="Mở / đóng bảng thông tin chi tiết (EXIF, vị trí, OCR)" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="4" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="D / Ctrl+D" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideD" Grid.Row="4" Grid.Column="1" Text="Tải bản gốc về máy (khi xem ảnh nhấn D; khi xem video nhấn Ctrl+D hoặc Shift+D)" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="5" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="Del" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideDel" Grid.Row="5" Grid.Column="1" Text="Chuyển vào Thùng rác (hoặc khôi phục nếu đang ở Thùng rác)" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="6" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="M" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideM" Grid.Row="6" Grid.Column="1" Text="Tắt / bật âm thanh video" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="7" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="F" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideF" Grid.Row="7" Grid.Column="1" Text="Bật / tắt chế độ toàn màn hình" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="8" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="Shift + A" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideShiftA" Grid.Row="8" Grid.Column="1" Text="Lưu trữ / bỏ lưu trữ mục đang xem" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="9" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,0"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="Esc" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideEsc" Grid.Row="9" Grid.Column="1" Text="Thoát toàn màn hình hoặc đóng trình xem ảnh / video" FontSize="12.5" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                </Grid>
+
+                                <!-- Library / Multi-select Shortcuts -->
+                                <TextBlock x:Name="SettingsGuideGridSub" Text="Trong thư viện &amp; khi chọn nhiều mục"
+                                           FontSize="13" FontWeight="SemiBold" Margin="0,2,0,8" />
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" MinWidth="135" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <Border Grid.Row="0" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="F5" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideF5" Grid.Row="0" Grid.Column="1" Text="Làm mới thư viện hiện tại" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="1" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,7"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="Shift + D" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideBulkD" Grid.Row="1" Grid.Column="1" Text="Tải toàn bộ các mục đã chọn về máy" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,0,7" TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="2" Grid.Column="0" HorizontalAlignment="Left" Padding="8,2" CornerRadius="6" Margin="0,0,12,0"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}" BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                                        <TextBlock Text="Del / Esc" FontSize="11.5" FontWeight="SemiBold" FontFamily="Consolas, Segoe UI" />
+                                    </Border>
+                                    <TextBlock x:Name="TxtGuideBulkDel" Grid.Row="2" Grid.Column="1" Text="Chuyển các mục đã chọn vào Thùng rác (Del) hoặc bỏ chọn (Esc)" FontSize="12.5" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                </Grid>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -2490,25 +3218,69 @@
         </Grid>
 
         <!-- Clean Status Bar -->
-        <Border Grid.Row="2" Padding="14,6"
+        <Border Grid.Row="2" Padding="14,7"
                 Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="0,1,0,0">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="220" />
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <ui:SymbolIcon x:Name="StatusIcon" Symbol="CheckmarkCircle20" FontSize="15" Foreground="#22C55E"
-                                   Margin="0,0,7,0" VerticalAlignment="Center" />
-                    <TextBlock x:Name="StatusText" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Text="Sẵn sàng." />
+
+                <!-- Left: Idle StatusText OR Rich Active Import Telemetry -->
+                <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <StackPanel x:Name="StatusIdlePanel" Orientation="Horizontal" VerticalAlignment="Center">
+                        <ui:SymbolIcon x:Name="StatusIcon" Symbol="CheckmarkCircle20" FontSize="15" Foreground="#22C55E"
+                                       Margin="0,0,8,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="StatusText" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Text="Sẵn sàng." />
+                    </StackPanel>
+
+                    <DockPanel x:Name="StatusActiveImportPanel" Visibility="Collapsed" VerticalAlignment="Center">
+                        <ui:SymbolIcon x:Name="StatusActiveIcon" DockPanel.Dock="Left" Symbol="ArrowSyncCircle20" FontSize="16"
+                                       Foreground="#22C55E" Margin="0,0,9,0" VerticalAlignment="Center" />
+                        <Border x:Name="StatusPercentBadge" DockPanel.Dock="Left" Padding="8,2" CornerRadius="10"
+                                Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1"
+                                Margin="0,0,10,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="StatusPercentText" Text="0%" FontSize="11.5" FontWeight="SemiBold"
+                                       Foreground="#0284C7" VerticalAlignment="Center" />
+                        </Border>
+                        <TextBlock x:Name="StatusFileCountText" DockPanel.Dock="Left" Text="0 / 0 tệp"
+                                   FontSize="12" Opacity="0.78" VerticalAlignment="Center" />
+                        <Border DockPanel.Dock="Left" Width="1" Height="14" Background="{DynamicResource ControlElevationBorderBrush}"
+                                Margin="11,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="StatusTaskTitleText" DockPanel.Dock="Left" Text=""
+                                   FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" MaxWidth="280"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="StatusBreadcrumbChevron" DockPanel.Dock="Left" Text=" › "
+                                   FontSize="13" Opacity="0.45" Margin="4,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="StatusCurrentFileText" Text=""
+                                   FontSize="12" Opacity="0.65" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                </Grid>
+
+                <!-- Center-Right: Progress Bar + Speed Pill -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                    <ProgressBar x:Name="MainProgressBar" Width="125" Height="6" Margin="0,0,10,0"
+                                 Foreground="#0284C7" Visibility="Collapsed" VerticalAlignment="Center" />
+                    <Border x:Name="StatusSpeedBadge" Visibility="Collapsed" Padding="9,2.5" CornerRadius="10"
+                            Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ui:SymbolIcon Symbol="Flash16" FontSize="12" Foreground="#F59E0B" Margin="0,0,4,0" VerticalAlignment="Center" />
+                            <TextBlock x:Name="StatusSpeedText" Text="0.0 MB/s" FontSize="11.5" FontWeight="SemiBold"
+                                       Foreground="#0284C7" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
-                <ProgressBar x:Name="MainProgressBar" Grid.Column="1" Height="6" Margin="10,0" Visibility="Collapsed" VerticalAlignment="Center" />
+
+                <!-- Right: Pause + Queue Buttons -->
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                    <ui:Button x:Name="BtnStatusPauseResume" Content="Tạm dừng" FontSize="11.5" Padding="10,3" CornerRadius="6"
+                    <ui:Button x:Name="BtnStatusPauseResume" Content="Tạm dừng" Icon="{ui:SymbolIcon Pause16}"
+                               FontSize="11.5" Padding="10,4" CornerRadius="7"
                                Visibility="Collapsed" Margin="0,0,6,0" Click="OnQueuePauseResumeClick" />
-                    <ui:Button x:Name="BtnStatusOpenQueue" Content="Hàng đợi (0)" FontSize="11.5" Padding="12,4" CornerRadius="6"
+                    <ui:Button x:Name="BtnStatusOpenQueue" Content="Hàng đợi (0)" Icon="{ui:SymbolIcon TaskListSquareLtr20}"
+                               FontSize="11.5" Padding="11,4" CornerRadius="7"
                                Click="OnOpenQueueClick" />
                 </StackPanel>
             </Grid>
@@ -2613,8 +3385,8 @@
                         </ui:Button>
 
                         <ui:Button x:Name="BtnViewerFav" Style="{StaticResource ViewerTopIconButtonStyle}"
-                                   ToolTip="Yêu thích" Click="OnViewerFavoriteClick">
-                            <ui:SymbolIcon x:Name="IconViewerFav" Symbol="Star20" FontSize="19" Foreground="White" />
+                                   Width="38" Height="38" Padding="0" CornerRadius="19" ToolTip="Yêu thích" Click="OnViewerFavoriteClick">
+                            <ui:SymbolIcon x:Name="IconViewerFav" Symbol="Heart20" FontSize="19" Foreground="White" />
                         </ui:Button>
 
                         <ui:Button x:Name="BtnViewerInfoToggle" Style="{StaticResource ViewerTopIconButtonStyle}"
@@ -2829,6 +3601,28 @@
                                 <TextBlock x:Name="VideoTimeText" Text="0:00 / 0:00"
                                            Foreground="#E5E7EB" FontSize="12" FontWeight="Medium"
                                            VerticalAlignment="Center" />
+
+                                <!-- Seek -5s / +5s buttons -->
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
+                                    <ui:Button x:Name="BtnVideoSeekBack5" Appearance="Transparent" BorderThickness="0"
+                                               MouseOverBackground="#26FFFFFF" PressedBackground="#40FFFFFF"
+                                               Height="30" Padding="8,0" CornerRadius="15" Cursor="Hand"
+                                               ToolTip="Tua lùi 5 giây (A)" Click="OnVideoSeekBack5Click">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="5s" Foreground="#E5E7EB" FontSize="11.5" FontWeight="SemiBold" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                            <ui:SymbolIcon Symbol="ArrowCounterclockwise16" FontSize="13.5" Foreground="#E5E7EB" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </ui:Button>
+                                    <ui:Button x:Name="BtnVideoSeekForward5" Appearance="Transparent" BorderThickness="0"
+                                               MouseOverBackground="#26FFFFFF" PressedBackground="#40FFFFFF"
+                                               Height="30" Padding="8,0" CornerRadius="15" Cursor="Hand"
+                                               Margin="4,0,0,0" ToolTip="Tua tới 5 giây (D)" Click="OnVideoSeekForward5Click">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ui:SymbolIcon Symbol="ArrowClockwise16" FontSize="13.5" Foreground="#E5E7EB" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="5s" Foreground="#E5E7EB" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </ui:Button>
+                                </StackPanel>
                             </StackPanel>
 
                             <!-- Right Minimal Controls: Prev / Next | Playback Speed (1x visible outside!) | Fullscreen -->

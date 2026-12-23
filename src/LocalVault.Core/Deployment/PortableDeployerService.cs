@@ -247,12 +247,9 @@ public sealed class PortableDeployerService
         if (isUpgrade)
         {
             progress?.Report((0, 100, "Đang sao lưu cơ sở dữ liệu trước khi nâng cấp..."));
-            string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
-            backupPath = Path.Combine(targetPaths.BackupsDirectory, $"pre_upgrade_{stamp}.db");
-
             var factory = new SqliteConnectionFactory(targetPaths.DatabasePath);
             var repo = new VaultRepository(factory);
-            repo.BackupDatabaseTo(backupPath);
+            backupPath = repo.BackupBeforeUpgrade(targetPaths.BackupsDirectory);
             SqliteConnectionFactory.ClearAllPools();
         }
 

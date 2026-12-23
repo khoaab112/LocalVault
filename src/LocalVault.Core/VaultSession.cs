@@ -87,10 +87,10 @@ public sealed class VaultSession : IDisposable
         var recovery = new StartupRecoveryService(Paths, Repository);
         StartupRecoveryReport = recovery.RunReconciliation();
 
-        // Lùi rà soát Live Photo & địa danh offline 4 giây để nhường 100% đầu từ HDD cho màn hình Thư viện tải tức thì trước!
+        // v1.0.0: Lùi rà soát Live Photo & địa danh offline 12 giây để nhường 100% I/O đĩa lúc cold start cho Thư viện!
         _ = Task.Run(async () =>
         {
-            try { await Task.Delay(4000).ConfigureAwait(false); } catch { return; }
+            try { await Task.Delay(12_000).ConfigureAwait(false); } catch { return; }
             if (_disposed) return;
             try
             {
@@ -267,12 +267,13 @@ public sealed class VaultSession : IDisposable
         }
     }
 
-    public (long SizeBeforeBytes, long SizeAfterBytes) OptimizeDatabase()
+    public (long SizeBeforeBytes, long SizeAfterBytes, int Deleted, int Failed, long BackupBytes) OptimizeDatabase()
     {
         long before = GetDatabaseTotalBytes();
         Repository.VacuumDatabase();
         long after = GetDatabaseTotalBytes();
-        return (before, after);
+        var cleanup = VaultRepository.TrimUpgradeBackups(Paths.BackupsDirectory);
+        return (before, after, cleanup.Deleted, cleanup.Failed, cleanup.Bytes);
     }
 
     private long GetDatabaseTotalBytes()

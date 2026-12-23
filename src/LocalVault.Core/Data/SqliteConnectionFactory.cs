@@ -15,6 +15,12 @@ public sealed class SqliteConnectionFactory
     private readonly object _writeLock = new();
     private readonly ConditionalWeakTable<object, object> _configuredHandles = new();
     private volatile bool _walInitialized;
+    private long _writeVersion;
+
+    /// <summary>
+    /// v1.0.0: Tự động tăng sau mỗi thao tác ghi SQLite để UI Tab Cache biết chính xác dữ liệu có thay đổi hay chưa.
+    /// </summary>
+    public long WriteVersion => Volatile.Read(ref _writeVersion);
 
     public SqliteConnectionFactory(string databasePath)
     {
@@ -70,13 +76,14 @@ public sealed class SqliteConnectionFactory
             }
         }
 
-        // Tối ưu đọc/ghi đồng thời không khóa UI trên HDD di động (WAL + synchronous=NORMAL + 64 MB RAM page cache)
+        // Tối ưu đọc/ghi đồng thời không khóa UI trên HDD di động (WAL + synchronous=NORMAL + 64 MB page cache + 256 MB mmap)
         using var pragma = connection.CreateCommand();
         pragma.CommandText = """
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -65536;
+            PRAGMA mmap_size = 268435456;
             """;
         pragma.ExecuteNonQuery();
 
@@ -107,7 +114,9 @@ public sealed class SqliteConnectionFactory
             return ExecuteWithBusyRetry(() =>
             {
                 using var conn = OpenConnection();
-                return action(conn);
+                T result = action(conn);
+                Interlocked.Increment(ref _writeVersion);
+                return result;
             });
         }
     }
@@ -135,6 +144,7 @@ public sealed class SqliteConnectionFactory
                 using var tx = conn.BeginTransaction(deferred: false);
                 T result = action(conn, tx);
                 tx.Commit();
+                Interlocked.Increment(ref _writeVersion);
                 return result;
             });
         }
@@ -144,6 +154,12 @@ public sealed class SqliteConnectionFactory
     {
         ExecuteWrite(conn =>
         {
+            using (var opt = conn.CreateCommand())
+            {
+                opt.CommandText = "PRAGMA optimize;";
+                try { opt.ExecuteNonQuery(); } catch { }
+            }
+
             using var cmd = conn.CreateCommand();
             cmd.CommandText = truncate
                 ? "PRAGMA wal_checkpoint(TRUNCATE);"

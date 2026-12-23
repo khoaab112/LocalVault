@@ -80,7 +80,7 @@ public sealed class PickableMediaTileViewModel : INotifyPropertyChanged
         }
 
         var dt = (item.DateTakenUtc ?? item.ImportedAtUtc).ToLocalTime();
-        ToolTipText = $"{item.OriginalFileName} • {dt:dd/MM/yyyy HH:mm}";
+        ToolTipText = dt.ToString("dd/MM/yyyy HH:mm");
     }
 
     public bool TryMarkThumbRequested()

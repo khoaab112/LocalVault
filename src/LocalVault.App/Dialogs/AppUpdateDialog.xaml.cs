@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Input;
+using LocalVault.App.Controls;
 using LocalVault.App.Localization;
 using LocalVault.Core;
 using LocalVault.Core.Import;
@@ -52,9 +53,11 @@ public partial class AppUpdateDialog : Window
             : string.Empty;
         ReleaseMetaText.Text = Strings.T($"Dung lượng tải: {sizeLabel}{dateLabel}", $"Download size: {sizeLabel}{dateLabel}");
 
-        ReleaseNotesText.Text = string.IsNullOrWhiteSpace(_update.ReleaseNotes)
+        string notes = string.IsNullOrWhiteSpace(_update.ReleaseNotes)
             ? Strings.T("Cải thiện hiệu năng và độ ổn định.", "Performance and stability improvements.")
             : _update.ReleaseNotes;
+        bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
+        ReleaseNotesViewer.Document = MarkdownDocumentBuilder.BuildFlowDocument(notes, isLight);
 
         bool canAutoDownload = !string.IsNullOrWhiteSpace(_update.DownloadUrl);
         BtnUpdateNow.IsEnabled = canAutoDownload;
@@ -138,10 +141,7 @@ public partial class AppUpdateDialog : Window
 
             // Tạo bản sao lưu cơ sở dữ liệu an toàn trước khi thoát để cập nhật
             ProgressStageText.Text = Strings.T("Đang sao lưu cơ sở dữ liệu an toàn...", "Backing up database...");
-            string backupPath = System.IO.Path.Combine(
-                _session.Paths.BackupsDirectory,
-                $"pre_upgrade_{DateTime.UtcNow:yyyyMMdd_HHmmss}.db");
-            await Task.Run(() => _session.Repository.BackupDatabaseTo(backupPath), _cts.Token);
+            await Task.Run(() => _session.Repository.BackupBeforeUpgrade(_session.Paths.BackupsDirectory), _cts.Token);
 
             // Khởi chạy script cập nhật tách rời rồi đóng app để giải phóng file khóa
             _session.UpdateService.LaunchDetachedUpdater(extractedDir, Environment.ProcessId);

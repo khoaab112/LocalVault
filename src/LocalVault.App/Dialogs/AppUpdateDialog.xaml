@@ -8,7 +8,7 @@
         ResizeMode="NoResize"
         ShowInTaskbar="False"
         SizeToContent="Height"
-        Width="540"
+        Width="600"
         WindowStartupLocation="CenterOwner"
         KeyDown="Window_KeyDown">
 
@@ -66,13 +66,18 @@
 
                 <TextBlock x:Name="NotesHeaderText" Text="Nội dung cập nhật"
                            FontSize="12.5" FontWeight="SemiBold" Opacity="0.78" Margin="0,0,0,6" />
-                <Border Padding="12,10" CornerRadius="10" MaxHeight="200"
+                <Border Padding="10,8" CornerRadius="10" MinHeight="100" MaxHeight="280"
                         Background="{DynamicResource CardBackgroundFillColorSecondaryBrush}"
                         BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
-                    <ScrollViewer VerticalScrollBarVisibility="Auto">
-                        <TextBlock x:Name="ReleaseNotesText" FontSize="12.5" TextWrapping="Wrap"
-                                   LineHeight="19" Opacity="0.88" />
-                    </ScrollViewer>
+                    <RichTextBox x:Name="ReleaseNotesViewer"
+                                 IsReadOnly="True"
+                                 IsDocumentEnabled="True"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 Padding="0"
+                                 VerticalScrollBarVisibility="Auto"
+                                 HorizontalScrollBarVisibility="Disabled"
+                                 FocusVisualStyle="{x:Null}" />
                 </Border>
 
                 <TextBlock x:Name="SafetyNoteText" FontSize="11.5" Opacity="0.72" TextWrapping="Wrap" Margin="0,12,0,0"

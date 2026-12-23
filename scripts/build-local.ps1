@@ -19,10 +19,11 @@ Write-Output "=== [1/4] Cleaning installer folder: $InstallerDir ==="
 if (Test-Path $InstallerDir) { Remove-Item -Recurse -Force $InstallerDir }
 New-Item -ItemType Directory -Path $PayloadAppDir -Force | Out-Null
 
-Write-Output "=== [2/4] Publishing LocalVault.App (self-contained win-x64) ==="
+Write-Output "=== [2/4] Publishing LocalVault.App (self-contained win-x64 + ReadyToRun) ==="
 dotnet publish (Join-Path $RepoRoot "src\LocalVault.App\LocalVault.App.csproj") `
     -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=false `
+    -p:PublishReadyToRun=true `
     -o $PayloadAppDir
 if ($LASTEXITCODE -ne 0) { throw "Publish LocalVault.App failed." }
 

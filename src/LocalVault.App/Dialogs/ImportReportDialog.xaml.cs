@@ -3,6 +3,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using LocalVault.App.Localization;
 using LocalVault.Core.Import;
+using LocalVault.Core.Models;
 using Wpf.Ui.Controls;
 
 namespace LocalVault.App.Dialogs;
@@ -14,21 +15,44 @@ public partial class ImportReportDialog : Window
     public ImportReportDialog(QueuedImportTask task)
     {
         InitializeComponent();
-        Populate(task);
+        Populate(task.Title, task.Status, task.Report, task.ErrorMessage);
     }
 
-    private void Populate(QueuedImportTask task)
+    public ImportReportDialog(ImportJob job, string displayTitle)
+    {
+        InitializeComponent();
+        var report = new ImportReport
+        {
+            TotalSourceMediaFiles = job.TotalFiles,
+            ImportedCount = job.ImportedCount,
+            DuplicatePendingCount = job.DuplicateCount,
+            FailedCount = job.FailedCount,
+            DeferredMetadataMatchedCount = job.DeferredMetadataMatchedCount
+        };
+        var status = job.Status switch
+        {
+            "completed" => job.DuplicateCount > 0 ? QueueTaskStatus.CompletedWithWarnings : QueueTaskStatus.Completed,
+            "completed_with_errors" => QueueTaskStatus.CompletedWithWarnings,
+            "paused" => QueueTaskStatus.Paused,
+            "failed" => QueueTaskStatus.Failed,
+            "running" => QueueTaskStatus.Running,
+            _ => QueueTaskStatus.Completed
+        };
+        Populate(displayTitle, status, report, null);
+    }
+
+    private void Populate(string title, QueueTaskStatus status, ImportReport? report, string? errorMessage)
     {
         DialogTitleText.Text = Strings.T("Báo cáo đối soát Import", "Import Reconciliation Report");
-        BatchNameText.Text = task.Title;
+        BatchNameText.Text = title;
         TotalProcessedLabelText.Text = Strings.T("Tổng tệp hợp lệ đã xử lý", "Total valid files processed");
         TotalProcessedUnitText.Text = Strings.T(" tệp", " files");
         BtnClose.Content = Strings.T("Đóng", "Close");
 
-        bool hasError = task.Status == QueueTaskStatus.Failed || (task.Report?.FailedCount ?? 0) > 0;
-        bool hasWarning = task.Status == QueueTaskStatus.CompletedWithWarnings
-                          || (task.Report?.RejectedInvalidCount ?? 0) > 0
-                          || (task.Report?.AmbiguousMetadataCount ?? 0) > 0;
+        bool hasError = status == QueueTaskStatus.Failed || (report?.FailedCount ?? 0) > 0;
+        bool hasWarning = status == QueueTaskStatus.CompletedWithWarnings
+                          || (report?.RejectedInvalidCount ?? 0) > 0
+                          || (report?.AmbiguousMetadataCount ?? 0) > 0;
 
         if (hasError)
         {
@@ -45,7 +69,7 @@ public partial class ImportReportDialog : Window
             StatusPillBorder.Background = new SolidColorBrush(Color.FromRgb(254, 243, 199));
             StatusPillText.Foreground = new SolidColorBrush(Color.FromRgb(180, 83, 9));
         }
-        else if (task.Status == QueueTaskStatus.Cancelled)
+        else if (status == QueueTaskStatus.Cancelled)
         {
             StatusPillText.Text = Strings.T("Đã hủy", "Cancelled");
             StatusPillBorder.Background = new SolidColorBrush(Color.FromRgb(241, 245, 249));
@@ -58,7 +82,7 @@ public partial class ImportReportDialog : Window
             StatusPillText.Foreground = new SolidColorBrush(Color.FromRgb(21, 128, 61));
         }
 
-        if (task.Report is { } r)
+        if (report is { } r)
         {
             TotalProcessedCountText.Text = r.TotalSourceMediaFiles.ToString("N0");
 
@@ -122,7 +146,7 @@ public partial class ImportReportDialog : Window
                 DetailsBox.Visibility = Visibility.Visible;
             }
         }
-        else if (!string.IsNullOrWhiteSpace(task.ErrorMessage))
+        else if (!string.IsNullOrWhiteSpace(errorMessage))
         {
             TotalProcessedCountText.Text = "0";
             ImportedPill.Visibility = Visibility.Collapsed;
@@ -135,7 +159,7 @@ public partial class ImportReportDialog : Window
             DetailsBox.Background = new SolidColorBrush(Color.FromRgb(254, 242, 242));
             DetailsBox.BorderBrush = new SolidColorBrush(Color.FromRgb(254, 202, 202));
             DetailsText.Foreground = new SolidColorBrush(Color.FromRgb(185, 28, 28));
-            DetailsText.Text = task.ErrorMessage;
+            DetailsText.Text = errorMessage;
             DetailsBox.Visibility = Visibility.Visible;
         }
     }

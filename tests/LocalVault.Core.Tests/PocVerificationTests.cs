@@ -1308,6 +1308,108 @@ public sealed class PocVerificationTests : IDisposable
     }
 
     [Fact]
+    public async Task DismissScreenshotAndRemoveAlbumMembership_PreserveOriginalAndOtherAlbums()
+    {
+        string image = Path.Combine(_testRoot, "shots", "Screenshot_2026.jpg");
+        string vault = Path.Combine(_testRoot, "shots-vault");
+        CreateSampleImage(image, MagickColors.Purple, MagickFormat.Jpeg);
+        using (var session = VaultSession.Open(vault))
+        {
+            await session.ImportService.ImportDroppedPathsAsync(new[] { image });
+            var repo = session.Repository;
+            long id = Assert.Single(repo.QueryMedia(onlyScreenshotsHeuristic: true)).Id;
+            repo.DismissScreenshots(new[] { id });
+            foreach (bool locked in new[] { false, true })
+            {
+                repo.SetLocked(id, locked);
+                long first = repo.CreateAlbumStrict($"First-{locked}", locked);
+                long second = repo.CreateAlbumStrict($"Second-{locked}", locked);
+                repo.AddMediaToAlbum(first, id);
+                repo.AddMediaToAlbum(second, id);
+                repo.RemoveFromAlbum(first, new[] { id });
+                Assert.Empty(repo.QueryMedia(albumId: first, onlyLocked: locked));
+                Assert.Equal(id, Assert.Single(repo.QueryMedia(albumId: second, onlyLocked: locked)).Id);
+                Assert.Single(repo.QueryMedia(onlyLocked: locked));
+            }
+            repo.SetLocked(id, false);
+        }
+        using var reopened = VaultSession.Open(vault);
+        Assert.Empty(reopened.Repository.QueryMedia(onlyScreenshotsHeuristic: true));
+        var original = Assert.Single(reopened.Repository.QueryMedia());
+        Assert.True(File.Exists(reopened.Paths.ToFullPath(original.RelativePath)));
+    }
+
+    [Fact]
+    public void UpgradeBackup_RotatesTwoSnapshotsAndOptimizationTrimsLegacyFiles()
+    {
+        using var session = VaultSession.Open(Path.Combine(_testRoot, "upgrades"));
+        string dir = session.Paths.BackupsDirectory;
+        string old = Path.Combine(dir, "pre_upgrade_20260101_010101.db");
+        var repo = session.Repository;
+        repo.BackupDatabaseTo(old);
+        File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-2));
+        string manual = Path.Combine(dir, "pre_upgrade_manual.db");
+        File.WriteAllText(manual, "keep");
+        File.SetLastWriteTimeUtc(manual, DateTime.UtcNow.AddDays(-3));
+        string legacy = Path.Combine(dir, "pre_upgrade_20260102_010101.db");
+        repo.BackupDatabaseTo(legacy);
+        File.SetLastWriteTimeUtc(legacy, DateTime.UtcNow.AddDays(-1));
+        long oldSize = new FileInfo(old).Length;
+        string latest = repo.BackupBeforeUpgrade(dir);
+        var first = session.OptimizeDatabase();
+        Assert.Equal(1, first.Deleted);
+        Assert.Equal(oldSize, first.BackupBytes);
+        Assert.False(File.Exists(old));
+        Assert.True(File.Exists(legacy));
+        Assert.True(File.Exists(latest));
+        Assert.Equal(0, session.OptimizeDatabase().Deleted);
+
+        repo.CreateAlbumStrict("Updated", false);
+        Assert.Equal(latest, repo.BackupBeforeUpgrade(dir));
+        Assert.Equal(latest, repo.BackupBeforeUpgrade(dir));
+        Assert.True(File.Exists(legacy));
+        var result = session.OptimizeDatabase();
+        Assert.Equal(1, result.Deleted);
+        Assert.Equal(0, result.Failed);
+        Assert.False(File.Exists(legacy));
+        Assert.True(File.Exists(Path.Combine(dir, "pre_upgrade_previous.db")));
+        Assert.Equal("keep", File.ReadAllText(manual));
+        Assert.Equal(0, session.OptimizeDatabase().Deleted);
+        using var db = new Microsoft.Data.Sqlite.SqliteConnection(
+            new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = latest, Pooling = false,
+                Mode = Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly }.ToString());
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT name FROM albums;";
+        Assert.Equal("Updated", cmd.ExecuteScalar());
+    }
+
+    [Fact]
+    public async Task AlbumLock_RoundTripsAndRequiresFolderMembership()
+    {
+        string image = Path.Combine(_testRoot, "src", "lock.jpg");
+        CreateSampleImage(image, MagickColors.Purple, MagickFormat.Jpeg);
+        using var session = VaultSession.Open(Path.Combine(_testRoot, "album_lock"));
+        await session.ImportService.ImportDroppedPathsAsync(new[] { image });
+        var repo = session.Repository;
+        var media = Assert.Single(repo.QueryMedia());
+        long album = repo.CreateAlbumStrict("Trip", isLocked: false);
+        long other = repo.CreateAlbumStrict("Private", isLocked: true);
+        repo.AddMediaToAlbum(other, media.Id);
+        Assert.Empty(repo.QueryMedia(albumId: other));
+        repo.AddMediaToAlbum(album, media.Id);
+        repo.SetAlbumLocked(album, true);
+        Assert.Empty(repo.GetAlbums());
+        Assert.Empty(repo.QueryMedia());
+        Assert.Single(repo.QueryMedia(onlyLocked: true, albumId: album));
+        Assert.Empty(repo.QueryMedia(onlyLocked: true, albumId: other));
+        repo.SetAlbumLocked(album, false);
+        Assert.Equal(album, Assert.Single(repo.GetAlbums()).Id);
+        Assert.Equal(media.Id, Assert.Single(repo.QueryMedia(albumId: album)).Id);
+        Assert.Empty(repo.QueryMedia(onlyLocked: true));
+    }
+
+    [Fact]
     public async Task LockedAlbums_StayCompletelyHiddenFromPublicAlbumsAndLibrary()
     {
         string srcDir = Path.Combine(_testRoot, "locked_album_src");
@@ -1333,7 +1435,7 @@ public sealed class PocVerificationTests : IDisposable
         Assert.Single(session.Repository.GetAlbums(isLocked: true));
         Assert.Equal(lockedAlbumId, session.Repository.GetAlbums(isLocked: true)[0].Id);
 
-        // Kéo thả file + zip thẳng vào album locked
+        // Dragging onto a locked album imports into Folder and links only that album.
         var ctx = new ImportTargetContext(TargetAlbumId: lockedAlbumId, TargetAlbumName: "PrivateTrip", MarkAsLocked: true);
         var report = await session.ImportService.ImportDroppedPathsAsync(new[] { imgPath, zipPath }, targetContext: ctx);
         Assert.Equal(2, report.ImportedCount);
