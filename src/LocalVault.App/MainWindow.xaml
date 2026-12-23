@@ -687,6 +687,10 @@
                     <DockPanel>
                         <!-- Right Header Controls: Places View Toggle + Compact AI Scan Buttons + Timeline Density -->
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ui:Button x:Name="BtnMapOnly" Visibility="{Binding Visibility, ElementName=PlacesMapPanel}"
+                                       Icon="{ui:SymbolIcon EyeOff20}" ToolTip="Ẩn hai thanh công cụ bản đồ"
+                                       Padding="10,5" Height="34" CornerRadius="9" Margin="0,0,6,0"
+                                       Click="OnMapOnlyClick" />
                             <Border x:Name="PlacesViewModeBar" Visibility="Collapsed" CornerRadius="10" Padding="3"
                                     Background="{DynamicResource ControlFillColorDefaultBrush}"
                                     BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1"

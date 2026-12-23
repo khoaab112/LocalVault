@@ -2675,7 +2675,7 @@ public partial class MainWindow : FluentWindow
                         else
                         {
                             SectionCountLabel.Text = Strings.T($"{_placeGroups.Count} địa điểm", $"{_placeGroups.Count} places");
-                            if (_placeGroups.Count == 0)
+                            if (_placeGroups.Count == 0 && _pendingMapFocus is null)
                             {
                                 MediaGridPanel.Visibility = Visibility.Visible;
                                 _currentMediaItems = new List<MediaItem>();
