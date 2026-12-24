@@ -82,9 +82,16 @@ public class SyncService extends Service {
     private long retryUntil;
     private int revision=-1;
     private long lastScan,lastReport,started,sent,total;
+    private long hashMs,beginMs,chunkMs,chunks;
+    private void perf(String state){
+        if(!android.util.Log.isLoggable("LVPerf",android.util.Log.DEBUG))return;
+        android.util.Log.d("LVPerf",String.format(Locale.ROOT,
+            "%s done=%d/%d uploaded=%d errors=%d bytes=%d elapsed_ms=%d hash_ms=%d begin_ms=%d chunk_ms=%d chunks=%d",
+            state,done,count,uploaded,errors,sent,SystemClock.elapsedRealtime()-started,hashMs,beginMs,chunkMs,chunks));
+    }
     private int done,count,errors;
     private PowerManager.WakeLock wake;
-    private final byte[] buffer=new byte[2*1024*1024];
+    private final byte[] buffer=new byte[4*1024*1024]; // PC /chunk limit
     private final LinkedHashMap<String,List<Item>> folders=new LinkedHashMap<>();
     record Item(Uri uri,JSONObject meta){}
     @Override public IBinder onBind(Intent intent){return null;}
@@ -192,11 +199,13 @@ public class SyncService extends Service {
                 retryUntil=0;
                 if(hasEdits()||dirty&&!config.optBoolean("paused"))queued=true;
             }catch(InterruptedIOException e){
+                if(transfer!=null)perf("interrupted");
                 dirty=true;
                 if(retryUntil==0)retryUntil=SystemClock.elapsedRealtime()+RETRY_WINDOW;
                 if(e instanceof java.net.SocketTimeoutException){contact=0;lan=null;status="Chờ kết nối";}
             }catch(Exception e){
                 dirty=true;
+                if(transfer!=null)perf(e.getClass().getSimpleName());
                 if(retryUntil==0&&e instanceof IOException)retryUntil=SystemClock.elapsedRealtime()+RETRY_WINDOW;
                 String msg=e instanceof SecurityException?e.getMessage():
                     e instanceof IOException&&e.getMessage()!=null&&e.getMessage().startsWith("Kiểm tra")?e.getMessage():"Đang tìm PC";
@@ -313,6 +322,7 @@ public class SyncService extends Service {
             }
         }
         uploaded=0;currentAlbum="";started=SystemClock.elapsedRealtime();
+        hashMs=beginMs=chunkMs=chunks=0;
         if(!pending.isEmpty()&&(visible||foreground)){
             if(visible)promote("Đang sao lưu");
             progress("Đang sao lưu");
@@ -345,6 +355,7 @@ public class SyncService extends Service {
             configure(new JSONObject().put("results",results).put("revision",revision).put("status",result).put("error",errors>0));
             if(config.getInt("revision")!=revision)dirty=true;
             if(!pending.isEmpty()||errors>0){
+                perf("finished");
                 event("Sao lưu lên "+prefs.getString("vault","PC")+(firstIssue.isEmpty()?"":" · "+firstIssue),errors>0?"error":"done",uploaded,sent,errors);
             }
             prefs.edit().putInt("scan",completedScan).putBoolean("verify",false).apply();
@@ -393,6 +404,7 @@ public class SyncService extends Service {
         return in;
     }
     void reportTransfer()throws Exception{
+        perf("progress");
         lastReport=SystemClock.elapsedRealtime();
         double speed=sent*1000d/Math.max(1,lastReport-started);
         transfer=new Transfer(done,count,sent,count-done,(int)(100d*done/Math.max(1,count)),speed,currentAlbum,System.currentTimeMillis()-lastReport+started);
@@ -403,25 +415,33 @@ public class SyncService extends Service {
             .put("done",done).put("count",count).put("sent",sent).put("total",total).put("speed",speed)));
     }
     boolean upload(Item item)throws Exception{
+        long mark=SystemClock.elapsedRealtime();
         MessageDigest sha=MessageDigest.getInstance("SHA-256");
-        long size=item.meta.getLong("size"),read=0;
+        long size=item.meta.getLong("size");
+        // One buffer serves both passes. Keep small files intact until /begin replies.
         try(InputStream in=open(item.uri)){
-            for(int n;(n=in.read(buffer))!=-1;){
+            for(long read=0;read<size;){
                 if(interrupt())throw new InterruptedIOException();
+                int n=UploadBlock.read(in,buffer,size-read);
                 sha.update(buffer,0,n);read+=n;
                 if(SystemClock.elapsedRealtime()-lastReport>=3000)reportTransfer();
             }
+            if(in.read()!=-1)throw new EOFException();
         }
-        if(size!=read)throw new EOFException();
         String hash=Lan.hex(sha.digest());
+        hashMs+=SystemClock.elapsedRealtime()-mark;
+        mark=SystemClock.elapsedRealtime();
         JSONObject next=lan.post("begin",item.meta.put("hash",hash));
+        beginMs+=SystemClock.elapsedRealtime()-mark;
         if(!"send".equals(next.getString("state"))){
             total-=size;
             return "saved".equals(next.optString("state"));
         }
         long offset=next.getLong("offset");
+        if(offset<0||offset>=size)throw new IOException("PC từ chối vị trí tiếp tục");
         total-=offset;
-        try(InputStream in=open(item.uri)){
+        try(InputStream in=size<=buffer.length
+                ?new ByteArrayInputStream(buffer,0,(int)size):open(item.uri)){
             long skip=offset;
             while(skip>0){
                 long n=in.skip(skip);
@@ -430,9 +450,11 @@ public class SyncService extends Service {
             }
             while(offset<size){
                 if(interrupt())throw new InterruptedIOException();
-                int n=in.read(buffer,0,(int)Math.min(buffer.length,size-offset));
-                if(n<=0)throw new EOFException();
+                int n=UploadBlock.read(in,buffer,size-offset);
+                mark=SystemClock.elapsedRealtime();
                 next=lan.request("chunk",buffer,n,hash,offset);
+                chunkMs+=SystemClock.elapsedRealtime()-mark;
+                chunks++;
                 sent+=n;offset+=n;
                 long now=SystemClock.elapsedRealtime();
                 if(now-lastReport>=1200)reportTransfer();

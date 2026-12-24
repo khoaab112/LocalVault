@@ -637,6 +637,7 @@ public partial class MainWindow : FluentWindow
     private bool _isVideoMuted;
     private float _videoSpeed = 1.0f;
     private bool _needsGridRefreshOnViewerClose;
+    private readonly HashSet<long> _viewerRemovedIds = new();
     private WindowState _preFullscreenState = WindowState.Normal;
     private readonly DispatcherTimer _videoProgressTimer;
     private readonly DispatcherTimer _viewerIdleTimer;
@@ -698,7 +699,17 @@ public partial class MainWindow : FluentWindow
         _resizeRebuildTimer.Tick += (_, _) =>
         {
             _resizeRebuildTimer.Stop();
-            RebuildTimelineLayout();
+            if (!_isAnimatingGridRemoval && MediaGridPanel.IsVisible && _currentMediaItems.Count > 0)
+            {
+                var anchor = CaptureGridAnchor();
+                // On a second resize, keep the original photo even if its row now starts earlier.
+                if (_resizeAnchor is { } prior && _resizeTimelineVersion == _mediaLoadVersion &&
+                    CollectViewportTimelineTiles().Any(t => t.Tile.Item.Id == prior.Id && Math.Abs(t.Position.Y - prior.Top) < 2))
+                    anchor = prior;
+                RebuildTimelineLayout(anchor);
+                _resizeAnchor = anchor;
+                _resizeTimelineVersion = _mediaLoadVersion;
+            }
         };
 
         _videoProgressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
@@ -1093,6 +1104,8 @@ public partial class MainWindow : FluentWindow
         ProtectReadOnlyCheckBox.IsChecked = _session.Config.ProtectOriginalMediaReadOnly;
         AutoTrashCheckBox.IsChecked = _session.Config.AutoEmptyTrashAfter30Days;
         AutoScanAiCheckBox.IsChecked = _session.Config.AutoScanAiAfterImport;
+        RoundThumbnailCornersSwitch.IsChecked = _session.Config.RoundThumbnailCorners;
+        ApplyThumbnailCorners();
         AutoDeleteTakeoutZipCheckBox.IsChecked = _session.Config.AutoDeleteVerifiedTakeoutZip;
         AutoCheckUpdatesCheckBox.IsChecked = _session.Config.AutoCheckUpdatesOnStartup;
         SettingsCurrentVersionBadge.Text = $"v{_session.UpdateService.GetCurrentVersion().ToString(3)}";
@@ -1161,6 +1174,7 @@ public partial class MainWindow : FluentWindow
         TxtNavTrash.Text = Strings.T("Thùng rác", "Trash");
         TxtNavStorage.Text = Strings.T("Quản lý dung lượng", "Storage Management");
         TxtNavSettings.Text = Strings.T("Cài đặt", "Settings");
+        TxtRoundThumbnailCorners.Text = Strings.T("Bo góc ảnh thu nhỏ", "Round thumbnail corners");
 
         BtnTopCreate.Content = Strings.T("Tạo", "Create");
         FolderMenuText.Text = Strings.T("Import Thư mục", "Import Folder");
@@ -1988,7 +2002,7 @@ public partial class MainWindow : FluentWindow
         };
 
         UpdateDensityButtonsVisualState();
-        RebuildTimelineLayout();
+        RebuildTimelineLayout(CaptureGridAnchor());
     }
 
     private void OnToggleQuickFilterClick(object sender, RoutedEventArgs e)
@@ -3998,6 +4012,8 @@ public partial class MainWindow : FluentWindow
         if (fetcher is null || _loadedWindowStartOffset <= 0 || _isLoadingMoreMedia)
             return;
 
+        if (_isAnimatingGridRemoval || _viewerRemovedIds.Count > 0) return;
+        int mutation = _gridMutation;
         _isLoadingMoreMedia = true;
         int prevStart = Math.Max(0, _loadedWindowStartOffset - chunkSize);
         int countToFetch = _loadedWindowStartOffset - prevStart;
@@ -4013,22 +4029,6 @@ public partial class MainWindow : FluentWindow
             gridWidth = Math.Max(700, ActualWidth - 330);
         bool isVietnamese = Strings.IsVietnamese;
         double targetRowHeight = _targetRowHeight;
-
-        // Ghi nhận hàng neo (anchor) ngay tại vị trí người dùng đang nhìn để giữ ảnh đứng yên không bị nhảy khung hình
-        var svBefore = FindDescendantScrollViewer(TimelineListBox);
-        double currentScrollY = svBefore?.VerticalOffset ?? 0;
-        long anchorMediaId = 0;
-        double anchorRelativeOffset = 0;
-        for (int i = 0; i < _currentTimeline.Rows.Count; i++)
-        {
-            var r = _currentTimeline.Rows[i];
-            if (r.Kind == TimelineRowKind.MediaRow && r.Tiles.Count > 0 && r.CumulativeTopOffset + r.EstimatedHeight >= currentScrollY)
-            {
-                anchorMediaId = r.Tiles[0].Item.Id;
-                anchorRelativeOffset = currentScrollY - r.CumulativeTopOffset;
-                break;
-            }
-        }
 
         _ = Task.Run(() =>
         {
@@ -4053,49 +4053,26 @@ public partial class MainWindow : FluentWindow
             Dispatcher.BeginInvoke(() =>
             {
                 _isLoadingMoreMedia = false;
-                if (!t.IsCompletedSuccessfully || expectedLoadVersion != _mediaLoadVersion || _currentSection != expectedSection)
+                if (mutation != _gridMutation || !t.IsCompletedSuccessfully || expectedLoadVersion != _mediaLoadVersion || _currentSection != expectedSection)
                     return;
 
                 var (combined, builtTimeline, newStart, added) = t.Result;
                 if (added == 0 || builtTimeline is null)
                     return;
 
-                var sv = FindDescendantScrollViewer(TimelineListBox);
-                double latestScrollY = sv?.VerticalOffset ?? currentScrollY;
-                double scrollDriftWhileLoading = latestScrollY - currentScrollY;
-
-                // Tìm chính xác vị trí Y mới của hàng neo trong layout mới để giữ khung hình đứng yên mượt mà!
-                double newAnchorRowY = 0;
-                if (anchorMediaId > 0)
-                {
-                    foreach (var r in builtTimeline.Rows)
-                    {
-                        if (r.Kind == TimelineRowKind.MediaRow && r.Tiles.Any(tile => tile.Item.Id == anchorMediaId))
-                        {
-                            newAnchorRowY = r.CumulativeTopOffset;
-                            break;
-                        }
-                    }
-                }
-                double restoredY = Math.Max(0, newAnchorRowY + anchorRelativeOffset + scrollDriftWhileLoading);
-
+                var anchor = CaptureGridAnchor(keepTop: true);
                 _loadedWindowStartOffset = newStart;
                 _currentMediaItems = combined;
                 Interlocked.Increment(ref _timelineGeneration);
                 _lastLayoutWidth = gridWidth;
                 _currentTimeline = builtTimeline;
-                _timelineRows = builtTimeline.Rows;
-                TimelineListBox.ItemsSource = _timelineRows;
-
-                sv?.ScrollToVerticalOffset(restoredY);
-                Dispatcher.BeginInvoke(() =>
+                if (Math.Abs(TimelineListBox.ActualWidth - gridWidth) >= 2 || _targetRowHeight != targetRowHeight)
+                    RebuildTimelineLayout(anchor);
+                else
                 {
-                    var sv2 = FindDescendantScrollViewer(TimelineListBox);
-                    sv2?.ScrollToVerticalOffset(restoredY);
-                }, DispatcherPriority.Loaded);
-
-                SyncTimelineSelectionVisuals();
-                RenderScrubberMarkers();
+                    ApplyGridRows(anchor);
+                    RenderScrubberMarkers();
+                }
                 UpdateSectionCountAndBreakdownLabels();
             }, DispatcherPriority.Loaded);
         }, TaskScheduler.Default);
@@ -4156,6 +4133,8 @@ public partial class MainWindow : FluentWindow
         if (fetcher is null || !_hasMoreMediaItems || _isLoadingMoreMedia)
             return;
 
+        if (_isAnimatingGridRemoval || _viewerRemovedIds.Count > 0) return;
+        int mutation = _gridMutation;
         _isLoadingMoreMedia = true;
         int currentOffset = _loadedWindowStartOffset + _currentMediaItems.Count;
         var baseSnapshot = new List<MediaItem>(_currentMediaItems);
@@ -4195,7 +4174,7 @@ public partial class MainWindow : FluentWindow
             Dispatcher.BeginInvoke(() =>
             {
                 _isLoadingMoreMedia = false;
-                if (!t.IsCompletedSuccessfully || expectedLoadVersion != _mediaLoadVersion || _currentSection != expectedSection)
+                if (mutation != _gridMutation || !t.IsCompletedSuccessfully || expectedLoadVersion != _mediaLoadVersion || _currentSection != expectedSection)
                     return;
 
                 var (combined, builtTimeline, stillHasMore, added) = t.Result;
@@ -4209,22 +4188,18 @@ public partial class MainWindow : FluentWindow
                     return;
                 }
 
-                // Bảo toàn chính xác vị trí cuộn hiện tại khi nối thêm dữ liệu bên dưới
-                var sv = FindDescendantScrollViewer(TimelineListBox);
-                double savedOffset = sv?.VerticalOffset ?? 0;
-
+                var anchor = CaptureGridAnchor();
                 _currentMediaItems = combined;
                 Interlocked.Increment(ref _timelineGeneration);
                 _lastLayoutWidth = gridWidth;
                 _currentTimeline = builtTimeline;
-                _timelineRows = builtTimeline.Rows;
-                TimelineListBox.ItemsSource = _timelineRows;
-
-                if (sv is not null && savedOffset > 0)
-                    sv.ScrollToVerticalOffset(savedOffset);
-
-                SyncTimelineSelectionVisuals();
-                RenderScrubberMarkers();
+                if (Math.Abs(TimelineListBox.ActualWidth - gridWidth) >= 2 || _targetRowHeight != targetRowHeight)
+                    RebuildTimelineLayout(anchor);
+                else
+                {
+                    ApplyGridRows(anchor);
+                    RenderScrubberMarkers();
+                }
                 UpdateSectionCountAndBreakdownLabels();
             }, DispatcherPriority.Background);
         }, TaskScheduler.Default);
@@ -4809,7 +4784,63 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private void RebuildTimelineLayout()
+    private readonly record struct GridAnchor(long Id, double Top);
+    private GridAnchor? _resizeAnchor;
+    private int _resizeTimelineVersion;
+    private bool _restoringGrid;
+    private int _gridMutation;
+
+    private GridAnchor? CaptureGridAnchor(HashSet<long>? removed = null, bool keepTop = false)
+    {
+        var scroll = FindDescendantScrollViewer(TimelineListBox);
+        if (scroll == null || (!keepTop && scroll.VerticalOffset < 1)) return null;
+        var visible = CollectViewportTimelineTiles()
+            .Where(t => t.Position.Y + t.Border.ActualHeight > 0 && t.Position.Y < TimelineListBox.ActualHeight)
+            .OrderBy(t => t.Position.Y).ThenBy(t => t.Position.X).ToList();
+        foreach (var t in visible)
+            if (removed?.Contains(t.Tile.Item.Id) != true)
+                return new(t.Tile.Item.Id, t.Position.Y);
+
+        // The entire viewport was selected. Prefer the next surviving item.
+        if (visible.Count == 0 || removed == null) return null;
+        var tiles = _currentTimeline.AllTilesInOrder;
+        int index = tiles.FindIndex(t => t.Item.Id == visible[0].Tile.Item.Id);
+        if (index < 0) return null;
+        var neighbor = tiles.Skip(index).FirstOrDefault(t => !removed.Contains(t.Item.Id))
+            ?? tiles.Take(index).LastOrDefault(t => !removed.Contains(t.Item.Id));
+        return neighbor == null ? null : new(neighbor.Item.Id, 0);
+    }
+
+    // Pixel offsets alone drift because the virtualizing panel estimates unrealized rows.
+    private void ApplyGridRows(GridAnchor? anchor)
+    {
+        _restoringGrid = true;
+        try
+        {
+            _timelineRows = _currentTimeline.Rows;
+            TimelineListBox.ItemsSource = _timelineRows;
+            SyncTimelineSelectionVisuals();
+            if (anchor is not { } point) return;
+            var row = _timelineRows.FirstOrDefault(r => r.Tiles.Any(t => t.Item.Id == point.Id));
+            var scroll = FindDescendantScrollViewer(TimelineListBox);
+            if (row == null || scroll == null) return;
+            TimelineListBox.UpdateLayout();
+            TimelineListBox.ScrollIntoView(row);
+            TimelineListBox.UpdateLayout();
+            for (int pass = 0; pass < 3; pass++)
+            {
+                if (TimelineListBox.ItemContainerGenerator.ContainerFromItem(row) is not FrameworkElement container) break;
+                double target = Math.Clamp(point.Top, 1 - container.ActualHeight, Math.Max(0, scroll.ViewportHeight - 1));
+                double delta = container.TranslatePoint(new Point(), TimelineListBox).Y - target;
+                if (Math.Abs(delta) < 0.75) break;
+                scroll.ScrollToVerticalOffset(Math.Clamp(scroll.VerticalOffset + delta, 0, scroll.ScrollableHeight));
+                TimelineListBox.UpdateLayout();
+            }
+        }
+        finally { _restoringGrid = false; }
+    }
+
+    private void RebuildTimelineLayout(GridAnchor? anchor = null)
     {
         double gridWidth = TimelineListBox.ActualWidth;
         if (gridWidth < 200)
@@ -4823,10 +4854,7 @@ public partial class MainWindow : FluentWindow
             Strings.IsVietnamese,
             _targetRowHeight);
 
-        _timelineRows = _currentTimeline.Rows;
-        TimelineListBox.ItemsSource = _timelineRows;
-
-        SyncTimelineSelectionVisuals();
+        ApplyGridRows(anchor);
         RenderScrubberMarkers();
     }
 
@@ -4835,7 +4863,7 @@ public partial class MainWindow : FluentWindow
         if (MediaGridPanel.Visibility != Visibility.Visible || _currentMediaItems.Count == 0)
             return;
 
-        if (Math.Abs(TimelineListBox.ActualWidth - _lastLayoutWidth) >= 24)
+        if (Math.Abs(TimelineListBox.ActualWidth - _lastLayoutWidth) >= 2)
         {
             _resizeRebuildTimer.Stop();
             _resizeRebuildTimer.Start();
@@ -4844,9 +4872,7 @@ public partial class MainWindow : FluentWindow
 
     private void TimelineTile_Loaded(object sender, RoutedEventArgs e)
     {
-        if (sender is Border tileBorder)
-            ResetTileVisualTransform(tileBorder);
-
+        // Loaded can arrive after the new tiles have already started sliding.
         if (sender is not FrameworkElement fe || fe.DataContext is not TimelineTileViewModel tile)
             return;
 
@@ -4987,14 +5013,16 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private List<(Border Border, TimelineTileViewModel Tile, Point Position)> CollectViewportTimelineTiles()
+    private List<(Border Border, TimelineTileViewModel Tile, Point Position)> CollectViewportTimelineTiles(
+        bool includeRealized = false,
+        Dictionary<(int Year, DateOnly? Date), ListBoxItem>? headers = null)
     {
         var result = new List<(Border, TimelineTileViewModel, Point)>();
         if (MediaGridPanel.Visibility != Visibility.Visible || TimelineListBox.ActualHeight <= 1)
             return result;
 
         double viewportH = TimelineListBox.ActualHeight;
-        const double bufferPx = 60.0;
+
 
         void Walk(DependencyObject parent)
         {
@@ -5002,6 +5030,17 @@ public partial class MainWindow : FluentWindow
             for (int i = 0; i < count; i++)
             {
                 var child = VisualTreeHelper.GetChild(parent, i);
+                if (child is ListBoxItem { DataContext: TimelineRowViewModel row } item &&
+                    row.Kind != TimelineRowKind.MediaRow)
+                {
+                    if (headers != null && item.IsVisible && item.ActualHeight > 0)
+                    {
+                        double y = item.TranslatePoint(new Point(), TimelineListBox).Y;
+                        if (includeRealized || (y + item.ActualHeight > 0 && y < viewportH))
+                            headers[(row.Year, row.DateKey)] = item;
+                    }
+                    continue;
+                }
                 if (child is Border b && b.Name == "TileOuterBorder" && b.DataContext is TimelineTileViewModel tile)
                 {
                     if (b.IsVisible && b.ActualWidth > 1 && b.ActualHeight > 1)
@@ -5009,7 +5048,7 @@ public partial class MainWindow : FluentWindow
                         try
                         {
                             Point pos = b.TranslatePoint(new Point(0, 0), TimelineListBox);
-                            if (pos.Y + b.ActualHeight >= -bufferPx && pos.Y <= viewportH + bufferPx)
+                            if (includeRealized || (pos.Y + b.ActualHeight > 0 && pos.Y < viewportH))
                             {
                                 result.Add((b, tile, pos));
                             }
@@ -5051,12 +5090,13 @@ public partial class MainWindow : FluentWindow
         EmptyStatePanel.Visibility = _currentMediaItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    /// <summary>
-    /// Hiệu ứng xóa / khóa / lưu trữ / khôi phục / gỡ khỏi nhóm mượt mà không giật cục:
-    /// - Chỉ animate các ô ảnh đang hiển thị trong vùng nhìn (viewport)
-    /// - Pha 1 (~210ms): làm mờ dần & thu nhỏ nhẹ các ô bị gỡ song song với thao tác SQLite ở nền
-    /// - Pha 2 (~260ms): cập nhật lưới tại chỗ (giữ nguyên vị trí cuộn) và trượt mượt (FLIP) các ô còn lại vào vị trí mới
-    /// </summary>
+    private static void ClearRecycledHeaderMotion(object sender, DependencyPropertyChangedEventArgs args)
+    {
+        var item = (ListBoxItem)sender;
+        item.DataContextChanged -= ClearRecycledHeaderMotion;
+        item.ClearValue(RenderTransformProperty);
+    }
+
     private async Task AnimateRemoveFromCurrentTimelineAsync(
         IReadOnlyList<MediaItem> itemsToRemove,
         Func<Task> mutationWorkAsync,
@@ -5068,35 +5108,24 @@ public partial class MainWindow : FluentWindow
             return;
 
         _isAnimatingGridRemoval = true;
+        var exitingBorders = new List<Border>();
         try
         {
             var removeIds = new HashSet<long>(itemsToRemove.Select(m => m.Id));
-            var scrollViewer = FindDescendantScrollViewer(TimelineListBox);
-            double savedOffset = scrollViewer?.VerticalOffset ?? 0.0;
-
-            // 1. Chụp vị trí các ô ĐANG HIỂN THỊ trong khung nhìn (bỏ qua hoàn toàn các ảnh nằm ngoài màn hình)
-            var visibleBefore = CollectViewportTimelineTiles();
-            var exitingBorders = new List<Border>();
-            var beforePositions = new Dictionary<long, Point>();
-
-            foreach (var (border, tile, pos) in visibleBefore)
-            {
+            int nav = _navVersion;
+            int version = _mediaLoadVersion;
+            _gridMutation++;
+            _resizeRebuildTimer.Stop();
+            foreach (var (border, tile, _) in CollectViewportTimelineTiles())
                 if (removeIds.Contains(tile.Item.Id))
                     exitingBorders.Add(border);
-                else
-                    beforePositions[tile.Item.Id] = pos;
-            }
 
-            // Bỏ trạng thái chọn ngay để thanh công cụ rút gọn tức thì
-            ClearSelection();
-
-            // 2. Chạy cập nhật DB ở luồng nền SONG SONG với hiệu ứng mờ dần của các ô đang hiển thị
             Task dbTask = Task.Run(mutationWorkAsync);
 
             if (exitingBorders.Count > 0)
             {
-                var fadeEase = new CubicEase { EasingMode = EasingMode.EaseOut };
-                var fadeDur = TimeSpan.FromMilliseconds(340);
+                var fadeEase = new SineEase { EasingMode = EasingMode.EaseInOut };
+                var fadeDur = TimeSpan.FromMilliseconds(170);
 
                 foreach (var b in exitingBorders)
                 {
@@ -5104,77 +5133,98 @@ public partial class MainWindow : FluentWindow
                     var (scale, translate) = EnsureTileTransforms(b);
 
                     b.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, 0.0, fadeDur) { EasingFunction = fadeEase });
-                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 0.85, fadeDur) { EasingFunction = fadeEase });
-                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 0.85, fadeDur) { EasingFunction = fadeEase });
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 0.94, fadeDur) { EasingFunction = fadeEase });
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 0.94, fadeDur) { EasingFunction = fadeEase });
                     translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, 8.0, fadeDur) { EasingFunction = fadeEase });
                 }
 
-                await Task.WhenAll(dbTask, Task.Delay(345));
+                await Task.WhenAll(dbTask, Task.Delay(fadeDur));
             }
             else
             {
                 await dbTask;
             }
 
-            // 3. Cập nhật dữ liệu lưới NGAY TẠI CHỖ (không xóa trắng/nạp lại toàn trang!)
+            _timelineViewCache.Clear();
+            if (nav != _navVersion || version != _mediaLoadVersion) return;
+            // Recycled borders must be neutral before measuring the new layout.
+            foreach (var border in exitingBorders) ResetTileVisualTransform(border);
+            exitingBorders.Clear();
+            // Sample after the disk operation so a scroll during the fade is respected.
+            // Read the existing virtualization cache without realizing additional rows.
+            var oldHeaders = new Dictionary<(int Year, DateOnly? Date), ListBoxItem>();
+            var before = CollectViewportTimelineTiles(includeRealized: true, headers: oldHeaders);
+            var headerTops = oldHeaders.ToDictionary(pair => pair.Key,
+                pair => pair.Value.TranslatePoint(new Point(), TimelineListBox).Y);
+            var beforePositions = new Dictionary<long, Rect>();
+            foreach (var (border, tile, pos) in before)
+                if (!removeIds.Contains(tile.Item.Id))
+                    beforePositions[tile.Item.Id] = new Rect(pos, border.RenderSize);
+
+            var anchor = CaptureGridAnchor(removeIds);
+            // If the first visible row disappears, its replacement must fill that slot.
+            if (anchor is { } survivor)
+            {
+                var firstTop = before.Where(t => t.Position.Y + t.Border.ActualHeight > 0 &&
+                        t.Position.Y < TimelineListBox.ActualHeight)
+                    .Select(t => t.Position.Y).DefaultIfEmpty(survivor.Top).Min();
+                anchor = survivor with { Top = Math.Min(firstTop, survivor.Top) };
+            }
             _currentMediaItems.RemoveAll(m => removeIds.Contains(m.Id));
+            _selectedMediaIds.Clear();
+            _lastSelectedMediaId = null;
             UpdateTimelineHeaderStatsInPlace();
-
-            // Dọn sạch animation cũ trên mọi ô trước khi xây dựng lại layout (tránh kẹt trên container tái chế)
-            foreach (var (b, _, _) in visibleBefore)
-                ResetTileVisualTransform(b);
-
-            RebuildTimelineLayout();
-
-            if (scrollViewer is not null && savedOffset > 0)
-                scrollViewer.ScrollToVerticalOffset(savedOffset);
-
+            RebuildTimelineLayout(anchor);
             TimelineListBox.UpdateLayout();
 
-            // 4. Pha 2 — FLIP Slide mượt mà chỉ cho các ô đang nằm trước mắt người dùng
-            if (beforePositions.Count > 0 && _currentMediaItems.Count > 0)
+            if (before.Count > 0 && _currentMediaItems.Count > 0)
             {
-                var visibleAfter = CollectViewportTimelineTiles();
-                var slideEase = new CubicEase { EasingMode = EasingMode.EaseOut };
-                var slideDur = TimeSpan.FromMilliseconds(420);
-                var enterDur = TimeSpan.FromMilliseconds(360);
+                var headers = new Dictionary<(int Year, DateOnly? Date), ListBoxItem>();
+                var visibleAfter = CollectViewportTimelineTiles(headers: headers);
+                var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
+                var duration = TimeSpan.FromMilliseconds(340);
+                DoubleAnimation Slide(double from, double to = 0) =>
+                    new(from, to, duration) { EasingFunction = ease, FillBehavior = FillBehavior.Stop };
 
-                foreach (var (border, tile, afterPos) in visibleAfter)
+                // Keep rows beyond the cache together as they enter through the bottom edge.
+                double incomingOffset = 0;
+                foreach (var (border, tile, pos) in visibleAfter)
                 {
-                    ResetTileVisualTransform(border);
-                    var (_, translate) = EnsureTileTransforms(border);
-
-                    if (beforePositions.TryGetValue(tile.Item.Id, out var beforePos))
-                    {
-                        double dx = beforePos.X - afterPos.X;
-                        double dy = beforePos.Y - afterPos.Y;
-
-                        if (Math.Abs(dx) > 1.5 || Math.Abs(dy) > 1.5)
-                        {
-                            // Giữ khoảng trượt tối đa hợp lý để mượt tự nhiên nếu người dùng xóa nguyên nhiều hàng
-                            dx = Math.Clamp(dx, -900, 900);
-                            dy = Math.Clamp(dy, -420, 420);
-
-                            if (Math.Abs(dx) > 1.5)
-                            {
-                                translate.BeginAnimation(TranslateTransform.XProperty,
-                                    new DoubleAnimation(dx, 0.0, slideDur) { EasingFunction = slideEase, FillBehavior = FillBehavior.Stop });
-                            }
-                            if (Math.Abs(dy) > 1.5)
-                            {
-                                translate.BeginAnimation(TranslateTransform.YProperty,
-                                    new DoubleAnimation(dy, 0.0, slideDur) { EasingFunction = slideEase, FillBehavior = FillBehavior.Stop });
-                            }
-                        }
-                    }
-                    else
-                    {
-                        // Ảnh mới trượt từ phía dưới lên lấp chỗ trống -> mờ hiện lên nhẹ nhàng
-                        border.BeginAnimation(OpacityProperty,
-                            new DoubleAnimation(0.0, 1.0, enterDur) { EasingFunction = slideEase, FillBehavior = FillBehavior.Stop });
-                        translate.BeginAnimation(TranslateTransform.YProperty,
-                            new DoubleAnimation(22.0, 0.0, enterDur) { EasingFunction = slideEase, FillBehavior = FillBehavior.Stop });
-                    }
+                    if (!beforePositions.ContainsKey(tile.Item.Id))
+                        incomingOffset = Math.Max(incomingOffset, TimelineListBox.ActualHeight - pos.Y);
+                }
+                foreach (var (key, header) in headers)
+                {
+                    if (!headerTops.ContainsKey(key))
+                        incomingOffset = Math.Max(incomingOffset, TimelineListBox.ActualHeight -
+                            header.TranslatePoint(new Point(), TimelineListBox).Y);
+                }
+                foreach (var (key, header) in headers)
+                {
+                    double dy = headerTops.TryGetValue(key, out double oldY)
+                        ? oldY - header.TranslatePoint(new Point(), TimelineListBox).Y : incomingOffset;
+                    if (Math.Abs(dy) < .5) continue;
+                    var motion = new TranslateTransform();
+                    header.DataContextChanged -= ClearRecycledHeaderMotion;
+                    header.DataContextChanged += ClearRecycledHeaderMotion;
+                    header.RenderTransform = motion;
+                    motion.BeginAnimation(TranslateTransform.YProperty, Slide(dy));
+                }
+                foreach (var (border, tile, pos) in visibleAfter)
+                {
+                    var old = beforePositions.TryGetValue(tile.Item.Id, out var bounds)
+                        ? bounds : new Rect(pos.X, pos.Y + incomingOffset, border.ActualWidth, border.ActualHeight);
+                    // The tile scales about its centre. Preserve its full displacement even
+                    // when an entire row or a wide contiguous selection disappears.
+                    double dx = old.X - pos.X + (old.Width - border.ActualWidth) / 2;
+                    double dy = old.Y - pos.Y + (old.Height - border.ActualHeight) / 2;
+                    var (scale, translate) = EnsureTileTransforms(border);
+                    if (Math.Abs(old.Width - border.ActualWidth) >= .5)
+                        scale.BeginAnimation(ScaleTransform.ScaleXProperty, Slide(old.Width / border.ActualWidth, 1));
+                    if (Math.Abs(old.Height - border.ActualHeight) >= .5)
+                        scale.BeginAnimation(ScaleTransform.ScaleYProperty, Slide(old.Height / border.ActualHeight, 1));
+                    if (Math.Abs(dx) >= .5) translate.BeginAnimation(TranslateTransform.XProperty, Slide(dx));
+                    if (Math.Abs(dy) >= .5) translate.BeginAnimation(TranslateTransform.YProperty, Slide(dy));
                 }
             }
 
@@ -5186,7 +5236,11 @@ public partial class MainWindow : FluentWindow
         }
         finally
         {
+            foreach (var b in exitingBorders)
+                if (!b.IsHitTestVisible) ResetTileVisualTransform(b);
             _isAnimatingGridRemoval = false;
+            if (MediaGridPanel.IsVisible && Math.Abs(TimelineListBox.ActualWidth - _lastLayoutWidth) >= 2)
+                _resizeRebuildTimer.Start();
         }
     }
 
@@ -5747,7 +5801,7 @@ public partial class MainWindow : FluentWindow
 
     private void TimelineListBox_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (_currentTimeline.Rows.Count == 0)
+        if (_restoringGrid || _isAnimatingGridRemoval || _currentTimeline.Rows.Count == 0)
             return;
 
         // Ghi nhận tốc độ cuộn nhanh để tạm hoãn đọc thumbnail từ ổ đĩa cho các ảnh đang lướt vút qua
@@ -9719,7 +9773,16 @@ public partial class MainWindow : FluentWindow
         SetPlacesMapAirspaceHidden(false);
         _viewingMedia = null;
 
-        if (_needsGridRefreshOnViewerClose)
+        if (_viewerRemovedIds.Count > 0)
+        {
+            var anchor = CaptureGridAnchor(_viewerRemovedIds);
+            _viewerRemovedIds.Clear();
+            _needsGridRefreshOnViewerClose = false;
+            _timelineViewCache.Clear();
+            UpdateTimelineHeaderStatsInPlace();
+            RebuildTimelineLayout(anchor);
+        }
+        else if (_needsGridRefreshOnViewerClose)
         {
             _needsGridRefreshOnViewerClose = false;
             RefreshCurrentView();
@@ -9832,7 +9895,14 @@ public partial class MainWindow : FluentWindow
         _viewingMedia.IsFavorite = !_viewingMedia.IsFavorite;
         _session.Repository.SetFavorite(_viewingMedia.Id, _viewingMedia.IsFavorite);
         UpdateViewerTopBarStates(_viewingMedia);
-        _needsGridRefreshOnViewerClose = true;
+        if (_currentSection == "favorites" && !_viewingMedia.IsFavorite)
+        {
+            RemoveCurrentViewerItemAndAdvance(Strings.T("Đã bỏ yêu thích", "Removed from favorites"));
+            return;
+        }
+        foreach (var tile in _currentTimeline.AllTilesInOrder)
+            if (tile.Item.Id == _viewingMedia.Id) tile.NotifyFavoriteChanged();
+        _timelineViewCache.Clear();
     }
 
     private void ShowViewerToast(string message)
@@ -9853,9 +9923,11 @@ public partial class MainWindow : FluentWindow
         long removedId = _viewingMedia.Id;
         int idx = _currentMediaItems.FindIndex(m => m.Id == removedId);
         if (idx >= 0)
+        {
+            _gridMutation++;
+            _viewerRemovedIds.Add(removedId);
             _currentMediaItems.RemoveAt(idx);
-
-        _needsGridRefreshOnViewerClose = true;
+        }
 
         if (_currentMediaItems.Count == 0)
         {
@@ -10325,6 +10397,21 @@ public partial class MainWindow : FluentWindow
     {
         if (_initializingSettings) return;
         _session.Config.AutoEmptyTrashAfter30Days = AutoTrashCheckBox.IsChecked == true;
+        _session.SaveConfig();
+    }
+
+    private void ApplyThumbnailCorners()
+    {
+        bool rounded = _session.Config.RoundThumbnailCorners;
+        TimelineListBox.Resources["ThumbnailRadius"] = new CornerRadius(rounded ? 10 : 0);
+        // The selected image is inset by the two-DIP blue frame.
+        TimelineListBox.Resources["SelectedThumbnailRadius"] = new CornerRadius(rounded ? 8 : 0);
+    }
+
+    private void RoundThumbnailCorners_Click(object sender, RoutedEventArgs e)
+    {
+        _session.Config.RoundThumbnailCorners = RoundThumbnailCornersSwitch.IsChecked == true;
+        ApplyThumbnailCorners();
         _session.SaveConfig();
     }
 
@@ -11517,8 +11604,20 @@ public partial class MainWindow : FluentWindow
         bool nextIsDoc = !_viewingMedia.IsDocument;
         _session.Repository.SetMediaDocumentManualOverride(_viewingMedia.Id, nextIsDoc);
         _viewingMedia.IsDocument = nextIsDoc;
+        if (_currentSection == "documents" && !nextIsDoc)
+        {
+            RemoveCurrentViewerItemAndAdvance(Strings.T("Đã bỏ đánh dấu Tài liệu", "Removed document mark"));
+            return;
+        }
         UpdateViewerTopBarStates(_viewingMedia);
-        _needsGridRefreshOnViewerClose = true;
+        if (_currentSection == "favorites" && !_viewingMedia.IsFavorite)
+        {
+            RemoveCurrentViewerItemAndAdvance(Strings.T("Đã bỏ yêu thích", "Removed from favorites"));
+            return;
+        }
+        foreach (var tile in _currentTimeline.AllTilesInOrder)
+            if (tile.Item.Id == _viewingMedia.Id) tile.NotifyFavoriteChanged();
+        _timelineViewCache.Clear();
         ShowViewerToast(nextIsDoc
             ? Strings.T("Đã đánh dấu là Tài liệu", "Marked as Document")
             : Strings.T("Đã bỏ đánh dấu Tài liệu", "Removed Document mark"));

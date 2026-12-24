@@ -1216,7 +1216,7 @@
                                             <DataTemplate>
                                                 <Border x:Name="TileOuterBorder"
                                                         Width="{Binding TileWidth}" Height="{Binding TileHeight}"
-                                                        Margin="0,0,8,8" CornerRadius="10"
+                                                        Margin="0,0,8,8" CornerRadius="{DynamicResource ThumbnailRadius}"
                                                         Background="{Binding OuterBackground}"
                                                         Padding="{Binding InnerPadding}"
                                                         RenderTransformOrigin="0.5,0.5"
@@ -1232,8 +1232,21 @@
                                                         </TransformGroup>
                                                     </Border.RenderTransform>
                                                     <Grid>
-                                                        <!-- Inner Media Frame (shrinks cleanly inside #E8F0FE blue mat when selected!) -->
-                                                        <Border CornerRadius="{Binding InnerCornerRadius}" ClipToBounds="True" Background="#1B1F26">
+                                                        <!-- Inner Media Frame (2 DIP blue selection frame) -->
+                                                        <controls:ThumbnailFrame ClipToBounds="True">
+                                                            <controls:ThumbnailFrame.Style>
+                                                                <Style TargetType="controls:ThumbnailFrame">
+                                                                    <Setter Property="CornerRadius" Value="{DynamicResource ThumbnailRadius}"/>
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding ThumbnailImage}" Value="{x:Null}">
+                                                                            <Setter Property="Background" Value="{DynamicResource ControlFillColorSecondaryBrush}"/>
+                                                                        </DataTrigger>
+                                                                        <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                                            <Setter Property="CornerRadius" Value="{DynamicResource SelectedThumbnailRadius}"/>
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </controls:ThumbnailFrame.Style>
                                                             <Grid>
                                                                 <Image Source="{Binding ThumbnailImage}" Stretch="UniformToFill"
                                                                        RenderOptions.BitmapScalingMode="LowQuality" />
@@ -1298,7 +1311,7 @@
                                                                                    HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                                 </Border>
                                                             </Grid>
-                                                        </Border>
+                                                        </controls:ThumbnailFrame>
 
                                                         <!-- Top-Left Selection Checkmark Hit Area (Ảnh 5 hover + Ảnh 6 hollow ring + Ảnh 2/6 solid blue selected!) -->
                                                         <Grid HorizontalAlignment="Left" VerticalAlignment="Top"
@@ -1335,7 +1348,7 @@
                                                             <!-- 3. Solid Google Blue Selected Checkmark (Ảnh 2 & Ảnh 6 right) -->
                                                             <Grid Width="23" Height="23" HorizontalAlignment="Left" VerticalAlignment="Top"
                                                                   Margin="-3,-3,0,0" Visibility="{Binding SelectedCheckVisibility}" IsHitTestVisible="False">
-                                                                <Ellipse Fill="#1A73E8" Stroke="#E8F0FE" StrokeThickness="1.8" />
+                                                                <Ellipse Fill="#1A73E8" />
                                                                 <Path Data="M 6,11.7 L 9.7,15.3 L 17,7.9"
                                                                       Stroke="White" StrokeThickness="2.2"
                                                                       StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
@@ -2991,12 +3004,22 @@
                                 </DockPanel>
 
                                 <!-- Toggle 3: Proactive AI People & Pets scan -->
-                                <DockPanel Margin="0,2,0,0">
+                                <DockPanel Margin="0,2,0,12">
                                     <ui:ToggleSwitch x:Name="AutoScanAiCheckBox" DockPanel.Dock="Right" VerticalAlignment="Center"
                                                      Checked="AutoScanAiCheckBox_Changed" Unchecked="AutoScanAiCheckBox_Changed" />
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
                                         <ui:SymbolIcon Symbol="Sparkle20" FontSize="17" Foreground="#8B5CF6" Margin="0,0,11,0" VerticalAlignment="Center" />
                                         <TextBlock x:Name="TxtSettingAutoAi" Text="Tự động nhận diện khuôn mặt &amp; thú cưng"
+                                                   FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <DockPanel Margin="0,2,0,0">
+                                    <ui:ToggleSwitch x:Name="RoundThumbnailCornersSwitch" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                                     AutomationProperties.LabeledBy="{Binding ElementName=TxtRoundThumbnailCorners}"
+                                                     Click="RoundThumbnailCorners_Click" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <ui:SymbolIcon Symbol="Image20" FontSize="17" Foreground="#14B8A6" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtRoundThumbnailCorners" Text="Bo góc ảnh thu nhỏ"
                                                    FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </DockPanel>

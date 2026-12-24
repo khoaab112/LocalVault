@@ -17,8 +17,7 @@ public enum TimelineRowKind
 
 public sealed class TimelineTileViewModel : INotifyPropertyChanged
 {
-    private static readonly Brush DefaultOuterBrush = CreateFrozenBrush(27, 31, 38);
-    private static readonly Brush SelectedOuterBrush = CreateFrozenBrush(232, 240, 254); // Google Photos #E8F0FE
+    private static readonly Brush SelectedOuterBrush = CreateFrozenBrush(26, 115, 232); // Match the selection checkmark
 
     private BitmapImage? _thumbnailImage;
     private volatile bool _thumbRequested;
@@ -44,7 +43,6 @@ public sealed class TimelineTileViewModel : INotifyPropertyChanged
                 OnPropertyChanged(nameof(IsSelected));
                 OnPropertyChanged(nameof(OuterBackground));
                 OnPropertyChanged(nameof(InnerPadding));
-                OnPropertyChanged(nameof(InnerCornerRadius));
                 OnPropertyChanged(nameof(SelectedCheckVisibility));
                 OnPropertyChanged(nameof(UnselectedRingVisibility));
             }
@@ -65,9 +63,8 @@ public sealed class TimelineTileViewModel : INotifyPropertyChanged
         }
     }
 
-    public Brush OuterBackground => _isSelected ? SelectedOuterBrush : DefaultOuterBrush;
-    public Thickness InnerPadding => _isSelected ? new Thickness(10) : new Thickness(0);
-    public CornerRadius InnerCornerRadius => _isSelected ? new CornerRadius(8) : new CornerRadius(10);
+    public Brush OuterBackground => _isSelected ? SelectedOuterBrush : Brushes.Transparent;
+    public Thickness InnerPadding => _isSelected ? new Thickness(2) : new Thickness(0);
     public Visibility SelectedCheckVisibility => _isSelected ? Visibility.Visible : Visibility.Collapsed;
     public Visibility UnselectedRingVisibility => (!_isSelected && _isSelectionModeActive) ? Visibility.Visible : Visibility.Collapsed;
 

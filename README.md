@@ -72,14 +72,18 @@ dotnet run --project src\LocalVault.App\LocalVault.App.csproj -- --vault-root D:
 # 4a. Build nhanh trên máy (không nén .zip -> chạy trực tiếp LocalVault.Setup.exe)
 .\scripts\build-local.ps1
 
-# 4b. Đóng gói cả 2 tệp .zip để đăng GitHub Release (thêm -SkipBuild nếu vừa chạy 4a)
+# 4b. Đóng gói 2 ZIP Windows và APK Android thử nghiệm
 .\scripts\build-release-zip.ps1
+
+# -SkipBuild dùng lại bản Windows từ 4a, vẫn chạy Gradle để cập nhật APK.
+# -SkipAndroid chỉ đóng gói Windows.
 ```
 
 Sau khi chạy, toàn bộ gói phát hành nằm trong `publish\release\`:
 - `publish\release\LocalVault-Setup-v<version>\` — Thư mục bộ cài chạy trực tiếp ngay trên máy (`build-local.ps1`).
 - `publish\release\LocalVault-Setup-v<version>.zip` — Gói bộ cài đầy đủ cho người dùng cài mới lần đầu (`build-release-zip.ps1`).
 - `publish\release\LocalVault-v<version>-update.zip` — Gói cập nhật nhẹ cho tính năng tự cập nhật trong app qua **GitHub Releases** (`build-release-zip.ps1`).
+- `publish\release\LocalVault-Sync-v<version>-debug.apk` — APK thử nghiệm cùng phiên bản với PC. Cần JDK 17 và Android SDK 36. APK dùng khóa debug, cần ký bằng khóa phát hành riêng trước khi phân phối chính thức.
 
 ---
 
@@ -88,7 +92,7 @@ Sau khi chạy, toàn bộ gói phát hành nằm trong `publish\release\`:
 Chỉ `git push` code thì app **không** báo cập nhật — app kiểm tra phiên bản qua **GitHub Releases** (`khoaab112/LocalVault`, yêu cầu repo ở chế độ **Public**).
 
 1. **Tăng phiên bản** trong [Directory.Build.props](Directory.Build.props) (ví dụ `0.5.0` → `0.6.0`).
-2. **Đóng gói phát hành (tạo cả 2 file `.zip`):**
+2. **Đóng gói hai ZIP Windows và APK Android thử nghiệm**
    ```powershell
    .\scripts\build-release-zip.ps1
    ```
@@ -118,7 +122,7 @@ LocalVault/
 │   └── LocalVault.Core.Tests/  # Kiểm thử tự động xUnit
 ├── scripts/
 │   ├── build-local.ps1         # Build nhanh thư mục bộ cài chạy trực tiếp trên máy
-│   └── build-release-zip.ps1   # Đóng gói cả 2 file .zip (Setup + Update) để đăng GitHub Release
+│   └── build-release-zip.ps1   # Đóng gói ZIP Setup, ZIP Update và APK Android thử nghiệm
 └── assets/                     # Logo & icon ứng dụng
 ```
 

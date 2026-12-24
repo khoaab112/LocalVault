@@ -218,15 +218,13 @@ internal sealed class PhoneHost : IDisposable
             using var cancel = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, context.RequestAborted,
                 sessions.GetOrAdd(id, _ => new()).Token);
             var ct = cancel.Token;
-            byte[]? data = null;
-            if (req.Path == "/chunk")
-            {
-                if (req.ContentLength is not (> 0 and <= 4194304)) throw new InvalidDataException();
-                data = new byte[req.ContentLength.Value];
-                await req.Body.ReadExactlyAsync(data, ct);
-            }
-            else if (req.ContentLength is not (> 0 and <= 2097152)) throw new InvalidDataException();
-            using var body = data == null ? await JsonDocument.ParseAsync(req.Body, cancellationToken: ct) : null;
+            bool chunk = req.Path == "/chunk";
+            if (req.ContentLength is not long length || length <= 0 || length > (chunk ? 4194304 : 2097152))
+                throw new InvalidDataException();
+            using var rental = chunk ? System.Buffers.MemoryPool<byte>.Shared.Rent((int)length) : null;
+            var data = rental == null ? Memory<byte>.Empty : rental.Memory[..(int)length];
+            if (chunk) await req.Body.ReadExactlyAsync(data, ct);
+            using var body = chunk ? null : await JsonDocument.ParseAsync(req.Body, cancellationToken: ct);
             await gate.WaitAsync(ct);
             object response;
             try
@@ -278,7 +276,7 @@ internal sealed class PhoneHost : IDisposable
                     case "/chunk":
                         if (!transfers.TryGetValue(id, out var file) || req.Headers["X-Hash"] != file.Hash ||
                             !long.TryParse(req.Headers["X-Offset"], out var offset)) throw new InvalidDataException();
-                        var result = await Store.Append(p, file, offset, data!, ct);
+                        var result = await Store.Append(p, file, offset, data, ct);
                         if (result.State != "send") transfers.Remove(id);
                         response = result;
                         break;

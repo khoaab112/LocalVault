@@ -143,7 +143,8 @@ internal sealed class PhonesWindow : Window
 {
     readonly PhoneHost host;
     readonly Core.VaultSession vault;
-    readonly TextBlock info = new() { TextWrapping = TextWrapping.Wrap };
+    readonly TextBlock info = new() { TextWrapping = TextWrapping.Wrap, Foreground=Brushes.IndianRed };
+    readonly TextBlock diskSpace = Label("",12);
     readonly StackPanel list = new();
     readonly StackPanel invite = new();
     readonly TextBlock countdown = Label("",12);
@@ -255,6 +256,8 @@ internal sealed class PhonesWindow : Window
         Width = Math.Min(1060,SystemParameters.WorkArea.Width); Height = Math.Min(800,SystemParameters.WorkArea.Height); MinWidth = 640; MinHeight = 450;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         ApplySurface(this);
+        UseLayoutRounding = true;
+        Icon = new BitmapImage(new Uri("pack://application:,,,/Assets/logo.png"));
         var root = new DockPanel { Margin = new Thickness(24) };
         var head = new StackPanel();
         var add = ActionButton("Thêm thiết bị", ShowCode, ControlAppearance.Primary);
@@ -263,21 +266,40 @@ internal sealed class PhonesWindow : Window
         var title = new DockPanel();
         DockPanel.SetDock(add, Dock.Right);
         title.Children.Add(add);
-        title.Children.Add(Label(Title, 24, true));
+        add.Margin = new Thickness(12,0,0,0);
+        add.Height = 36;
+        add.FontSize = 14;
+        add.Background = new SolidColorBrush(Color.FromRgb(0,120,196));
+        add.MouseOverBackground = new SolidColorBrush(Color.FromRgb(0,102,179));
+        add.Foreground = Brushes.White;
+        add.BorderThickness = new Thickness(0);
+        add.VerticalAlignment = VerticalAlignment.Center;
+        var titleLine = WithIcon(SymbolRegular.ArrowSync24, Label(Title, 21, true));
+        ((SymbolIcon)titleLine.Children[0]).FontSize = 22;
+        title.Children.Add(titleLine);
         normalHeader.Children.Add(title);
+        var badges = new WrapPanel { Margin = new Thickness(-8,4,0,0) };
+        bool darkTheme = vault.Config.Theme != "Light";
+        var neutral = darkTheme ? Colors.LightGray : Colors.DimGray;
+        badges.Children.Add(Chip(Label("LAN",12),SymbolRegular.Globe24,darkTheme ? Colors.SkyBlue : Colors.SteelBlue));
+        badges.Children.Add(Chip(Label(Environment.MachineName,12),SymbolRegular.Desktop20,neutral));
+        badges.Children.Add(Chip(diskSpace,SymbolRegular.HardDrive20,neutral));
+        normalHeader.Children.Add(badges);
         normalHeader.Children.Add(info);
         head.Children.Add(normalHeader);
         head.Children.Add(pairingHeader);
         BuildPairingPage();
         clock.Tick += (_,_) => TickCode();
         var options = new WrapPanel { Margin = new Thickness(0, 12, 0, 4) };
-        var tray = new CheckBox { Content = "Chạy dưới khay khi đóng cửa sổ", IsChecked = vault.Config.PhoneSyncTray, Margin = new Thickness(0,0,22,0) };
+        var tray = new Wpf.Ui.Controls.ToggleSwitch { Content = "Chạy dưới khay khi đóng cửa sổ",
+            IsChecked = vault.Config.PhoneSyncTray, Margin = new Thickness(0,0,32,6) };
         tray.Click += (_, _) => { vault.Config.PhoneSyncTray = tray.IsChecked == true; vault.Config.Save(vault.Paths.ConfigPath); };
         options.Children.Add(tray);
         const string run = @"Software\Microsoft\Windows\CurrentVersion\Run";
         string command = $"\"{Environment.ProcessPath}\" --vault-root \"{vault.Paths.VaultRoot}\"";
-        var startup = new CheckBox
+        var startup = new Wpf.Ui.Controls.ToggleSwitch
         {
+            Margin = new Thickness(0,0,0,6),
             Content = "Khởi động cùng Windows trên PC này"
         };
         try
@@ -319,7 +341,7 @@ internal sealed class PhonesWindow : Window
         scroll.HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled;
         scroll.SizeChanged+=(_,_)=>{
             bool compact=ActualWidth<820||ActualHeight<620;
-            root.Margin=new Thickness(compact?12:20);
+            root.Margin=new Thickness(compact?12:24);
             note.Visibility=ActualHeight<560?Visibility.Collapsed:Visibility.Visible;
         };
         body.Children.Add(invite);
@@ -329,7 +351,7 @@ internal sealed class PhonesWindow : Window
         root.Children.Add(scroll);
         Content = root;
         host.Approve = name => Dispatcher.InvokeAsync(() => Approve(name)).Task;
-        timer.Tick += (_, _) => { try { Update(); } catch (Exception ex) { info.Text = ex.Message; } };
+        timer.Tick += (_, _) => { try { Update(); } catch (Exception ex) { info.Text = ex.Message; info.Visibility = Visibility.Visible; } };
         host.PreviewSession = Guid.NewGuid().ToString("N");
         Closed += (_, _) => { clock.Stop(); timer.Stop(); host.Approve = null; host.CancelInvite(); host.ClearPreviews(); };
         Update();
@@ -556,12 +578,14 @@ internal sealed class PhonesWindow : Window
         if (invite.Visibility == Visibility.Visible) return;
         var devices = host.Store.List().Where(d => !d.Phone.Revoked).ToList();
         var history = host.Store.Revocations();
-        info.Text = $"LAN  •  {Environment.MachineName}  •  {capacity.Text}   {host.Error}";
+        diskSpace.Text = capacity.Text;
+        info.Text = host.Error ?? "";
+        info.Visibility = string.IsNullOrWhiteSpace(info.Text) ? Visibility.Collapsed : Visibility.Visible;
         string Status(Phone p) =>
             host.Activity.TryGetValue(p.Id, out var a) && (DateTime.UtcNow - a.Seen).TotalSeconds < 12 ? "Trực tuyến  ·  " + a.Status : "Chờ kết nối";
         string key = host.PreviewVersion + "|" + string.Join("|", devices.Select(d => $"{d.Phone.Id}:{d.Phone.Revision}:{d.Count}:{d.Last}:{d.Error}:{Status(d.Phone)}"));
         key = $"{host.Store.FolderVersion}:{revokedTab}:{history.Length}:{history.FirstOrDefault()?.Id}:" + key;
-        foreach(var log in logs.Values)if(log.IsVisible)((Action)log.Tag)();
+        foreach(var log in logs.Values)if(log.IsVisible)log.Reload();
         if (key == signature && list.Children.Count > 0) return;
         if (System.Windows.Input.Keyboard.FocusedElement is Wpf.Ui.Controls.TextBox field && field.Tag as string=="folderSearch" && key!=signature && signature!="") return;
         signature = key;
@@ -581,7 +605,7 @@ internal sealed class PhonesWindow : Window
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(12),
                 Padding = new Thickness(16),
-                Margin = new Thickness(0, 14, 8, 0)
+                Margin = new Thickness(0, 10, 0, 0)
             };
             surface.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
             surface.SetResourceReference(Border.BorderBrushProperty, "ControlElevationBorderBrush");
@@ -592,7 +616,9 @@ internal sealed class PhonesWindow : Window
             var green=dark?Colors.MediumAquamarine:Colors.SeaGreen;
             var header=new StackPanel();
             var title=new WrapPanel();
-            title.Children.Add(Label(p.Name,18,true));
+            var name = Label(p.Name,18,true);
+            name.VerticalAlignment = VerticalAlignment.Center;
+            title.Children.Add(name);
             title.Children.Add(Chip(Label(online?"Trực tuyến":"Ngoại tuyến",12,true),SymbolRegular.Globe24,online?green:Colors.Gray));
             header.Children.Add(title);
             var code=Label("Mã thiết bị   "+PhoneIdentity.Code(p.DeviceKey??p.Id),13);
@@ -639,9 +665,13 @@ internal sealed class PhonesWindow : Window
                     "pause"=>p.Paused?SymbolRegular.Play16:SymbolRegular.Pause16,
                     "scan"=>SymbolRegular.ArrowClockwise16,"folders"=>SymbolRegular.Folder20,
                     "history"=>SymbolRegular.History20,_=>SymbolRegular.Prohibited16 });
+                tool.Height=36;
+                tool.FontSize=14;
+                tool.VerticalContentAlignment=VerticalAlignment.Center;
+                tool.Margin=new Thickness(0,6,8,4);
                 if(id=="pause"){
                     tool.Background=new SolidColorBrush(p.Paused?Color.FromRgb(2,132,199):Color.FromRgb(245,158,11));
-                    tool.BorderBrush=tool.Background;tool.Foreground=Brushes.White;
+                    tool.BorderThickness=new Thickness(0);tool.BorderBrush=tool.Background;tool.Foreground=Brushes.White;
                     tool.MouseOverBackground=new SolidColorBrush(p.Paused?Color.FromRgb(3,105,161):Color.FromRgb(217,119,6));
 
                 }
@@ -653,7 +683,8 @@ internal sealed class PhonesWindow : Window
             Tool("history", "Lịch sử");
             Tool("revoke", "Thu hồi");
 
-            card.Children.Add(new Separator { Margin = new Thickness(0, 8, 0, 6) });
+            card.Children.Add(new Border { Height=1, Margin=new Thickness(0,16,0,16),
+                Background=new SolidColorBrush(Color.FromArgb(55,128,135,145)) });
             if (active is null or "pause")
             {
                 var foot=new WrapPanel();
@@ -671,29 +702,31 @@ internal sealed class PhonesWindow : Window
             }
             if (active == "scan")
             {
-                card.Children.Add(Label(p.Paused ? "Đã yêu cầu quét lại. Chọn Tiếp tục để bắt đầu." : "Đã gửi yêu cầu đối chiếu lại các thư mục đã chọn."));
-                card.Children.Add(ActionButton("Sao lưu lại tệp đã xóa", () =>
+                var message = p.Paused ? "Đã yêu cầu quét lại. Chọn Tiếp tục để bắt đầu." : "Đã gửi yêu cầu đối chiếu lại các thư mục đã chọn.";
+                var retry = ActionButton("Sao lưu lại tệp đã xóa", () =>
                 {
                     if (MessageBox.Show(this, "Cho phép nhập lại tệp đã xóa vĩnh viễn của máy này?", "Sao lưu lại", MessageBoxButton.YesNo) == MessageBoxResult.Yes)
                     {
                         host.Store.AllowReimport(p.Id); Edit(x => x with { Scan = x.Scan + 1 });
                     }
-                }));
+                });
+                retry.Icon = new SymbolIcon(SymbolRegular.ArrowClockwise16);
+                retry.Background = Brushes.Transparent;
+                retry.BorderBrush = new SolidColorBrush(Color.FromArgb(90,128,140,160));
+                card.Children.Add(DevicePrompt(message,retry));
                 continue;
             }
             if (active == "revoke")
             {
-                card.Children.Add(Label($"Ngắt kết nối {p.Name}? Ảnh đã lưu sẽ được giữ lại."));
-                var confirm = new WrapPanel();
-                confirm.Children.Add(ActionButton("Xác nhận thu hồi", () =>
+                var confirm = ActionButton("Xác nhận thu hồi", () =>
                 {
                     host.Store.Save(p with { Revoked = true });
                     host.Disconnect(p.Id);
                     expanded.Remove(p.Id);
                     foreach (var a in p.Albums) draft.Remove((p.Id,a.Id));
-                }, ControlAppearance.Danger));
-                confirm.Children.Add(ActionButton("Hủy", () => { expanded.Remove(p.Id); signature = ""; }));
-                card.Children.Add(confirm);
+                }, ControlAppearance.Danger);
+                var cancel = ActionButton("Hủy", () => { expanded.Remove(p.Id); signature = ""; });
+                card.Children.Add(DevicePrompt($"Ngắt kết nối {p.Name}? Ảnh đã lưu sẽ được giữ lại.",confirm,cancel));
                 continue;
             }
             if (p.Albums.Length == 0)
@@ -834,116 +867,35 @@ internal sealed class PhonesWindow : Window
         }
     }
 
-    readonly Dictionary<string,StackPanel> logs=new();
-    StackPanel ActivityPanel(string id)
+    static DockPanel DevicePrompt(string message, params Button[] buttons)
     {
-        if(logs.TryGetValue(id,out var existing)){
-            if(existing.Parent is Panel parent)parent.Children.Remove(existing);
-            ((Action)existing.Tag)();
-            return existing;
-        }
-        var root=logs[id]=new StackPanel();
-        var heading=Label("Lịch sử hoạt động",15,true);
-        root.Children.Add(heading);
-        var filters=new WrapPanel();root.Children.Add(filters);
-        var actions=new WrapPanel();root.Children.Add(actions);
-        var search=new TextBox { Height=36,VerticalContentAlignment=VerticalAlignment.Center, Width=176,Margin=new Thickness(0,6,8,6),Padding=new Thickness(6),ToolTip="Tìm trong lịch sử" };
-        var searchTitle=Label("Tìm kiếm",13);
-        searchTitle.VerticalAlignment=VerticalAlignment.Center;
-        searchTitle.Margin=new Thickness(0,0,10,0);
-        actions.Children.Add(searchTitle);actions.Children.Add(search);
-        var date=new DatePicker { Height=36,VerticalContentAlignment=VerticalAlignment.Center, Width=150,Margin=new Thickness(0,6,8,6) };actions.Children.Add(date);
-        var warning=new Border {Background=new SolidColorBrush(Color.FromArgb(38,225,65,40)),Padding=new Thickness(8),CornerRadius=new CornerRadius(6)};
-        root.Children.Add(warning);
-        var table=new ListView {MaxHeight=285,Margin=new Thickness(0,8,0,0)};
-        table.SetResourceReference(Control.BackgroundProperty,"ApplicationBackgroundBrush");
-        table.SetResourceReference(Control.ForegroundProperty,"TextFillColorPrimaryBrush");
-        table.SetResourceReference(Control.BorderBrushProperty,"ControlElevationBorderBrush");
-        var view=new GridView();table.View=view;
-        var headerStyle=new Style(typeof(GridViewColumnHeader));
-        var template=new ControlTemplate(typeof(GridViewColumnHeader));
-        var header=new FrameworkElementFactory(typeof(ContentPresenter));
-        header.SetValue(FrameworkElement.MarginProperty,new Thickness(7,8,0,8));
-        header.SetBinding(ContentPresenter.ContentProperty,new System.Windows.Data.Binding("Content"){RelativeSource=System.Windows.Data.RelativeSource.TemplatedParent});
-        template.VisualTree=header;
-        headerStyle.Setters.Add(new Setter(Control.TemplateProperty,template));
-        headerStyle.Setters.Add(new Setter(Control.FontWeightProperty,FontWeights.SemiBold));
-        headerStyle.Setters.Add(new Setter(Control.ForegroundProperty,new DynamicResourceExtension("TextFillColorPrimaryBrush")));
-        view.ColumnHeaderContainerStyle=headerStyle;
-        table.SizeChanged+=(_,_)=>{
-            bool narrow=table.ActualWidth<680;
-            view.Columns[0].Width=narrow?130:148;
-            view.Columns[1].Width=narrow?94:108;
-            view.Columns[3].Width=narrow?78:103;
-            view.Columns[2].Width=Math.Max(120,table.ActualWidth-(narrow?332:390));
-        };
-        foreach(var (caption,field,width) in new[]{("Thời gian","Time",148),("Trạng thái","State",108),("Hoạt động / Chi tiết","Message",305),("Phân loại","Group",103)})
+        var row = new DockPanel();
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        DockPanel.SetDock(actions, Dock.Right);
+        foreach (var button in buttons)
         {
-            var column=new GridViewColumn { Header=caption,Width=width };
-            if(field=="State"){
-                var text=new FrameworkElementFactory(typeof(TextBlock));
-                text.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding(field));
-                text.SetBinding(TextBlock.ForegroundProperty,new System.Windows.Data.Binding("Tint"));
-                text.SetValue(TextBlock.FontWeightProperty,FontWeights.SemiBold);
-                column.CellTemplate=new DataTemplate {VisualTree=text};
-            }else column.DisplayMemberBinding=new System.Windows.Data.Binding(field);
-            view.Columns.Add(column);
+            button.Margin = new Thickness(8,0,0,0);
+            button.Height = 36;
+            button.FontSize = 14;
+            actions.Children.Add(button);
         }
-        root.Children.Add(table);
-        var footer=Label("",12);root.Children.Add(footer);
-        int filter=0;
-        PhoneStore.ActivityEntry[] rows=[];
-        void Details(PhoneStore.ActivityEntry e)=>MessageBox.Show(this,e.Time+"\n"+e.Message,"Chi tiết hoạt động");
-        void Draw()
-        {
-            var data=rows.Select(e=>{
-                bool compare=e.Message.Contains("đối chiếu",StringComparison.OrdinalIgnoreCase);
-                bool paused=e.Message.Contains("tạm dừng",StringComparison.OrdinalIgnoreCase);
-                bool system=e.Message.Contains("Ghép")||e.Message.Contains("Khôi phục")||e.Message.Contains("Thu hồi");
-                int type=e.Error?3:system?2:1;
-                return new {Entry=e,e.Time,e.Message,Type=type,Group=e.Error?"Lỗi":system?"Hệ thống":compare?"Đối chiếu":"Sao lưu",
-                    State=e.Error?"Lỗi":paused?"Tạm dừng":compare?"Đối chiếu":system?"Thiết bị":e.Message.StartsWith("Đã sao lưu")?"Hoàn tất":"Thông tin",
-                    Tint=e.Error?Brushes.IndianRed:paused?Brushes.DarkOrange:system?Brushes.Teal:Brushes.DodgerBlue};
-            }).Where(a=>(filter==0||filter==a.Type)&&a.Message.Contains(search.Text,StringComparison.OrdinalIgnoreCase)
-                &&(date.SelectedDate==null||a.Time.StartsWith(date.SelectedDate.Value.ToString("yyyy-MM-dd")))).ToArray();
-            table.ItemsSource=data;
-            footer.Text=$"Hiển thị {data.Length} / {rows.Length} sự kiện";
-        }
-        void Reload()
-        {
-            var next=host.Store.Events(id);
-            if(next.SequenceEqual(rows)&&filters.Children.Count>0)return;
-            rows=next;
-            heading.Text=$"Lịch sử hoạt động   ({rows.Length} sự kiện)";
-            void Tabs(){
-                filters.Children.Clear();
-                foreach(var caption in new[]{"Tất cả","Đối chiếu & Sao lưu","Hệ thống",$"Lỗi & Cảnh báo ({rows.Count(e=>e.Error)})"}){
-                    int index=filters.Children.Count;
-                    filters.Children.Add(ActionButton(caption,()=>{filter=index;Tabs();Draw();},filter==index?ControlAppearance.Primary:ControlAppearance.Secondary));
-                }
-            }
-            Tabs();
-            var error=rows.FirstOrDefault(e=>e.Error);
-            warning.Visibility=error==null?Visibility.Collapsed:Visibility.Visible;
-            if(error!=null){
-                var line=new DockPanel();
-                var detail=ActionButton("Xem chi tiết",()=>Details(error));
-                DockPanel.SetDock(detail,Dock.Right);line.Children.Add(detail);
-                line.Children.Add(Label($"⚠  Lỗi gần nhất  {error.Time} — {error.Message}",12));warning.Child=line;
-            }
-            Draw();
-        }
-        table.MouseDoubleClick+=(_,_)=>{if(table.SelectedItem is {} item && item.GetType().GetProperty("Entry")?.GetValue(item) is PhoneStore.ActivityEntry e)Details(e);};
-        search.TextChanged+=(_,_)=>Draw();date.SelectedDateChanged+=(_,_)=>Draw();
-        actions.Children.Add(ActionButton("Bỏ lọc",()=>{filter=0;search.Clear();date.SelectedDate=null;filters.Children.Clear();Reload();}));
-        actions.Children.Add(ActionButton("Xóa lịch sử",()=>{
-            if(rows.Length==0)return;
-            var through=rows[0].Id;
-            if(MessageBox.Show(this,"Xóa lịch sử hoạt động của thiết bị này? Ảnh và tiến độ sẽ được giữ lại.","Xóa lịch sử",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)==MessageBoxResult.Yes){
-                host.Store.ClearEvents(id,through);Reload();
-            }
-        }));
-        root.Tag=(Action)Reload;Reload();return root;
+        row.Children.Add(actions);
+        var text = Label(message);
+        text.Margin = new Thickness(0,0,12,0);
+        text.VerticalAlignment = VerticalAlignment.Center;
+        row.Children.Add(text);
+        return row;
+    }
+
+    readonly Dictionary<string,Controls.PhoneHistory> logs = new();
+    Controls.PhoneHistory ActivityPanel(string id)
+    {
+        if (!logs.TryGetValue(id, out var panel))
+            logs[id] = panel = new Controls.PhoneHistory(() => host.Store.Events(id),
+                through => host.Store.ClearEvents(id,through));
+        if (panel.Parent is Panel parent) parent.Children.Remove(panel);
+        panel.Reload();
+        return panel;
     }
 
     Button FolderTile(string device, Album album, PhoneStore.FolderRemaining remaining, bool selected, Action toggle)
