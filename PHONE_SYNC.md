@@ -8,11 +8,11 @@
 4. Trên PC, chọn **Đồng bộ điện thoại → Thêm thiết bị**. Trên Android chọn **Quét QR ghép nối** và cấp quyền camera. Mã hết hạn sau 3 phút và chỉ nhận một yêu cầu.
 5. Kiểm tra tên máy trên PC. Chọn thiết bị mới hoặc khôi phục một thiết bị đã lưu rồi chọn **Cho phép**. Khôi phục vô hiệu hóa thông tin kết nối cũ. Nếu đã đổi tài khoản Windows hoặc máy PC, dùng QR mới và khôi phục để giữ lịch sử.
 6. Cấp quyền đọc toàn bộ ảnh, video và vị trí gốc của nội dung đa phương tiện trên Android để giữ metadata. Cho phép thông báo khi truyền nền. Chọn album trên PC hoặc điện thoại. Sau lần đầu, mở hai ứng dụng theo thứ tự bất kỳ. Thay đổi album có thể mất vài giây để hiển thị.
-7. **Tạm dừng** giữ trạng thái giữa các phiên. **Quét lại** yêu cầu đọc lại SHA-256, có thể mất nhiều thời gian. **Thu hồi** ngắt quyền của thiết bị. Thao tác bỏ chọn album giữ nguyên ảnh đã nhập.
+7. **Tạm dừng** giữ trạng thái giữa các phiên. **Quét lại** trên PC yêu cầu đọc lại SHA-256, có thể mất nhiều thời gian. **Thu hồi** ngắt quyền của thiết bị. Thao tác bỏ chọn album giữ nguyên ảnh đã nhập.
 
 ## Hàng đợi sao lưu
 
-- Sau khi chọn **Lưu và sao lưu**, có thể đóng cửa sổ **Đồng bộ điện thoại**. Mở **Hàng đợi** để xem từng máy, số thư mục, trạng thái và tiến độ. Hàng đợi giữ dòng theo dõi cho máy có thư mục đã chọn, kể cả sau khi hoàn tất. Bộ đếm bên ngoài chỉ tính đợt đang chạy hoặc đang chờ.
+- Trên Android, lưu lựa chọn thư mục qua USB hoặc Wi-Fi sẽ đưa bạn về màn **Sao lưu**. Sau khi chọn **Lưu và sao lưu**, có thể đóng cửa sổ **Đồng bộ điện thoại**. Mở **Hàng đợi** để xem từng máy, số thư mục, trạng thái và tiến độ. Hàng đợi giữ dòng theo dõi cho máy có thư mục đã chọn, kể cả sau khi hoàn tất. Bộ đếm bên ngoài chỉ tính đợt đang chạy hoặc đang chờ.
 - Mỗi điện thoại có nút **Tạm dừng** và **Tiếp tục** riêng. Nút tạm dừng nhập tệp trên thanh công cụ chỉ điều khiển các đợt nhập trên PC. Sao lưu điện thoại có thể chạy cùng lúc với nhập tệp.
 - Để đóng cửa sổ chính mà vẫn nhận tệp, bật **Chạy dưới khay khi đóng cửa sổ**. Thoát hẳn ứng dụng hoặc tắt PC sẽ ngắt truyền. Mở lại cùng kho và kết nối điện thoại để tiếp tục.
 - Khi chuyển ứng dụng hoặc khóa màn hình, đợt đang chạy tiếp tục với thông báo tiến độ. Nếu mất kết nối, ứng dụng thử lại trong tối đa 10 phút. Bật **Tự động tìm PC và sao lưu khi chạy nền** nếu muốn tiếp tục tìm PC sau khoảng này và theo dõi ảnh mới sau khi hoàn tất. Tùy chọn này có thể tiêu tốn thêm pin.
@@ -22,7 +22,7 @@
 
 - Nếu rớt mạng, mở lại hai ứng dụng khi mạng sẵn sàng. Đừng xóa `staging/phone`. Khi rút ổ, đóng ứng dụng và gắn lại đúng kho trước khi mở lại nếu Windows mất khóa tệp.
 - Khi đổi IP, ứng dụng thử tìm PC bằng broadcast IPv4. Wi-Fi khách, mạng tách VLAN hoặc chặn broadcast có thể làm thiết bị không tìm thấy nhau. Chỉ hỗ trợ địa chỉ riêng IPv4, link-local và loopback. Một tiến trình lắng nghe trên mỗi PC tại cùng cổng.
-- Dùng **Quét lại** để tìm bản bị hỏng. Khi sửa bản hỏng, bản cũ được giữ dưới dạng `.damaged` trong staging. Tệp trong thùng rác cần được khôi phục từ thùng rác. Sau khi xóa vĩnh viễn, chọn **Sao lưu lại tệp đã xóa** trên PC nếu muốn nhận lại nội dung trước đây của thiết bị.
+- Dùng **Quét lại** để tìm bản bị hỏng. Khi sửa bản hỏng, bản cũ được giữ dưới dạng `.damaged` trong staging. Tệp trong thùng rác cần được khôi phục từ thùng rác. Sau khi xóa vĩnh viễn trên PC, chọn **Quét lại → Sao lưu lại tệp đã xóa** trên PC. Bản gốc phải còn trong thư mục đã chọn trên điện thoại. Nếu đang tạm dừng, chọn **Tiếp tục** để bắt đầu.
 - Android nhận diện album bằng volume và đường dẫn tương đối. Nếu đổi thẻ hoặc đổi đường dẫn, kiểm tra album cũ và chọn lại album mới. Hai thư mục trùng tên ở vị trí khác nhau vẫn được tách riêng.
 - Mặc định không chạy cùng Windows, không thu nhỏ xuống khay khi đóng và không tìm PC sau khi rời Android. Có thể bật từng mục trong giao diện. Tùy chọn khởi động Windows ghi vào Run của người dùng hiện tại và cần thiết lập lại nếu đổi ký tự ổ. Android dùng dịch vụ foreground cho đợt truyền đang chạy, có thể bị hệ điều hành dừng. Mở lại ứng dụng để tiếp tục.
 

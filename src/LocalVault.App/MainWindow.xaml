@@ -2604,10 +2604,15 @@
                                                     BorderBrush="{DynamicResource ControlElevationBorderBrush}">
                                                 <DockPanel>
                                                     <ui:SymbolIcon Symbol="Phone20" FontSize="22" Foreground="#318BE2" Margin="0,0,14,0"/>
-                                                    <ui:Button DockPanel.Dock="Right" Content="{Binding Action}" Click="TogglePhoneJob"
+                                                    <ui:Button DockPanel.Dock="Right" Content="{Binding Action}" IsEnabled="{Binding CanToggle}" Click="TogglePhoneJob"
                                                                Tag="{Binding Id}" Margin="14,0,0,0" VerticalAlignment="Center"/>
                                                     <StackPanel>
-                                                        <TextBlock FontWeight="SemiBold" Text="{Binding Title}" TextTrimming="CharacterEllipsis"/>
+                                                        <DockPanel>
+                                                            <TextBlock DockPanel.Dock="Right" FontWeight="SemiBold" Margin="12,0,0,0"
+                                                                       Text="{Binding PercentText}" Visibility="{Binding Bar}"/>
+                                                            <TextBlock FontWeight="SemiBold" Text="{Binding Title}" TextTrimming="CharacterEllipsis"/>
+                                                        </DockPanel>
+                                                        <TextBlock Margin="0,5,0,0" Text="{Binding Detail}" Visibility="{Binding DetailVisibility}" TextWrapping="Wrap"/>
                                                         <TextBlock Margin="0,3,0,0" Opacity="0.85" Text="{Binding Status}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Status}"/>
                                                         <ProgressBar Loaded="OnStripeLoaded" Margin="0,7,0,0" Height="7" Maximum="100" Value="{Binding Percent}"
                                                                      Visibility="{Binding Bar}" IsIndeterminate="{Binding Indeterminate}"/>

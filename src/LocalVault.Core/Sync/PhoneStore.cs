@@ -21,7 +21,11 @@ public record PhoneIdentity(string Name, string? DeviceKey, string? Model)
     public static string Code(string key) => (key[..4] + "-" + key[4..8]).ToUpperInvariant();
 }
 public record Summary(Phone Phone, long Count, long Bytes, string Last, string Error);
-public record Plan(string State, long Offset = 0);
+public record Plan(string State, long Offset = 0)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool AlreadyStored { get; init; }
+}
 public record PhoneJob(Phone Device, bool Pending);
 
 /// Calls are serialized by the host. Remote names are metadata only.
@@ -64,6 +68,14 @@ public sealed class PhoneStore
               device TEXT, album TEXT, source TEXT, name TEXT, size INTEGER, modified INTEGER,
               hash TEXT, stamp INTEGER, saved TEXT, PRIMARY KEY(device,album,source));
             CREATE INDEX IF NOT EXISTS phone_hash ON phone_sources(hash);
+            CREATE TABLE IF NOT EXISTS phone_usb_bindings(
+              device TEXT PRIMARY KEY, locator_hash TEXT NOT NULL UNIQUE, installation TEXT NOT NULL,
+              public_key_digest TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+              FOREIGN KEY(device) REFERENCES phones(id));
+            CREATE TABLE IF NOT EXISTS phone_usb_control_state(
+              device TEXT PRIMARY KEY, installation TEXT NOT NULL, seq INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS phone_usb_requests(
+              device TEXT PRIMARY KEY, installation TEXT NOT NULL, seq INTEGER NOT NULL, digest TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS phone_inventory(
               device TEXT, album TEXT, source TEXT, pending INTEGER, PRIMARY KEY(device,album,source));
             CREATE INDEX IF NOT EXISTS phone_companion ON media_items(live_video_sha256);
@@ -134,11 +146,12 @@ public sealed class PhoneStore
     public void DeleteRevocation(long id) => Write("DELETE FROM phone_revocations WHERE id=$0",id);
     public void ClearRevocations(long throughId) => Write("DELETE FROM phone_revocations WHERE id<=$0",throughId);
     public PhoneJob[] Jobs() => Query("""
-        SELECT p.config, q.device FROM phones p LEFT JOIN phone_queue q ON q.device=p.id
-        WHERE p.token IS NOT NULL ORDER BY p.rowid
+        SELECT p.config, q.device, p.token IS NOT NULL FROM phones p LEFT JOIN phone_queue q ON q.device=p.id
+        LEFT JOIN phone_usb_bindings u ON u.device=p.id
+        WHERE p.token IS NOT NULL OR u.enabled=1 ORDER BY p.rowid
         """).Select(row => {
             var phone = JsonSerializer.Deserialize<Phone>(row[0])!;
-            return new PhoneJob(phone, row[1].Length != 0 || phone.Albums.Any(a => a.Selected && a.Status == null));
+            return new PhoneJob(phone, row[2] == "1" && (row[1].Length != 0 || phone.Albums.Any(a => a.Selected && a.Status == null)));
         }).Where(j => !j.Device.Revoked && j.Device.Albums.Any(a => a.Selected)).ToArray();
 
     public void Enqueue(Phone phone)
@@ -146,10 +159,17 @@ public sealed class PhoneStore
         Write("INSERT OR IGNORE INTO phone_queue SELECT id FROM phones WHERE id=$0 AND token IS NOT NULL AND json_extract(config,'$.Revision')=$1", phone.Id, phone.Revision);
         QueueChanged?.Invoke();
     }
-    public List<Summary> List() => Query("""
+    // Keep both transport IDs for Compare, but count a verified file only once.
+    const string UniqueSources = """
+        (SELECT * FROM phone_sources u WHERE u.source NOT LIKE 'usb:%' OR NOT EXISTS (
+            SELECT 1 FROM phone_sources l WHERE l.device=u.device AND l.album=u.album
+            AND l.name=u.name AND l.hash=u.hash AND l.source NOT LIKE 'usb:%'))
+        """;
+
+    public List<Summary> List() => Query($"""
         SELECT config,count(s.hash),coalesce(sum(s.size),0),max(s.saved),
           (SELECT time||'  '||message FROM phone_events WHERE device=p.id AND error=1 ORDER BY rowid DESC LIMIT 1)
-        FROM phones p LEFT JOIN phone_sources s ON p.id=s.device GROUP BY p.id
+        FROM phones p LEFT JOIN {UniqueSources} s ON p.id=s.device GROUP BY p.id
         """).Select(r => new Summary(JsonSerializer.Deserialize<Phone>(r[0])!, long.Parse(r[1]), long.Parse(r[2]), r[3], r[4])).ToList();
     public record ActivityEntry(long Id,string Time,string Message,bool Error);
     public ActivityEntry[] Events(string id) => Query("SELECT rowid,time,message,error FROM phone_events WHERE device=$0 ORDER BY rowid DESC",id)
@@ -163,6 +183,245 @@ public sealed class PhoneStore
     public Phone? FindDevice(string? key) => key == null ? null :
         Query("SELECT config FROM phones WHERE json_extract(config,'$.DeviceKey')=$0", key)
             .Select(r => JsonSerializer.Deserialize<Phone>(r[0])).SingleOrDefault();
+
+    public Phone PairUsb(UsbLinkDescriptor descriptor, string? approvedExistingId = null)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (!descriptor.IsValid || !descriptor.SignatureVerified) throw new InvalidDataException("USB descriptor signature is not verified.");
+        var phone = FindDevice(descriptor.DeviceKey);
+        if (phone is null)
+        {
+            if (approvedExistingId is not null) throw new InvalidOperationException("The approved profile no longer matches this phone.");
+            return CreateUsbProfile(descriptor);
+        }
+        if (!string.Equals(phone.Id, approvedExistingId, StringComparison.Ordinal))
+            throw new InvalidOperationException("This device key already has a profile. Restore it only after explicit user approval.");
+        if (phone.Revoked) throw new UnauthorizedAccessException("This device profile has been revoked.");
+        var updated = Configure(phone with { Name = descriptor.Name, Model = descriptor.Model },
+            descriptor.Catalog, phone.Revision, null, false, null, false);
+        return updated;
+    }
+
+    public long GetUsbControlSequence(string deviceId, string installation)
+    {
+        var row = Query("SELECT seq FROM phone_usb_control_state WHERE device=$0 AND installation=$1", deviceId, installation).SingleOrDefault();
+        return row is null ? 0 : long.Parse(row[0]);
+    }
+
+    public void RecordUsbControlRequest(string deviceId, string installation, long sequence, string digest)
+    {
+        if (sequence <= 0 || digest.Length != 64 || !digest.All(char.IsAsciiHexDigitLower)) throw new InvalidDataException("USB request metadata is invalid.");
+        Write("INSERT INTO phone_usb_requests(device,installation,seq,digest) VALUES($0,$1,$2,$3) ON CONFLICT(device) DO UPDATE SET installation=excluded.installation,seq=excluded.seq,digest=excluded.digest", deviceId, installation, sequence, digest);
+    }
+
+    public bool AcknowledgeUsbControl(string deviceId, string installation, long sequence)
+    {
+        return Query("SELECT 1 FROM phone_usb_control_state WHERE device=$0 AND installation=$1 AND seq=$2", deviceId, installation, sequence).Count != 0;
+    }
+
+    public Phone ApplyUsbControl(string deviceId, UsbLinkDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (!descriptor.IsValid || !descriptor.SignatureVerified) throw new InvalidDataException("USB descriptor signature is not verified.");
+        var phone = FindById(deviceId) ?? throw new UnauthorizedAccessException("Unknown LocalVault profile.");
+        var binding = Query("SELECT installation,public_key_digest FROM phone_usb_bindings WHERE device=$0 AND enabled=1", deviceId).SingleOrDefault();
+        if (phone.Revoked || phone.DeviceKey != descriptor.DeviceKey || binding is null || binding[0] != descriptor.Installation || binding[1] != descriptor.PublicKeyDigest)
+            throw new UnauthorizedAccessException("USB identity is not bound to this profile.");
+        if (descriptor.ControlSequence <= GetUsbControlSequence(deviceId, descriptor.Installation)) return phone;
+        if (descriptor.BaseRevision.HasValue && !descriptor.CanApply(phone.Revision, GetUsbControlSequence(deviceId, descriptor.Installation)))
+            throw new InvalidOperationException("Cấu hình trên PC đã thay đổi. Hãy đồng bộ lại.");
+        if (descriptor.Selections?.Keys.Any(id => phone.Albums.All(a => a.Id != id)) == true)
+            throw new InvalidOperationException("USB control references an unknown album.");
+        vault.ConnectionFactory.ExecuteWrite(db =>
+        {
+            using var transaction = db.BeginTransaction();
+            using var select = Command(db, "SELECT config FROM phones WHERE id=$0", deviceId);
+            select.Transaction = transaction;
+            var current = JsonSerializer.Deserialize<Phone>((string?)select.ExecuteScalar() ?? throw new UnauthorizedAccessException())!;
+            if (current.Revision != phone.Revision || current.Revoked || !IsUsbBound(deviceId))
+                throw new InvalidOperationException("USB configuration changed during command processing.");
+            var albums = current.Albums.Select(a => descriptor.Selections is not null && descriptor.Selections.TryGetValue(a.Id, out var selected) && selected != a.Selected
+                ? a with { Selected = selected, Status = null } : a).ToArray();
+            var changed = albums.Where((a, i) => a != current.Albums[i]).Any() || current.Paused != descriptor.Paused;
+            var updated = changed || descriptor.ScanRequested
+                ? current with { Albums = albums, Paused = descriptor.Paused, Scan = current.Scan + (descriptor.ScanRequested ? 1 : 0), Revision = current.Revision + 1 }
+                : current;
+            if (updated != current)
+            {
+                using var update = Command(db, "UPDATE phones SET config=$1 WHERE id=$0 AND json_extract(config,'$.Revision')=$2", deviceId, JsonSerializer.Serialize(updated), current.Revision);
+                update.Transaction = transaction;
+                if (update.ExecuteNonQuery() != 1) throw new InvalidOperationException("USB configuration changed during command processing.");
+            }
+            using var cmd = Command(db, "INSERT INTO phone_usb_control_state(device,installation,seq) VALUES($0,$1,$2) ON CONFLICT(device) DO UPDATE SET installation=excluded.installation,seq=excluded.seq", deviceId, descriptor.Installation, descriptor.ControlSequence);
+            cmd.Transaction = transaction;
+            cmd.ExecuteNonQuery();
+            transaction.Commit();
+            phone = updated;
+        });
+        QueueChanged?.Invoke();
+        Changed?.Invoke();
+        return phone;
+    }
+
+    /// <summary>Refresh only the catalog of a previously bound, non-revoked USB identity.</summary>
+    public Phone UpdateUsbCatalog(string deviceId, UsbLinkDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (!descriptor.IsValid || !descriptor.SignatureVerified) throw new InvalidDataException("USB descriptor signature is not verified.");
+        var phone = FindById(deviceId) ?? throw new UnauthorizedAccessException("Unknown LocalVault profile.");
+        var binding = Query("SELECT installation,public_key_digest FROM phone_usb_bindings WHERE device=$0 AND enabled=1", deviceId).SingleOrDefault();
+        if (phone.Revoked || phone.DeviceKey != descriptor.DeviceKey || binding is null ||
+            binding[0] != descriptor.Installation || binding[1] != descriptor.PublicKeyDigest)
+            throw new UnauthorizedAccessException("USB identity is not bound to this profile.");
+        var named = phone with { Name = descriptor.Name, Model = descriptor.Model };
+        if (named != phone) phone = Save(named);
+        return Configure(phone, descriptor.Catalog, phone.Revision, null, false, null, false);
+    }
+
+    public bool HasLanProfiles => Query("SELECT 1 FROM phones WHERE token IS NOT NULL LIMIT 1").Count != 0;
+
+    public bool HasLanToken(string deviceId) =>
+        Query("SELECT 1 FROM phones WHERE id=$0 AND token IS NOT NULL AND json_extract(config,'$.Revoked')=0", deviceId).Count != 0;
+
+    public bool HasUsbInstallation(string deviceId, string installation) =>
+        Query("SELECT 1 FROM phone_usb_bindings WHERE device=$0 AND installation=$1 AND enabled=1", deviceId, installation).Count != 0;
+
+    public bool WasUsbForgotten(string deviceId) =>
+        Query("SELECT message FROM phone_events WHERE device=$0 AND message IN ('USB đã kết nối','USB linked','USB binding restored','Ghép nối mới','Khôi phục thiết bị','Đã quên thiết bị USB') ORDER BY rowid DESC LIMIT 1", deviceId)
+            .FirstOrDefault()?[0] == "Đã quên thiết bị USB";
+
+    public bool CanAutoRestoreUsb(string deviceId, UsbLinkDescriptor descriptor) =>
+        descriptor.SignatureVerified &&
+        FindById(deviceId) is { Revoked: false } phone &&
+        phone.DeviceKey == descriptor.DeviceKey &&
+        !HasUsbInstallation(deviceId, descriptor.Installation) &&
+        !WasUsbForgotten(deviceId);
+
+    public void InvalidateLanTokens() => Write("UPDATE phones SET token=NULL WHERE token IS NOT NULL");
+
+    public Phone CreateUsbProfile(UsbLinkDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (!descriptor.IsValid || !descriptor.SignatureVerified) throw new InvalidDataException("USB descriptor signature is not verified.");
+        if (FindDevice(descriptor.DeviceKey) is not null) throw new InvalidOperationException("This device already has a LocalVault profile.");
+        var phone = new Phone(Guid.NewGuid().ToString("N"), descriptor.Name, 1, false, 0,
+            descriptor.Catalog.Select(a => a with { Selected = false, Status = null }).ToArray(), false, descriptor.DeviceKey, descriptor.Model);
+        vault.ConnectionFactory.ExecuteWrite(db =>
+        {
+            using var cmd = Command(db, "INSERT INTO phones(id,token,config) VALUES($0,NULL,$1)", phone.Id, JsonSerializer.Serialize(phone));
+            cmd.ExecuteNonQuery();
+        });
+        Log(phone.Id, "USB profile created");
+        QueueChanged?.Invoke();
+        return phone;
+    }
+
+    public Phone BindUsb(string deviceId, string locator, UsbLinkDescriptor descriptor, string approvedFingerprint)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(locator);
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (!descriptor.IsValid || !descriptor.SignatureVerified || !string.Equals(descriptor.Fingerprint, approvedFingerprint, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("USB fingerprint was not confirmed.");
+        var phone = Get(deviceId);
+        if (phone.Revoked || phone.DeviceKey != descriptor.DeviceKey)
+            throw new UnauthorizedAccessException("USB identity does not match this profile.");
+        var locatorHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(locator)));
+        var existing = Query("SELECT locator_hash,installation,public_key_digest FROM phone_usb_bindings WHERE device=$0", deviceId).SingleOrDefault();
+        if (existing is null && Query("SELECT 1 FROM phone_usb_bindings WHERE locator_hash=$0", locatorHash).Count != 0)
+            throw new UnauthorizedAccessException("USB device is already linked to a different profile.");
+        if (existing is not null && (existing[0] != locatorHash || existing[1] != descriptor.Installation || existing[2] != descriptor.PublicKeyDigest))
+            throw new UnauthorizedAccessException("USB binding changed. Confirm it again before relinking.");
+        Write("INSERT INTO phone_usb_bindings(device,locator_hash,installation,public_key_digest,enabled) VALUES($0,$1,$2,$3,1) ON CONFLICT(device) DO UPDATE SET enabled=1",
+            deviceId, locatorHash, descriptor.Installation, descriptor.PublicKeyDigest);
+        Log(deviceId, "USB linked");
+        Changed?.Invoke();
+        return phone;
+    }
+
+    /// <summary>Replace a lost USB installation binding only after the PC user confirms the new phone fingerprint.</summary>
+    public Phone ReplaceUsbBinding(string deviceId, string locator, UsbLinkDescriptor descriptor,
+        string expectedOldKeyDigest, string confirmedNewFingerprint)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(locator);
+        ArgumentNullException.ThrowIfNull(descriptor);
+        var phone = Get(deviceId);
+        var current = Query("SELECT locator_hash,installation,public_key_digest FROM phone_usb_bindings WHERE device=$0 AND enabled=1", deviceId).SingleOrDefault()
+            ?? throw new InvalidOperationException("There is no active USB binding to restore.");
+        if (!descriptor.IsValid || !descriptor.SignatureVerified || phone.Revoked || phone.DeviceKey != descriptor.DeviceKey ||
+            !string.Equals(descriptor.Fingerprint, confirmedNewFingerprint, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("USB identity or new fingerprint does not match the approved profile.");
+        if (current[0] != Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(locator))))
+            throw new UnauthorizedAccessException("USB locator changed. Rebinding to a different port requires a separate confirmation.");
+        if (current[1] == descriptor.Installation && current[2] == descriptor.PublicKeyDigest)
+            return phone;
+        if (!string.Equals(expectedOldKeyDigest, current[2], StringComparison.OrdinalIgnoreCase))
+            throw new UnauthorizedAccessException("Previous USB identity confirmation is stale.");
+        Write("UPDATE phone_usb_bindings SET installation=$1,public_key_digest=$2 WHERE device=$0 AND enabled=1",
+            deviceId, descriptor.Installation, descriptor.PublicKeyDigest);
+        Log(deviceId, "USB binding restored");
+        Changed?.Invoke();
+        return phone;
+    }
+
+    public bool IsUsbBound(string deviceId) => Query("SELECT 1 FROM phone_usb_bindings u JOIN phones p ON p.id=u.device WHERE u.device=$0 AND u.enabled=1 AND json_extract(p.config,'$.Revoked')=0", deviceId).Count != 0;
+
+    public bool KnowsUsbIdentity(string id,UsbLinkDescriptor d) =>
+        d.SignatureVerified && Query("""
+            SELECT 1 FROM phone_usb_bindings u JOIN phones p ON p.id=u.device
+            WHERE u.device=$0 AND u.installation=$1 AND u.public_key_digest=$2 AND u.enabled=1
+            AND json_extract(p.config,'$.Revoked')=0 AND json_extract(p.config,'$.DeviceKey')=$3
+            """,id,d.Installation,d.PublicKeyDigest,d.DeviceKey).Count==1;
+
+    public bool MatchesUsbBinding(string id, string locator, UsbLinkDescriptor descriptor) =>
+        descriptor.SignatureVerified && Query("""
+            SELECT 1 FROM phone_usb_bindings u JOIN phones p ON p.id=u.device
+            WHERE u.device=$0 AND u.locator_hash=$1 AND u.installation=$2 AND u.public_key_digest=$3
+            AND u.enabled=1 AND json_extract(p.config,'$.Revoked')=0 AND json_extract(p.config,'$.DeviceKey')=$4
+            """, id, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(locator))),
+            descriptor.Installation, descriptor.PublicKeyDigest, descriptor.DeviceKey).Count == 1;
+
+    public string? ConnectedUsbProfile(string locator) => Query("""
+        SELECT u.device FROM phone_usb_bindings u JOIN phones p ON p.id=u.device
+        WHERE u.locator_hash=$0 AND u.enabled=1 AND json_extract(p.config,'$.Revoked')=0
+        """, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(locator)))).SingleOrDefault()?[0];
+
+    public bool IsUsbLocatorBound(string locator) => Query("SELECT 1 FROM phone_usb_bindings u JOIN phones p ON p.id=u.device WHERE u.locator_hash=$0 AND u.enabled=1 AND json_extract(p.config,'$.Revoked')=0",
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(locator)))).Count != 0;
+
+    // Called only after a fresh signed response, including when a port or installation changed.
+    public void RememberUsb(string id, string locator, UsbLinkDescriptor d)
+    {
+        if (!d.SignatureVerified || d.Phase is not ("ready" or "permission" or "charging") ||
+            d.Session == null || d.TargetPc == null || Get(id) is not { Revoked:false } phone ||
+            phone.DeviceKey != d.DeviceKey) throw new UnauthorizedAccessException();
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(locator)));
+        Write("""
+            INSERT INTO phone_usb_bindings(device,locator_hash,installation,public_key_digest,enabled)
+            VALUES($0,$1,$2,$3,1)
+            ON CONFLICT(device) DO UPDATE SET locator_hash=excluded.locator_hash,installation=excluded.installation,
+              public_key_digest=excluded.public_key_digest,enabled=1
+            """, id,hash,d.Installation,d.PublicKeyDigest);
+        Log(id,"USB đã kết nối");
+        QueueChanged?.Invoke();
+    }
+
+    public void UnlinkUsb(string deviceId)
+    {
+        Write("DELETE FROM phone_usb_bindings WHERE device=$0", deviceId);
+        Log(deviceId, "Đã quên thiết bị USB");
+        QueueChanged?.Invoke();
+        Changed?.Invoke();
+    }
+
+    public string UsbKeyDigest(string deviceId) => Query("SELECT public_key_digest FROM phone_usb_bindings WHERE device=$0 AND enabled=1", deviceId)
+        .Select(r => r[0]).SingleOrDefault() ?? throw new InvalidOperationException("No active USB binding.");
+
+    public Phone? FindById(string id) => Query("SELECT config FROM phones WHERE id=$0", id)
+        .Select(r => JsonSerializer.Deserialize<Phone>(r[0])).FirstOrDefault();
+
+    public bool HasUsbProfile(string deviceKey) => FindDevice(deviceKey) is not null;
 
     public Phone Identify(Phone p, PhoneIdentity identity)
     {
@@ -252,10 +511,46 @@ public sealed class PhoneStore
         return updated;
     }
 
-    public void AllowReimport(string id) => Write("""
-        DELETE FROM phone_deleted WHERE hash IN (SELECT hash FROM phone_sources WHERE device=$0)
-        AND hash NOT IN (SELECT sha256 FROM media_items WHERE trashed_at_utc IS NOT NULL)
-        """, id);
+    public Phone AllowReimport(string id)
+    {
+        var phone=Get(id);
+        if(phone.Revoked)throw new UnauthorizedAccessException();
+        if(!phone.Albums.Any(a=>a.Selected))
+            throw new InvalidOperationException("Hãy chọn thư mục chứa tệp cần sao lưu lại.");
+        var next=phone with
+        {
+            Scan=phone.Scan+1, Revision=phone.Revision+1,
+            Albums=phone.Albums.Select(a=>a.Selected ? a with { Status=null } : a).ToArray()
+        };
+        // Publish the scan and lift the deletion block together. Keep trash protected,
+        // including live-video companions and clips embedded in a trashed photo.
+        vault.ConnectionFactory.ExecuteWrite(db =>
+        {
+            using var tx=db.BeginTransaction();
+            using var update=Command(db,"""
+                UPDATE phones SET config=$1 WHERE id=$0 AND json_extract(config,'$.Revision')=$2
+                """,id,JsonSerializer.Serialize(next),phone.Revision);
+            update.Transaction=tx;
+            if(update.ExecuteNonQuery()!=1)throw new InvalidOperationException("Cấu hình vừa thay đổi. Vui lòng thử lại.");
+            using var allow=Command(db,"""
+                DELETE FROM phone_deleted WHERE hash IN (
+                    SELECT s.hash FROM phone_sources s JOIN phones p ON p.id=s.device
+                    JOIN json_each(p.config,'$.Albums') a ON json_extract(a.value,'$.Id')=s.album
+                    WHERE s.device=$0 AND json_extract(a.value,'$.Selected')=1
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM media_items m WHERE m.trashed_at_utc IS NOT NULL
+                    AND (m.sha256=phone_deleted.hash OR m.live_video_sha256=phone_deleted.hash
+                        OR m.id IN (SELECT image FROM phone_embedded WHERE hash=phone_deleted.hash))
+                )
+                """,id);
+            allow.Transaction=tx;
+            allow.ExecuteNonQuery();
+            tx.Commit();
+        });
+        Interlocked.Increment(ref folderVersion);
+        QueueChanged?.Invoke();
+        return next;
+    }
 
     static void Check(Phone p, Source f)
     {
@@ -320,8 +615,8 @@ public sealed class PhoneStore
         var counts = Query("""
             SELECT album,count(*),sum(pending) FROM phone_inventory WHERE device=$0 GROUP BY album
             """,p.Id).ToDictionary(r=>r[0]);
-        var known = Query("""
-            SELECT album,count(*) FROM phone_sources s WHERE device=$0
+        var known = Query($"""
+            SELECT album,count(*) FROM {UniqueSources} s WHERE device=$0
             AND NOT EXISTS(SELECT 1 FROM phone_deleted d WHERE d.hash=s.hash) GROUP BY album
             """,p.Id).ToDictionary(r=>r[0],r=>int.Parse(r[1]));
         return p.Albums.ToDictionary(a=>a.Id,a=>
@@ -353,7 +648,7 @@ public sealed class PhoneStore
                 MotionPhotoExtractor.ComputeEmbeddedMp4Sha256(image) == f.Hash)
             {
                 Record(p, f, image);
-                return new("saved");
+                return new("saved") { AlreadyStored=true };
             }
             Write("DELETE FROM phone_embedded WHERE hash=$0", f.Hash);
         }
@@ -365,7 +660,7 @@ public sealed class PhoneStore
             if (File.Exists(path) && new FileInfo(path).Length == f.Size && await Sha256Hasher.ComputeFileHashAsync(path, ct) == f.Hash)
             {
                 Record(p, f, path);
-                return new("saved");
+                return new("saved") { AlreadyStored=true };
             }
         }
         var part = new FileInfo(Part(p, f));
@@ -375,6 +670,67 @@ public sealed class PhoneStore
         if (offset == f.Size) return await Commit(p, f, ct);
         return new("send", offset);
     }
+
+    /// <summary>Imports a read-only USB stream through the same verified staging and deduplication path as LAN uploads.</summary>
+    public async Task<Plan> ImportUsbStream(Phone p, Source metadata, Stream source, CancellationToken ct = default,
+        Action<long>? progress = null)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (!source.CanRead || metadata.Size is <= 0 or > 1L << 40) throw new InvalidDataException("USB source is not readable or has an invalid size.");
+        Check(p, metadata with { Hash = new string('0', 64) });
+        var spoolDirectory = Path.Combine(staging, "usb-read");
+        Directory.CreateDirectory(spoolDirectory);
+        var spool = Path.Combine(spoolDirectory, Guid.NewGuid().ToString("N") + ".part");
+        try
+        {
+            if (!vault.ImportService.CheckAvailableDiskSpace(metadata.Size).HasEnoughSpace) throw new IOException("Không đủ dung lượng");
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using (var output = new FileStream(spool, FileMode.CreateNew, FileAccess.Write, FileShare.None, 256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                var buffer = new byte[256 * 1024];
+                long total = 0;
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int read = await source.ReadAsync(buffer, ct);
+                    if (read == 0) break;
+                    total = checked(total + read);
+                    if (total > metadata.Size) throw new IOException("USB source exceeded its declared size.");
+                    hash.AppendData(buffer, 0, read);
+                    await output.WriteAsync(buffer.AsMemory(0, read), ct);
+                    progress?.Invoke(total);
+                }
+                if (total != metadata.Size) throw new EndOfStreamException("USB source ended before the declared size.");
+                await output.FlushAsync(ct);
+                output.Flush(true);
+            }
+            var verified = metadata with { Hash = Convert.ToHexStringLower(hash.GetHashAndReset()) };
+            var plan = await Begin(p, verified, ct);
+            if (plan.State != "send") return plan;
+            await using var input = new FileStream(spool, FileMode.Open, FileAccess.Read, FileShare.Read, 256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            input.Position = plan.Offset;
+            var block = new byte[1024 * 1024];
+            long offset = plan.Offset;
+            while (offset < verified.Size)
+            {
+                ct.ThrowIfCancellationRequested();
+                int wanted = (int)Math.Min(block.Length, verified.Size - offset);
+                int read = await input.ReadAsync(block.AsMemory(0, wanted), ct);
+                if (read == 0) throw new EndOfStreamException("USB spool ended unexpectedly.");
+                plan = await Append(p, verified, offset, block.AsMemory(0, read), ct);
+                offset += read;
+            }
+            return plan;
+        }
+        finally
+        {
+            try { File.Delete(spool); } catch (IOException) { }
+        }
+    }
+
+    public async Task<Plan> ImportUsbFile(Phone p, string album, string name, long size, long modified,
+        Stream source, CancellationToken ct = default, Action<long>? progress = null) =>
+        await ImportUsbStream(p, new Source("usb-demo:" + Guid.NewGuid().ToString("N"), album, name, size, modified), source, ct, progress);
 
     string[]? Existing(string hash) => Query("""
         SELECT CASE WHEN sha256=$0 THEN relative_path ELSE live_video_relative_path END,trashed_at_utc

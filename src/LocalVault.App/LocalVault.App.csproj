@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\LocalVault.Core\LocalVault.Core.csproj" />
+    <ProjectReference Include="..\LocalVault.Wpd\LocalVault.Wpd.csproj" />
   </ItemGroup>
 
   <ItemGroup>

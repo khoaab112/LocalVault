@@ -75,6 +75,35 @@ public class SyncService extends Service {
     private DeviceIdentity identity;
     private Lan lan;
     private JSONObject config;
+    private UsbChannel channel;
+    final ScheduledExecutorService receipts=Executors.newSingleThreadScheduledExecutor();
+    private long notified;
+    void refreshUsb(){
+        try{
+            channel.tick();
+            if(UsbChannel.session.isEmpty())return;
+            UsbProgress.read(this,prefs,identity.installation());
+            channel.acknowledge();
+            if(UsbProgress.recent() && UsbProgress.seen!=notified){
+                notified=UsbProgress.seen;
+                var t=UsbProgress.current;
+                Notification notice=new Notification.Builder(this,"sync").setSmallIcon(android.R.drawable.stat_sys_upload)
+                    .setContentTitle("LocalVault Sync · USB").setContentText(UsbProgress.message)
+                    .setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE))
+                    .setOnlyAlertOnce(true).setTimeoutAfter(16000)
+                    .setProgress(t==null?0:t.count(),t==null?0:t.done(),t!=null&&t.count()==0).build();
+                if(foreground && !prefs.contains("token")){
+                    count=t==null?0:t.count();
+                    done=t==null?0:t.done();
+                    progress(UsbProgress.message);
+                }else if(!foreground || !prefs.contains("token") || SystemClock.elapsedRealtime()-contact>12000)
+                    getSystemService(NotificationManager.class).notify(2,notice);
+            }
+        }catch(Exception failure){
+            UsbChannel.status="Chưa thể truy cập tệp";
+            android.util.Log.w("LocalVault","USB: "+failure.getClass().getSimpleName());
+        }
+    }
     private boolean running;
     private volatile boolean foreground,queued;
     static volatile boolean backgroundBlocked;
@@ -99,6 +128,8 @@ public class SyncService extends Service {
         super.onCreate();
         prefs=getSharedPreferences("vault",MODE_PRIVATE);
         identity=new DeviceIdentity(this);
+        channel=new UsbChannel(this,prefs,identity);
+        receipts.scheduleWithFixedDelay(this::refreshUsb,1,2,TimeUnit.SECONDS);
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel("sync","Sao lưu",NotificationManager.IMPORTANCE_LOW));
         wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalVault:Sync");
@@ -108,11 +139,12 @@ public class SyncService extends Service {
     public synchronized int onStartCommand(Intent intent,int flags,int id){
         // Enter foreground while the Activity can still start a dataSync service.
         // A null intent is a system restart of an interrupted foreground service.
-        if(prefs.contains("token")||prefs.contains("invite")){
+        if(prefs.contains("token")||prefs.contains("invite")||prefs.contains("usbTree")){
             queued=true;
             if(!foreground)promote(intent==null?"Đang kết nối lại":status);
         }
         if(!running){running=true;worker.execute(this::loop);}
+        if(prefs.contains("usbTree") && !receipts.isShutdown())receipts.execute(this::refreshUsb);
         return foreground?START_STICKY:START_NOT_STICKY;
     }
     @Override public void onTimeout(int startId,int type){
@@ -122,7 +154,7 @@ public class SyncService extends Service {
         stopSelf();
     }
     public void onDestroy(){
-        transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();super.onDestroy();
+        channel.close();receipts.shutdownNow();transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();super.onDestroy();
     }
     synchronized void backgroundOff(){
         if(wake.isHeld())wake.release();
@@ -168,13 +200,19 @@ public class SyncService extends Service {
     }
 
     boolean keepRunning(){
-        return queued||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
+        return queued||prefs.contains("usbTree")||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
     }
     private boolean localPreview;
     void loop(){
         while(!worker.isShutdown() && (visible || foreground && keepRunning())){
             try{
+                boolean wifiAllowed=visible || queued || prefs.getBoolean("background",false) ||
+                    SystemClock.elapsedRealtime()<retryUntil;
                 queued=false;
+                if(!wifiAllowed){
+                    Thread.sleep(2000);
+                    continue;
+                }
                 if(visible && prefs.getBoolean("background",false))promote(status);
                 if(prefs.contains("invite")){
                     String invite=prefs.getString("invite","");
@@ -182,7 +220,13 @@ public class SyncService extends Service {
                     covers.cancel();
                     pair(invite);
                 }
-                if(!prefs.contains("token"))break;
+                if(!prefs.contains("token")){
+                    if(visible || foreground && keepRunning()){
+                        Thread.sleep(2000);
+                        continue;
+                    }
+                    break;
+                }
                 if(!localPreview && allowed(this) && prefs.contains("config")){
                     localPreview=true;
                     try{
@@ -197,7 +241,7 @@ public class SyncService extends Service {
                 }
                 sync();
                 retryUntil=0;
-                if(hasEdits()||dirty&&!config.optBoolean("paused"))queued=true;
+                if(hasEdits()||dirty&&!config.optBoolean("paused")&&!config.optBoolean("usbPreferred"))queued=true;
             }catch(InterruptedIOException e){
                 if(transfer!=null)perf("interrupted");
                 dirty=true;
@@ -217,21 +261,31 @@ public class SyncService extends Service {
                 if(wake.isHeld())wake.release();
                 synchronized(this){
                     if(!keepRunning())backgroundOff();
-                    else progress(status);
+                    else if(!UsbProgress.recent()) progress(status);
                 }
             }
             try{Thread.sleep(2500);}catch(InterruptedException e){break;}
         }
         new Handler(Looper.getMainLooper()).post(()->{
             running=false;
-            if((visible||foreground&&keepRunning())&&(prefs.contains("token")||prefs.contains("invite"))&&!worker.isShutdown())onStartCommand(null,0,0);
+            if((queued || (visible||foreground&&keepRunning()) && (prefs.contains("token")||prefs.contains("invite")))&&!worker.isShutdown())onStartCommand(null,0,0);
             else stopSelf();
         });
     }
 
     void configure(JSONObject q)throws Exception{
+        if(config!=null && config.optBoolean("paused"))q.put("receivedRevision",config.optInt("revision"));
+        boolean usb=!UsbChannel.session.isEmpty();
+        boolean wifi=contact>0&&SystemClock.elapsedRealtime()-contact<12000&&prefs.contains("token");
+        String selected=prefs.getString("transport",usb?"USB":"Wi-Fi");
+        if(selected.equals("Wi-Fi")&&usb&&wifi)q.put("wifiSession",UsbChannel.session);
+        else q.put("wifiSession","");
         config=lan.post("config",q);contact=SystemClock.elapsedRealtime();
-        prefs.edit().putString("config",config.toString()).apply();
+        // Progress changes do not invalidate the folder grid or its draft.
+        JSONObject stored=new JSONObject(config.toString());
+        stored.remove("usbProgress");
+        String raw=stored.toString();
+        if(!raw.equals(prefs.getString("config","")))prefs.edit().putString("config",raw).apply();
     }
     void report(String text,boolean error)throws Exception{
         progress(text);
@@ -250,8 +304,13 @@ public class SyncService extends Service {
                 selections.put(edit.getString("album"),edit.getBoolean("selected"));
                 continue;
             }
-            if(edit.getInt("revision")==original)edit.put("revision",config.getInt("revision"));
+            boolean cancelResume=key.equals("edit:pause")&&edit.optBoolean("cancelResume");
+            edit.remove("cancelResume");
+            if(key.equals("edit:pause")&&!entry.getValue().equals(prefs.getString(key,"")))continue;
+            if(cancelResume||edit.getInt("revision")==original)edit.put("revision",config.getInt("revision"));
             configure(edit);
+            if(cancelResume&&!config.optBoolean("paused"))return;
+            if(key.equals("edit:pause")&&!entry.getValue().equals(prefs.getString(key,"")))return;
             if(entry.getValue().equals(prefs.getString(key,"")))prefs.edit().remove(key).apply();
             dirty=true;
         }
@@ -263,6 +322,24 @@ public class SyncService extends Service {
                 if(edits.get(key).equals(prefs.getString(key,"")))clear.remove(key);
             }
             clear.apply();dirty=true;
+        }
+        if (config.optBoolean("usbActive")) {
+            JSONObject usb=config.optJSONObject("usbProgress");
+            UsbProgress.show(usb==null?new JSONObject():usb,config.optBoolean("paused")?"paused":"running");
+            var liveUsb=UsbProgress.current;
+            count=liveUsb==null?0:liveUsb.count();
+            done=liveUsb==null?0:liveUsb.done();
+            if(visible)promote(UsbProgress.message);
+            progress(UsbProgress.message);
+            dirty=true;
+            return;
+        }
+        if(config.optBoolean("usbPreferred")){
+            dirty=true;
+            return;
+        }
+        if (UsbProgress.current!=null && UsbProgress.recent() && !prefs.contains("usbTree")) {
+            UsbProgress.seen=0;UsbProgress.current=null;
         }
         if(!allowed(this)){dirty=false;report("Thiếu quyền đọc ảnh, video hoặc vị trí gốc",true);return;}
         boolean paused=config.optBoolean("paused");
@@ -347,7 +424,8 @@ public class SyncService extends Service {
             if(errors==0)firstIssue="Kiểm tra quyền truy cập ảnh và video trên điện thoại";
             errors++;
         }
-        String result=errors==0?"Đã sao lưu tất cả · "+done+" tệp":"Còn tệp lỗi · "+errors;
+        String result=errors>0?"Còn tệp lỗi · "+errors:
+            uploaded==0?"Không có sự thay đổi":"Đã sao lưu hoàn thành · "+uploaded+" tệp";
         if(!hasEdits()){
             int completedScan=config.getInt("scan");
             if(interrupt())return;
@@ -369,7 +447,8 @@ public class SyncService extends Service {
         return false;
     }
 
-    JSONArray catalog()throws Exception{
+    JSONArray catalog()throws Exception{return catalog(folders);}
+    JSONArray catalog(LinkedHashMap<String,List<Item>> folders)throws Exception{
         folders.clear();
         ContentResolver resolver=getContentResolver();
         String[] columns={_ID,DISPLAY_NAME,SIZE,DATE_MODIFIED,RELATIVE_PATH,VOLUME_NAME,MediaStore.Files.FileColumns.MEDIA_TYPE};
@@ -449,6 +528,7 @@ public class SyncService extends Service {
                 skip-=n;
             }
             while(offset<size){
+
                 if(interrupt())throw new InterruptedIOException();
                 int n=UploadBlock.read(in,buffer,size-offset);
                 mark=SystemClock.elapsedRealtime();

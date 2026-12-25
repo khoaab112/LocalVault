@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -15,13 +16,77 @@ using System.Text.Json;
 
 namespace LocalVault.App;
 
-internal sealed class PhoneHost : IDisposable
+internal sealed partial class PhoneHost : IDisposable
 {
     const int Port = 48672;
     readonly VaultSession vault;
     readonly CancellationTokenSource stop = new();
     readonly SemaphoreSlim gate = new(1);
     readonly Dictionary<string, Source> transfers = new();
+    readonly Dictionary<string, long> lanWrites = new();
+    readonly ConcurrentDictionary<string, Live> usbRuns = new();
+    ImmutableHashSet<string> attachedUsb = ImmutableHashSet<string>.Empty;
+    public ImmutableHashSet<string> AttachedUsb => Volatile.Read(ref attachedUsb);
+    readonly ConcurrentDictionary<string,CancellationTokenSource> usbCopies = new();
+    readonly ConcurrentDictionary<string,string> wifiChoices = new();
+    internal bool PreferUsb(string id) => AttachedUsb.Contains(id) && !wifiChoices.ContainsKey(id);
+
+    void SelectTransport(string id, string? requested, string? session)
+    {
+        if (session != null && requested == session && AttachedUsb.Contains(id))
+        {
+            wifiChoices[id] = session;
+            pending.TryRemove(id,out _);
+            UsbStatus.TryRemove(id,out _);
+            if (usbCopies.TryGetValue(id,out var cancel))
+                try { cancel.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        else if (wifiChoices.TryRemove(id,out _)) RequestUsb(id);
+    }
+
+    public void DetectUsb(HashSet<string> attached)
+    {
+        foreach (var id in AttachedUsb.Except(attached)) { wifiChoices.TryRemove(id,out _); UsbStatus.TryRemove(id,out _); }
+        Volatile.Write(ref attachedUsb,attached.ToImmutableHashSet());
+        foreach (var (id,cancel) in usbCopies)
+            if (!attached.Contains(id)) try { cancel.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    public Live Current(string id) => usbRuns.TryGetValue(id, out var live)
+        ? live with { Seen = DateTime.UtcNow } : Activity.GetValueOrDefault(id);
+
+    public async Task<CancellationToken> BeginUsbRun(string id)
+    {
+        while (true)
+        {
+            await gate.WaitAsync(stop.Token);
+            try
+            {
+                if (!PreferUsb(id) || !Store.IsUsbBound(id)) throw new UnauthorizedAccessException();
+                // Let the current LAN file finish. /begin already rejects new writers for this profile.
+                if (!transfers.ContainsKey(id) || Environment.TickCount64 - lanWrites.GetValueOrDefault(id) >= 30000)
+                {
+                    if (!usbRuns.TryAdd(id, new(DateTime.UtcNow,"Đang đối chiếu")))
+                        throw new IOException("USB đang sao lưu.");
+                    transfers.Remove(id);
+                    var cancel = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                    usbCopies[id] = cancel;
+                    return cancel.Token;
+                }
+            }
+            finally { gate.Release(); }
+            await Task.Delay(500,stop.Token);
+        }
+    }
+
+    public void UsbProgress(string id, Transfer progress) =>
+        usbRuns[id] = new(DateTime.UtcNow, "Đang sao lưu qua USB", progress);
+
+    public void EndUsbRun(string id)
+    {
+        usbRuns.TryRemove(id, out _);
+        if (usbCopies.TryRemove(id, out var cancel)) cancel.Dispose();
+    }
     readonly Dictionary<string,(int Version,int Revision,Dictionary<string,PhoneStore.FolderRemaining> Counts)> totals=new();
     readonly HashSet<string> newInventory = new();
     readonly ConcurrentDictionary<string, CancellationTokenSource> sessions = new();
@@ -42,6 +107,12 @@ internal sealed class PhoneHost : IDisposable
     public int PreviewVersion;
     public System.Windows.Media.Imaging.BitmapSource? Preview(string device, string album) =>
         previews.GetValueOrDefault((device,album));
+    public void SetUsbPreview(string session, string id, string album, System.Windows.Media.Imaging.BitmapSource image)
+    {
+        if (session == PreviewSession && session.Length > 0 && previews.TryAdd((id,album),image))
+            Interlocked.Increment(ref PreviewVersion);
+    }
+
     public void ClearPreviews()
     {
         PreviewSession = "";
@@ -74,6 +145,7 @@ internal sealed class PhoneHost : IDisposable
     {
         vault = session;
         Store = new(session);
+        workers = Task.Run(Thumbnails);
     }
 
     X509Certificate2 Certificate()
@@ -91,7 +163,7 @@ internal sealed class PhoneHost : IDisposable
                 File.Move(path, path + "." + Guid.NewGuid());
             }
         }
-        foreach (var d in Store.List()) Store.Save(d.Phone with { Revoked = true });
+        Store.InvalidateLanTokens();
         using var rsa = RSA.Create(2048);
         var req = new CertificateRequest("CN=LocalVault", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         using var result = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
@@ -117,7 +189,7 @@ internal sealed class PhoneHost : IDisposable
         try { await server.StartAsync(stop.Token); }
         catch { await server.DisposeAsync(); throw; }
         app = server;
-        workers = Task.WhenAll(Task.Run(Discover), Task.Run(Thumbnails));
+        workers = Task.WhenAll(Task.Run(Discover), workers ?? Task.Run(Thumbnails));
     }
 
     public string Invite()
@@ -136,6 +208,18 @@ internal sealed class PhoneHost : IDisposable
         foreach (var k in previews.Keys.Where(k => k.Device == id)) previews.TryRemove(k, out _);
         if (sessions.TryRemove(id, out var s)) s.Cancel();
         Activity.TryRemove(id, out _);
+    }
+
+    public async Task<Plan> ImportUsb(string id, Source source, Stream stream)
+    {
+        await gate.WaitAsync(stop.Token);
+        try
+        {
+            if (!PreferUsb(id) || !Store.IsUsbBound(id)) throw new UnauthorizedAccessException();
+            if (!usbRuns.ContainsKey(id)) throw new InvalidOperationException();
+            return await Store.ImportUsbStream(Store.Get(id), source, stream, usbCopies[id].Token);
+        }
+        finally { gate.Release(); }
     }
 
     static bool Local(IPAddress? ip) => ip?.GetAddressBytes() is [10, _, _, _] or [192, 168, _, _] or [172, >= 16 and <= 31, _, _] or [169, 254, _, _] or [127, _, _, _];
@@ -174,7 +258,7 @@ internal sealed class PhoneHost : IDisposable
     }
 
     record PairRequest(string Code, string Name, string? DeviceKey, string? Model);
-    record Config(Album[]? Albums, int Revision, string? Album, bool Selected, bool? Paused, bool Scan, string? Status, bool Error, Dictionary<string, string>? Results, PhoneIdentity? Identity, Dictionary<string,bool>? Selections, Transfer? Progress);
+    record Config(Album[]? Albums, int Revision, string? Album, bool Selected, bool? Paused, bool Scan, string? Status, bool Error, Dictionary<string, string>? Results, PhoneIdentity? Identity, Dictionary<string,bool>? Selections, Transfer? Progress,int ReceivedRevision=0,string? WifiSession=null);
     record Batch(Source[] Files, bool Verify);
     async Task<IResult> Pair(HttpRequest request)
     {
@@ -241,6 +325,9 @@ internal sealed class PhoneHost : IDisposable
                         context.Response.Headers["X-Folder-Batch"] = "1";
                         if (PreviewSession.Length > 0) context.Response.Headers["X-Preview-Session"] = PreviewSession;
                         var q = body!.Deserialize<Config>(JsonSerializerOptions.Web)!;
+                        var usbSession = Ports.Values.FirstOrDefault(row => row.Id == id && row.Link?.Connected == true)?.Link?.Session;
+                        SelectTransport(id,q.WifiSession,usbSession);
+                        if (!PreferUsb(id)) ConfirmPause(id,q.ReceivedRevision);
                         if (q.Albums != null) newInventory.Add(id);
                         if (q.Identity != null) p = Store.Identify(p, q.Identity);
                         if (q.Status is { Length: > 0 and < 256 } status)
@@ -253,7 +340,13 @@ internal sealed class PhoneHost : IDisposable
                         var version=Store.FolderVersion;
                         if(!totals.TryGetValue(id,out var cached)||cached.Version!=version||cached.Revision!=updated.Revision)
                             totals[id]=cached=(version,updated.Revision,Store.Remaining(updated));
-                        response=new {updated.Id,updated.Name,updated.Revision,updated.Paused,updated.Scan,
+                        bool usbActive = usbRuns.TryGetValue(id, out var usb);
+                        if(q.Results!=null && !PreferUsb(id) && q.Revision==p.Revision)
+                        {
+                            if(q.Status=="Không có sự thay đổi" && !q.Error) unchangedAt[id]=updated.Revision;
+                            else unchangedAt.TryRemove(id,out _);
+                        }
+                        response=new {backupState=BackupMode(updated,false).ToString(),usbActive,usbSession,usbPreferred=PreferUsb(id),usbProgress=usb.Progress,updated.Id,updated.Name,updated.Revision,updated.Paused,updated.Scan,
                             updated.Albums,updated.Revoked,updated.DeviceKey,updated.Model,remaining=cached.Counts};
 
                         break;
@@ -267,6 +360,8 @@ internal sealed class PhoneHost : IDisposable
                         response = new { states };
                         break;
                     case "/begin":
+                        if (PreferUsb(id) || usbRuns.ContainsKey(id)) { context.Response.StatusCode = 409; return; }
+                        lanWrites[id] = Environment.TickCount64;
                         var f = body!.Deserialize<Source>(JsonSerializerOptions.Web)!;
                         var plan = await Store.Begin(p, f, ct);
                         if (plan.State == "send") transfers[id] = f;
@@ -276,6 +371,7 @@ internal sealed class PhoneHost : IDisposable
                     case "/chunk":
                         if (!transfers.TryGetValue(id, out var file) || req.Headers["X-Hash"] != file.Hash ||
                             !long.TryParse(req.Headers["X-Offset"], out var offset)) throw new InvalidDataException();
+                        lanWrites[id] = Environment.TickCount64;
                         var result = await Store.Append(p, file, offset, data, ct);
                         if (result.State != "send") transfers.Remove(id);
                         response = result;
@@ -298,12 +394,16 @@ internal sealed class PhoneHost : IDisposable
     public void Dispose()
     {
         stop.Cancel();
-        if (app != null) Task.Run(async () =>
+        if (workers != null || app != null) Task.Run(async () =>
         {
-            await app.StopAsync();
-            await app.DisposeAsync();
-            try { await workers!; } catch (OperationCanceledException) { }
+            if (app != null)
+            {
+                await app.StopAsync();
+                await app.DisposeAsync();
+            }
+            try { if (workers != null) await workers; } catch (OperationCanceledException) { }
         }).GetAwaiter().GetResult();
+        ShutdownUsb();
         cert?.Dispose();
     }
 }

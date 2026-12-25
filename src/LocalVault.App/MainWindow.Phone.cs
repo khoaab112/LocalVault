@@ -5,6 +5,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using LocalVault.Core.Sync;
+using LocalVault.Wpd;
 using LocalVault.App.Localization;
 using QRCoder;
 using ControlAppearance = Wpf.Ui.Controls.ControlAppearance;
@@ -42,7 +43,16 @@ public partial class MainWindow
     volatile bool _jobsChanged = true;
     PhoneJob[] _jobs = [];
     record BackupRow(string Id, string Title, string Status, string Action, bool Busy, bool Waiting,
-        double Percent, double Speed, bool Indeterminate, Visibility Bar, bool Paused, string Name, PhoneHost.Transfer? Progress);
+        double Percent, double Speed, bool Indeterminate, Visibility Bar, bool Paused, string Name, PhoneHost.Transfer? Progress)
+    {
+        public bool CanToggle => (Busy || Paused) && Action!="Đang tạm dừng…";
+        public string PercentText => Indeterminate ? "" : $"{Percent:N1}%";
+        public string Detail => Progress is { Count: > 0 } t
+            ? Strings.T($"{t.Done:N0} / {t.Count:N0} tệp   ·   Còn {Math.Max(0,t.Count-t.Done):N0} mục   ·   Đã truyền {t.Sent/1048576d:N1} MB   ·   {Speed/1048576d:N1} MB/s",
+                        $"{t.Done:N0} / {t.Count:N0} files   ·   {Math.Max(0,t.Count-t.Done):N0} left   ·   {t.Sent/1048576d:N1} MB sent   ·   {Speed/1048576d:N1} MB/s")
+            : "";
+        public Visibility DetailVisibility => Progress is { Count: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+    }
     BackupRow[] _backups = [];
 
     void RefreshPhoneQueue()
@@ -57,23 +67,34 @@ public partial class MainWindow
         var rows = _jobs.Select(job =>
         {
             var p = job.Device;
-            var live = host.Activity.GetValueOrDefault(p.Id);
+            var live = host.Current(p.Id);
             bool online = DateTime.UtcNow - live.Seen < TimeSpan.FromSeconds(12);
-            var progress = live.Progress;
-            bool busy = online && !p.Paused && (progress != null || live.Status == "Đang đối chiếu" ||
-                live.Status.StartsWith("Đang sao lưu", StringComparison.Ordinal));
+            var progress = online ? live.Progress : null;
+            bool resumingLan = !p.Paused && online && host.ResumingLan(p.Id);
+            bool busy = !p.Paused && (host.UsbRunning(p.Id) || resumingLan || online && (progress != null || live.Status == "Đang đối chiếu" ||
+                live.Status.StartsWith("Đang sao lưu", StringComparison.Ordinal)));
             bool waiting = !busy && job.Pending && !p.Paused;
             var status = p.Paused ? Strings.T("Đã tạm dừng", "Paused") :
+                resumingLan && progress == null && live.Status != "Đang đối chiếu" && !live.Status.StartsWith("Đang sao lưu", StringComparison.Ordinal)
+                    ? Strings.T("Đang tiếp tục sao lưu…", "Resuming backup…") :
                 !online ? (waiting ? Strings.T("Chờ điện thoại kết nối lại", "Waiting for phone to reconnect")
                                     : Strings.T("Ngoại tuyến", "Offline")) :
                 waiting && !live.Error && live.Status != "Chờ cắm sạc" ? Strings.T("Đang chờ sao lưu", "Waiting for backup") : live.Status;
+            if (!online && !p.Paused && host.AttachedUsb.Contains(p.Id)) status = "Đã cắm USB · Sẵn sàng sao lưu";
+            if (!p.Paused && host.UsbStatus.TryGetValue(p.Id,out var usbStatus)) status = usbStatus;
             var code = PhoneIdentity.Code(p.DeviceKey ?? p.Id);
             int folders = p.Albums.Count(a => a.Selected);
             var title = Strings.T($"Sao lưu · {p.Name}  ({code})  ·  {folders} thư mục",
                                   $"Backup · {p.Name}  ({code})  ·  {folders} folders");
-            var percent = progress is { Total: > 0 } ? Math.Clamp(100d * progress.Sent / progress.Total, 0, 100) : 0;
-            return new BackupRow(p.Id, title, status, p.Paused ? Strings.T("Tiếp tục", "Resume") : Strings.T("Tạm dừng", "Pause"),
-                busy, waiting, percent, busy ? progress?.Speed ?? 0 : 0, busy && progress is not { Total: > 0 },
+            var percent = progress is { Count: > 0 } ? Math.Clamp(100d * progress.Done / progress.Count, 0, 100) : 0;
+            var mode=host.BackupMode(p,busy);
+            if (mode is BackupState.Complete or BackupState.Empty or BackupState.Review or BackupState.Unchanged)
+            {
+                waiting=false;
+                if (!host.UsbStatus.ContainsKey(p.Id))status=mode.Caption();
+            }
+            return new BackupRow(p.Id, title, status, host.ConfirmingPause(p)?"Đang tạm dừng…":mode.Caption(),
+                busy, waiting, percent, busy ? progress?.Speed ?? 0 : 0, busy && progress is not { Count: > 0 },
                 busy ? Visibility.Visible : Visibility.Collapsed, p.Paused, p.Name, busy ? progress : null);
         }).ToArray();
         if (_backups.SequenceEqual(rows)) return;
@@ -90,10 +111,55 @@ public partial class MainWindow
             var store = _phoneHost.Store;
             var p = store.Get(id);
             if (p.Revoked) return;
-            store.Save(p with { Paused = !p.Paused });
+            _phoneHost.TogglePause(p);
             RefreshPhoneQueue();
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "Đồng bộ điện thoại"); }
+    }
+
+    void WatchUsb(PhoneHost host)
+    {
+        var source = (System.Windows.Interop.HwndSource)PresentationSource.FromVisual(this);
+        var debounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+        bool closed = false, scanning = false;
+        IntPtr OnMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l, ref bool handled)
+        {
+            if (msg == 0x219) // WM_DEVICECHANGE
+            {
+                debounce.Stop();
+                debounce.Start();
+            }
+            return IntPtr.Zero;
+        }
+        debounce.Tick += async (_, _) =>
+        {
+            if (scanning) return;
+            scanning = true;
+            try
+            {
+                var (locators,android) = await Task.Run(() =>
+                {
+                    var connected=PortableShellDemo.AttachedUsbLocators();
+                    return (connected,connected.Length==0 && PortableShellDemo.HasAndroidInterface());
+                });
+                if (!closed)
+                    {
+                    host.AndroidWithoutStorage=android;
+                    host.CheckPresence(locators);
+                    if (locators.Length>0) _=host.DiscoverUsb();
+                    BtnPhone.Content=host.Ports.Values.Any(x=>x.Offer)?"Đồng bộ điện thoại · USB cần xác nhận":"Đồng bộ điện thoại";
+                }
+            }
+            catch (Exception ex) { host.CheckPresence([]); host.Error = "USB · " + ex.Message; }
+            finally { scanning = false; }
+        };
+        var control = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        control.Tick += async (_,_) => await host.CheckUsbConfig();
+        control.Start();
+        Closed += (_,_) => control.Stop();
+        source.AddHook(OnMessage);
+        Closed += (_, _) => { closed = true; debounce.Stop(); source.RemoveHook(OnMessage); };
+        debounce.Start();
     }
 
     async void StartPhoneSync(object sender, RoutedEventArgs e)
@@ -102,6 +168,7 @@ public partial class MainWindow
         try
         {
             var host = _phoneHost = new PhoneHost(_session);
+            WatchUsb(host);
             host.Store.QueueChanged += () => _jobsChanged = true;
             var jobs = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             jobs.Tick += (_, _) => RefreshPhoneQueue();
@@ -112,14 +179,14 @@ public partial class MainWindow
             var refresh = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
             refresh.Tick += (_, _) =>
             {
-                if (!_phoneChanged) return;
+                if (!_phoneChanged || host.HasUsbWork) return;
                 _phoneChanged = false;
                 RefreshCurrentView(true);
                 ScheduleProactiveAiAutoScan(15000);
             };
             refresh.Start();
             Closed += (_, _) => refresh.Stop();
-            if (host.Store.List().Any(d => !d.Phone.Revoked)) await host.Start();
+            if (host.Store.HasLanProfiles) await host.Start();
         }
         catch (Exception ex) { BtnPhone.ToolTip = ex.Message; }
     }
@@ -130,7 +197,7 @@ public partial class MainWindow
         {
             var host = _phoneHost ??= new PhoneHost(_session);
             BtnPhone.IsEnabled = false;
-            await host.Start();
+            if (!App.UsbDemo && host.Store.HasLanProfiles) await host.Start();
             new PhonesWindow(host, _session) { Owner = this }.ShowDialog();
             RefreshPhoneQueue();
         }
@@ -252,7 +319,7 @@ internal sealed class PhonesWindow : Window
     {
         host = service;
         vault = session;
-        Title = "Đồng bộ điện thoại";
+        Title = App.UsbDemo ? "Đồng bộ điện thoại · Kho demo USB" : "Đồng bộ điện thoại";
         Width = Math.Min(1060,SystemParameters.WorkArea.Width); Height = Math.Min(800,SystemParameters.WorkArea.Height); MinWidth = 640; MinHeight = 450;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         ApplySurface(this);
@@ -274,17 +341,81 @@ internal sealed class PhonesWindow : Window
         add.Foreground = Brushes.White;
         add.BorderThickness = new Thickness(0);
         add.VerticalAlignment = VerticalAlignment.Center;
-        var titleLine = WithIcon(SymbolRegular.ArrowSync24, Label(Title, 21, true));
-        ((SymbolIcon)titleLine.Children[0]).FontSize = 22;
+        bool darkTheme = vault.Config.Theme != "Light";
+        var syncIcon = new SymbolIcon(SymbolRegular.ArrowSync24)
+        {
+            FontSize = 26,
+            Margin = new Thickness(0, 0, 11, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = new LinearGradientBrush(
+                darkTheme ? Color.FromRgb(76, 201, 240) : Color.FromRgb(14, 165, 233),
+                darkTheme ? Color.FromRgb(37, 99, 235) : Color.FromRgb(29, 78, 216),
+                new Point(0, 0), new Point(1, 1))
+        };
+        var headingText = new TextBlock
+        {
+            FontSize = 22,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 2, 0, 2)
+        };
+        headingText.Inlines.Add(new System.Windows.Documents.Run("Đồng bộ điện thoại") { FontWeight = FontWeights.Bold });
+        if (App.UsbDemo)
+        {
+            var subtitleBrush = new SolidColorBrush(darkTheme ? Color.FromRgb(166, 178, 196) : Color.FromRgb(100, 116, 139));
+            var demoBrush = new SolidColorBrush(darkTheme ? Color.FromRgb(208, 217, 230) : Color.FromRgb(71, 85, 105));
+            headingText.Inlines.Add(new System.Windows.Documents.Run("  ·  ") { Foreground = subtitleBrush, FontWeight = FontWeights.Normal });
+            headingText.Inlines.Add(new System.Windows.Documents.Run("Kho demo USB") { Foreground = demoBrush, FontWeight = FontWeights.Normal });
+        }
+        var titleLine = new DockPanel { VerticalAlignment = VerticalAlignment.Center };
+        titleLine.Children.Add(syncIcon);
+        titleLine.Children.Add(headingText);
         title.Children.Add(titleLine);
         normalHeader.Children.Add(title);
-        var badges = new WrapPanel { Margin = new Thickness(-8,4,0,0) };
-        bool darkTheme = vault.Config.Theme != "Light";
-        var neutral = darkTheme ? Colors.LightGray : Colors.DimGray;
-        badges.Children.Add(Chip(Label("LAN",12),SymbolRegular.Globe24,darkTheme ? Colors.SkyBlue : Colors.SteelBlue));
-        badges.Children.Add(Chip(Label(Environment.MachineName,12),SymbolRegular.Desktop20,neutral));
-        badges.Children.Add(Chip(diskSpace,SymbolRegular.HardDrive20,neutral));
+
+        Border HeaderPill(SymbolRegular icon, UIElement content, bool primary)
+        {
+            var fg = primary
+                ? (darkTheme ? Color.FromRgb(77, 166, 255) : Color.FromRgb(21, 94, 199))
+                : (darkTheme ? Color.FromRgb(204, 213, 225) : Color.FromRgb(51, 65, 85));
+            var bg = primary
+                ? (darkTheme ? Color.FromArgb(46, 29, 98, 216) : Color.FromRgb(232, 242, 255))
+                : (darkTheme ? Color.FromRgb(35, 40, 49) : Color.FromRgb(241, 245, 249));
+            var border = primary
+                ? (darkTheme ? Color.FromRgb(38, 103, 212) : Color.FromRgb(147, 192, 249))
+                : (darkTheme ? Color.FromRgb(58, 66, 80) : Color.FromRgb(203, 213, 225));
+            if (content is TextBlock tb)
+            {
+                tb.Margin = new Thickness(0);
+                tb.FontSize = 13;
+                tb.FontWeight = primary ? FontWeights.SemiBold : FontWeights.Medium;
+                tb.VerticalAlignment = VerticalAlignment.Center;
+                tb.TextWrapping = TextWrapping.NoWrap;
+            }
+            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            row.Children.Add(new SymbolIcon(icon) { FontSize = 15, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center });
+            row.Children.Add(content);
+            System.Windows.Documents.TextElement.SetForeground(row, new SolidColorBrush(fg));
+            return new Border
+            {
+                Child = row,
+                CornerRadius = new CornerRadius(18),
+                Padding = new Thickness(14, 6, 14, 6),
+                Margin = new Thickness(0, 4, 10, 4),
+                BorderThickness = new Thickness(1),
+                Background = new SolidColorBrush(bg),
+                BorderBrush = new SolidColorBrush(border),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+        }
+
+        var badges = new WrapPanel { Margin = new Thickness(0, 8, 0, 4) };
+        badges.Children.Add(HeaderPill(SymbolRegular.Globe24, Label("USB / Wi-Fi", 13, true), true));
+        badges.Children.Add(HeaderPill(SymbolRegular.Desktop20, Label(Environment.MachineName, 13), false));
+        badges.Children.Add(HeaderPill(SymbolRegular.HardDrive20, diskSpace, false));
         normalHeader.Children.Add(badges);
+        add.Content="Ghép Wi-Fi";
+        normalHeader.Children.Add(usbPanel);
         normalHeader.Children.Add(info);
         head.Children.Add(normalHeader);
         head.Children.Add(pairingHeader);
@@ -324,9 +455,10 @@ internal sealed class PhonesWindow : Window
             catch (Exception ex) { startup.IsChecked = false; MessageBox.Show(this, ex.Message); }
         };
         options.Children.Add(startup);
-        head.Children.Add(options);
+        if (!App.UsbDemo) head.Children.Add(options);
         head.Children.Add(new Separator { Margin=new Thickness(0,6,0,6) });
         var note = Label("Đóng cửa sổ này vẫn tiếp tục sao lưu. Theo dõi tiến độ trong Hàng đợi.",13);
+        if (App.UsbDemo) note.Text = "USB và Wi-Fi dùng chung thư mục, trạng thái tạm dừng và lịch sử trong kho demo." ;
         note.Opacity=0.72;
         head.Children.Add(WithIcon(SymbolRegular.Info20,note));
         group.Child=tabs;
@@ -353,7 +485,7 @@ internal sealed class PhonesWindow : Window
         host.Approve = name => Dispatcher.InvokeAsync(() => Approve(name)).Task;
         timer.Tick += (_, _) => { try { Update(); } catch (Exception ex) { info.Text = ex.Message; info.Visibility = Visibility.Visible; } };
         host.PreviewSession = Guid.NewGuid().ToString("N");
-        Closed += (_, _) => { clock.Stop(); timer.Stop(); host.Approve = null; host.CancelInvite(); host.ClearPreviews(); };
+        Closed += (_, _) => { coverRead?.Cancel(); clock.Stop(); timer.Stop(); host.Approve = null; host.CancelInvite(); host.ClearPreviews(); };
         Update();
         timer.Start();
     }
@@ -366,9 +498,188 @@ internal sealed class PhonesWindow : Window
         return line;
     }
 
+    readonly HashSet<string> requestedCovers = new();
+    CancellationTokenSource? coverRead;
+
+    void LoadUsbCovers(Phone phone)
+    {
+        if (host.UsbRunning(phone.Id) || !host.AttachedUsb.Contains(phone.Id) || !IsEnabled ||
+            !requestedCovers.Add(phone.Id)) return;
+        var session = host.PreviewSession;
+        var cancel = coverRead = new CancellationTokenSource();
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var shell = new PortableShellDemo(Path.Combine(vault.Paths.StagingDirectory,"covers"));
+                var candidates = shell.FindDescriptors(cancel.Token);
+                try
+                {
+                    foreach (var c in candidates)
+                    {
+                        var size = PortableShellDemo.GetSize(c.DescriptorItem);
+                        var bytes = shell.ReadBytesAsync(c.DescriptorItem,size,cancel.Token).GetAwaiter().GetResult();
+                        if (!host.Authorized(phone.Id,c.Locator)) continue;
+                        var descriptor = host.OpenCatalog(phone.Id,c.Locator,bytes);
+                        if (cancel.IsCancellationRequested || !Dispatcher.Invoke(() => !cancel.IsCancellationRequested &&
+                            host.Store.MatchesUsbBinding(phone.Id,c.Locator,descriptor))) continue;
+                        foreach (var album in descriptor.Catalog)
+                        {
+                            if (cancel.IsCancellationRequested || !host.Authorized(phone.Id,c.Locator)) return;
+                            if (host.Preview(phone.Id,album.Id) != null || album.Count == 0) continue;
+                            object? folder = null;
+                            try
+                            {
+                                folder = PortableShellDemo.ResolvePath(c.DeviceFolder,descriptor.GetAlbumPath(album.Id));
+                                if (folder == null) continue;
+                                foreach (var item in PortableShellDemo.EnumerateEntries(folder).Where(x =>
+                                    !x.IsFolder && LocalVault.Core.Media.MediaFormats.IsSupportedMedia(x.Name)).Take(4))
+                                {
+                                    if (cancel.IsCancellationRequested || !host.Authorized(phone.Id,c.Locator)) return;
+                                    var image = ShellCover.Read(item.ShellItem, h =>
+                                    {
+                                        var bmp = System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
+                                            h,IntPtr.Zero,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());
+                                        bmp.Freeze();
+                                        return bmp;
+                                    });
+                                    if (image == null) continue;
+                                    if (!cancel.IsCancellationRequested) Dispatcher.BeginInvoke(() =>
+                                    {
+                                        if (!cancel.IsCancellationRequested && host.AttachedUsb.Contains(phone.Id))
+                                            host.SetUsbPreview(session,phone.Id,album.Id,image);
+                                    });
+                                    break;
+                                }
+                            }
+                            catch (Exception ex) when (ex is IOException or InvalidDataException or NotSupportedException
+                                or System.Runtime.InteropServices.COMException) { continue; }
+                            finally { if (folder != null) PortableShellDemo.ReleaseAlbum(folder,[]); }
+                        }
+                    }
+                }
+                finally { foreach (var c in candidates) PortableShellDemo.ReleaseCandidate(c); }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception) { if (!cancel.IsCancellationRequested) Dispatcher.BeginInvoke(() =>
+                { if (!cancel.IsCancellationRequested) Title = "USB · Không đọc được ảnh bìa. Mở khóa và chọn Truyền tệp."; }); }
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+
+    bool Dark => vault.Config.Theme!="Light";
+    Brush Muted => new SolidColorBrush(Dark?Color.FromRgb(158,173,195):Color.FromRgb(80,98,122));
+    Border PhoneSurface(UIElement child) => new()
+    {
+        Child=child,Padding=new Thickness(22,17,22,16),Margin=new Thickness(0,10,0,0),
+        CornerRadius=new CornerRadius(16),BorderThickness=new Thickness(1),
+        BorderBrush=new SolidColorBrush(Dark?Color.FromRgb(51,57,71):Color.FromRgb(212,221,232)),
+        Background=new SolidColorBrush(Dark?Color.FromRgb(28,31,39):Colors.White)
+    };
+
+    DockPanel PhoneTitle(UIElement content)
+    {
+        var line=WithIcon(SymbolRegular.Phone20,content);
+        var icon=(SymbolIcon)line.Children[0];
+        icon.FontSize=39;
+        icon.Margin=new Thickness(0,0,16,0);
+        icon.Foreground=new SolidColorBrush(Dark?Color.FromRgb(13,201,239):Color.FromRgb(0,126,159));
+        return line;
+    }
+
+    Border TransportBadge(string name,SymbolRegular glyph,bool connected)
+    {
+        var color=connected ? (Dark?Color.FromRgb(62,214,158):Color.FromRgb(0,116,77))
+            : (Dark?Color.FromRgb(255,116,116):Color.FromRgb(177,44,53));
+        var chip=Chip(Label("●  "+name,15,true),glyph,color);
+        chip.BorderBrush=new SolidColorBrush(Color.FromArgb(178,color.R,color.G,color.B));
+        chip.BorderThickness=new Thickness(1);
+        chip.CornerRadius=new CornerRadius(11);
+        chip.Padding=new Thickness(13,4,13,4);
+        chip.ToolTip=name+(connected?" đã kết nối":" chưa kết nối");
+        System.Windows.Automation.AutomationProperties.SetName(chip,(string)chip.ToolTip);
+        return chip;
+    }
+
+    readonly StackPanel usbPanel=new();
+    string usbView="";
+    void ShowUsb()
+    {
+        var ports=host.Ports.OrderBy(x=>x.Key).ToArray();
+        var view=host.AndroidWithoutStorage+"|"+host.Unplugged+"|"+string.Join("|",ports.Select(x=>$"{x.Key}:{x.Value.Text}:{x.Value.Name}:{x.Value.Hello?.Challenge}:{x.Value.Hello?.Fingerprint}:{x.Value.Hello?.Installation}:{x.Value.Link?.Session}"));
+        if (view==usbView && usbPanel.Children.Count>0) return;
+        usbView=view;
+        usbPanel.Children.Clear();
+        if (host.Unplugged is string notice) usbPanel.Children.Add(Label(notice,13));
+        void LockedCard()
+        {
+            var line=new DockPanel();
+            var amber=Dark?Color.FromRgb(255,197,75):Color.FromRgb(149,86,0);
+            var action=Chip(Label("Hãy mở khóa thiết bị",14,true),SymbolRegular.ArrowSync16,amber);
+            action.BorderThickness=new Thickness(1);
+            action.BorderBrush=new SolidColorBrush(Color.FromArgb(128,amber.R,amber.G,amber.B));
+            action.Padding=new Thickness(13,4,13,4);
+            DockPanel.SetDock(action,Dock.Right);
+            line.Children.Add(action);
+            var message=new StackPanel();
+            message.Children.Add(Label("Đã phát hiện thiết bị Android",18,true));
+            var text=Label("Chọn Truyền tệp trong thông báo USB để tiếp tục.",14);
+            text.Foreground=Muted;
+            message.Children.Add(text);
+            line.Children.Add(PhoneTitle(message));
+            usbPanel.Children.Add(PhoneSurface(line));
+        }
+        if (ports.Length==0)
+        {
+            if(host.AndroidWithoutStorage) LockedCard();
+            else usbPanel.Children.Add(Label("Chờ kết nối USB · Hãy kiểm tra cáp dữ liệu",13));
+        }
+        foreach (var (port,row) in ports)
+        {
+            if(row.Id!=null && row.Link?.Connected==true) continue;
+            if(row.Text==PhoneHost.Locked){LockedCard();continue;}
+            var line=new DockPanel();
+            var actions=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+            DockPanel.SetDock(actions,Dock.Right);
+            line.Children.Add(actions);
+            var body=new StackPanel();
+            var name=Label(row.Name,19,true);
+            if(row.Hello!=null)name.Inlines.Add(new System.Windows.Documents.Run("  ·  "+PhoneIdentity.Code(row.Hello.DeviceKey))
+                {Foreground=Muted,FontWeight=FontWeights.Normal});
+            body.Children.Add(name);
+            bool waiting=row.Link is {Connected:false};
+            if(waiting)
+            {
+                var amber=Dark?Color.FromRgb(255,186,48):Color.FromRgb(160,91,0);
+                var chip=Chip(Label("Đang chờ xác nhận…",14,true),SymbolRegular.ArrowSync16,amber);
+                chip.HorizontalAlignment=HorizontalAlignment.Left;
+                chip.Margin=new Thickness(0,3,0,1);
+                body.Children.Add(chip);
+                actions.Children.Add(ActionButton("Hủy yêu cầu",()=>host.CancelRequest(port,row)));
+            }
+            var hint=Label(waiting?"Mở LocalVault Sync nếu không nhận được thông báo":row.Text,14);
+            hint.Foreground=Muted;
+            body.Children.Add(hint);
+            line.Children.Add(PhoneTitle(body));
+            if (row.Offer)
+            {
+                actions.Children.Add(ActionButton("Cho phép kết nối",()=>host.Decide(port,row,true),ControlAppearance.Primary));
+                actions.Children.Add(ActionButton("Bỏ qua",()=>host.Decide(port,row,false)));
+            }
+            usbPanel.Children.Add(PhoneSurface(line));
+        }
+    }
+
     static Border Chip(TextBlock text, SymbolRegular symbol, Color color)
     {
+        text.Margin=new Thickness(0);
+        text.VerticalAlignment=VerticalAlignment.Center;
+        text.TextAlignment=TextAlignment.Center;
+        text.TextWrapping=TextWrapping.NoWrap;
         var content = WithIcon(symbol,text);
+        content.VerticalAlignment=VerticalAlignment.Center;
+        content.HorizontalAlignment=HorizontalAlignment.Center;
         System.Windows.Documents.TextElement.SetForeground(content,new SolidColorBrush(color));
         return new Border { Child=content, CornerRadius=new CornerRadius(6), Padding=new Thickness(9,0,9,0),
             Margin=new Thickness(8,3,0,3), VerticalAlignment=VerticalAlignment.Center,
@@ -488,8 +799,10 @@ internal sealed class PhonesWindow : Window
     }
 
     string invitation="";
-    void ShowCode()
+    async void ShowCode()
     {
+        try { await host.Start(); }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message); return; }
         draft.Clear();
         revokedTab=false;
         expires=DateTime.UtcNow.AddMinutes(3);
@@ -574,6 +887,7 @@ internal sealed class PhonesWindow : Window
 
     void Update()
     {
+        ShowUsb();
         capacity.Text=$"Còn trống {vault.ImportService.CheckAvailableDiskSpace(0).FreeBytes / 1073741824d:N1} GB";
         if (invite.Visibility == Visibility.Visible) return;
         var devices = host.Store.List().Where(d => !d.Phone.Revoked).ToList();
@@ -581,9 +895,34 @@ internal sealed class PhonesWindow : Window
         diskSpace.Text = capacity.Text;
         info.Text = host.Error ?? "";
         info.Visibility = string.IsNullOrWhiteSpace(info.Text) ? Visibility.Collapsed : Visibility.Visible;
-        string Status(Phone p) =>
-            host.Activity.TryGetValue(p.Id, out var a) && (DateTime.UtcNow - a.Seen).TotalSeconds < 12 ? "Trực tuyến  ·  " + a.Status : "Chờ kết nối";
-        string key = host.PreviewVersion + "|" + string.Join("|", devices.Select(d => $"{d.Phone.Id}:{d.Phone.Revision}:{d.Count}:{d.Last}:{d.Error}:{Status(d.Phone)}"));
+        bool Wifi(string id)=>host.Activity.TryGetValue(id,out var lan) && DateTime.UtcNow-lan.Seen<TimeSpan.FromSeconds(12);
+        BackupState Mode(Phone p)
+        {
+            var live=host.Current(p.Id);
+            return host.BackupMode(p,host.UsbRunning(p.Id) || Wifi(p.Id) &&
+                (host.ResumingLan(p.Id) || live.Progress!=null || live.Status=="Đang đối chiếu" || live.Status?.StartsWith("Đang sao lưu")==true));
+        }
+        string Status(Phone p)
+        {
+            var live = host.Current(p.Id);
+            if(host.ConfirmingPause(p))return "Đang chờ điện thoại xác nhận tạm dừng…";
+            if (p.Paused) return "Đã tạm dừng";
+            var link=host.Ports.Values.FirstOrDefault(row=>row.Id==p.Id);
+            if(link!=null && !host.AttachedUsb.Contains(p.Id))return link.Text;
+            var mode=Mode(p);
+            if(mode is BackupState.NoFolders or BackupState.Empty)return mode.Caption();
+            if (host.UsbStatus.TryGetValue(p.Id,out var state)) return state;
+            if (Wifi(p.Id) && host.ResumingLan(p.Id) && live.Progress == null && live.Status != "Đang đối chiếu" && live.Status?.StartsWith("Đang sao lưu") != true)
+                return "Đang tiếp tục sao lưu…";
+            if(!Wifi(p.Id) && !host.AttachedUsb.Contains(p.Id))return "Chờ kết nối";
+            if(mode==BackupState.Complete)return "Đã sao lưu hoàn thành";
+            if(mode is BackupState.Unchanged or BackupState.Review)return mode.Caption();
+            var label = DateTime.UtcNow - live.Seen < TimeSpan.FromSeconds(12) ? live.Status :
+                host.AttachedUsb.Contains(p.Id) ? "Sẵn sàng" : "Chờ kết nối";
+            return (host.PreferUsb(p.Id) ? "USB · " : "") + label;
+        }
+        requestedCovers.RemoveWhere(id => !host.AttachedUsb.Contains(id));
+        string key = usbView + "|" + host.PreviewVersion + "|" + string.Join("|", devices.Select(d => $"{d.Phone.Id}:{d.Phone.Revision}:{d.Count}:{d.Last}:{d.Error}:{Wifi(d.Phone.Id)}:{Mode(d.Phone)}:{Status(d.Phone)}"));
         key = $"{host.Store.FolderVersion}:{revokedTab}:{history.Length}:{history.FirstOrDefault()?.Id}:" + key;
         foreach(var log in logs.Values)if(log.IsVisible)log.Reload();
         if (key == signature && list.Children.Count > 0) return;
@@ -594,40 +933,34 @@ internal sealed class PhonesWindow : Window
         tabs.Children.Add(Tab("Kết nối", devices.Count, false));
         tabs.Children.Add(Tab("Thu hồi", history.Length, true));
         if (revokedTab) { ShowRevocations(history); return; }
-        if (devices.Count == 0) list.Children.Add(Label("\nChưa có thiết bị. Chọn Thêm thiết bị để ghép nối lần đầu.\nSau đó chỉ cần mở cả hai ứng dụng để tự sao lưu ảnh và video."));
+        if (devices.Count == 0) list.Children.Add(Label("\nChưa có thiết bị. Chọn phương thức ghép nối lần đầu.\nSau đó chỉ cần mở cả hai ứng dụng để tự sao lưu ảnh và video."));
         foreach (var d in devices)
         {
             var p = d.Phone;
             var card = new StackPanel();
-            var surface = new Border
-            {
-                Child = card,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(12),
-                Padding = new Thickness(16),
-                Margin = new Thickness(0, 10, 0, 0)
-            };
-            surface.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
-            surface.SetResourceReference(Border.BorderBrushProperty, "ControlElevationBorderBrush");
-            list.Children.Add(surface);
-            bool online=host.Activity.TryGetValue(p.Id,out var live) && DateTime.UtcNow-live.Seen<TimeSpan.FromSeconds(12);
-            bool dark=vault.Config.Theme!="Light";
+            list.Children.Add(PhoneSurface(card));
+            var live = host.Current(p.Id);
+            bool online=DateTime.UtcNow-live.Seen<TimeSpan.FromSeconds(12);
+            bool dark=Dark;
             var blue=dark?Colors.DeepSkyBlue:Colors.SteelBlue;
             var green=dark?Colors.MediumAquamarine:Colors.SeaGreen;
-            var header=new StackPanel();
-            var title=new WrapPanel();
-            var name = Label(p.Name,18,true);
-            name.VerticalAlignment = VerticalAlignment.Center;
-            title.Children.Add(name);
-            title.Children.Add(Chip(Label(online?"Trực tuyến":"Ngoại tuyến",12,true),SymbolRegular.Globe24,online?green:Colors.Gray));
-            header.Children.Add(title);
-            var code=Label("Mã thiết bị   "+PhoneIdentity.Code(p.DeviceKey??p.Id),13);
-            code.Opacity=.74;
-            header.Children.Add(code);
-            var line=WithIcon(SymbolRegular.Phone20,header);
-            var icon=(SymbolIcon)line.Children[0];
-            icon.FontSize=32; icon.Foreground=new SolidColorBrush(blue);
-            card.Children.Add(line);
+            bool bound=host.Store.IsUsbBound(p.Id);
+            bool connected=host.Ports.Values.Any(row=>row.Id==p.Id && row.Link?.Connected==true);
+            var mode=Mode(p);
+            var header=new DockPanel {Margin=new Thickness(0,0,0,9)};
+            var badges=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+            badges.Children.Add(TransportBadge("Wi-Fi",SymbolRegular.Globe24,Wifi(p.Id)));
+            badges.Children.Add(TransportBadge("USB",SymbolRegular.UsbStick20,connected));
+            DockPanel.SetDock(badges,Dock.Right);
+            header.Children.Add(badges);
+            var identityBlock=new StackPanel();
+            identityBlock.Children.Add(Label(p.Name,22,true));
+            var code=Label("Mã thiết bị: "+PhoneIdentity.Code(p.DeviceKey??p.Id),15);
+            code.Foreground=Muted;
+            identityBlock.Children.Add(code);
+            header.Children.Add(PhoneTitle(identityBlock));
+            card.Children.Add(header);
+            card.Children.Add(Label(Status(p),17,true));
             if(online && !p.Paused && live.Progress is { } t)
             {
                 double percent=Math.Clamp(100d*t.Done/Math.Max(1,t.Count),0,100);
@@ -640,12 +973,13 @@ internal sealed class PhonesWindow : Window
                 var stats=new WrapPanel { Margin=new Thickness(-8,6,0,4) };
                 stats.Children.Add(Chip(Label($"{t.Speed/1048576:N1} MB/s",13,true),SymbolRegular.Flash16,dark?Colors.Orange:Colors.DarkGoldenrod));
                 stats.Children.Add(Chip(Label($"{t.Sent/1048576d:N1} MB / {t.Total/1048576d:N1} MB",13,true),SymbolRegular.Save20,blue));
-                if(t.Speed>0)stats.Children.Add(Chip(Label($"Còn ~{Math.Ceiling(Math.Max(0d,(double)t.Total-t.Sent)/t.Speed):N0} s",13),SymbolRegular.Timer20,blue));
+                if(t.Speed>0 && !host.UsbRunning(p.Id))stats.Children.Add(Chip(Label($"Còn ~{Math.Ceiling(Math.Max(0d,(double)t.Total-t.Sent)/t.Speed):N0} s",13),SymbolRegular.Timer20,blue));
                 card.Children.Add(stats);
             }
-            var last = string.IsNullOrWhiteSpace(d.Last) ? "Chưa sao lưu" : $"Lần lưu cuối  {d.Last}";
+            var last = string.IsNullOrWhiteSpace(d.Last) ? "Chưa sao lưu" : $"Lần lưu cuối: {d.Last[..Math.Min(16,d.Last.Length)]}";
             var saved=Label($"{d.Count:N0} tệp     ·     {d.Bytes / 1048576d:N1} MB     ·     {last}",13);
-            saved.Opacity=.75;
+            saved.Foreground=Muted;
+            saved.Margin=new Thickness(0,2,0,10);
             card.Children.Add(saved);
             var buttons = new WrapPanel();
             card.Children.Add(buttons);
@@ -653,9 +987,31 @@ internal sealed class PhonesWindow : Window
             void Edit(Func<Phone, Phone> change) => host.Store.Save(change(host.Store.Get(p.Id)));
             void Tool(string id, string caption, Action? click = null)
             {
+                if(id=="pause" && host.ConfirmingPause(p))
+                {
+                    var loading=new StackPanel {Margin=new Thickness(0,6,8,4),MinWidth=155,Height=36};
+                    var captionText=Label("Đang tạm dừng…",14,true);
+                    captionText.TextAlignment=TextAlignment.Center;
+                    loading.Children.Add(captionText);
+                    loading.Children.Add(new ProgressBar {IsIndeterminate=true,Height=3,Foreground=Brushes.DeepSkyBlue});
+                    buttons.Children.Add(loading);
+                    return;
+                }
+                if (id=="pause" && mode is not (BackupState.Paused or BackupState.Running))
+                {
+                    bool success=mode is BackupState.Complete or BackupState.Unchanged;
+                    var color=success?green:dark?Colors.LightSteelBlue:Colors.SlateGray;
+                    var badge=Chip(Label(mode.Caption(),14,true),success?
+                        SymbolRegular.CheckmarkCircle20:SymbolRegular.Folder20,color);
+                    badge.Height=36;
+                    badge.Margin=new Thickness(0,6,8,4);
+                    buttons.Children.Add(badge);
+                    return;
+                }
                 var tool=ActionButton(caption, () =>
                 {
                     click?.Invoke();
+                    if (id is "pause" or "unlink") { signature=""; return; }
                     if(active=="folders")foreach(var album in p.Albums)draft.Remove((p.Id,album.Id));
                     if (active == id && click == null) expanded.Remove(p.Id);
                     else expanded[p.Id] = id;
@@ -677,24 +1033,37 @@ internal sealed class PhonesWindow : Window
                 }
                 buttons.Children.Add(tool);
             }
-            Tool("pause", p.Paused ? "Tiếp tục" : "Tạm dừng", () => Edit(x => x with { Paused = !p.Paused }));
-            Tool("scan", "Quét lại", () => Edit(x => x with { Scan = x.Scan + 1 }));
+            Tool("pause", p.Paused ? "Tiếp tục sao lưu" : "Tạm dừng", () =>
+            {
+                var current = host.Store.Get(p.Id);
+                if (current.Revoked || current.Paused != p.Paused) return;
+                if (p.Paused && draft.Keys.Any(k => k.Item1 == p.Id))
+                {
+                    MessageBox.Show(this,"Hãy lưu lựa chọn thư mục trước khi tiếp tục.");
+                    return;
+                }
+                if (current.Paused) { coverRead?.Cancel(); requestedCovers.Clear(); }
+                host.TogglePause(current);
+            });
+            Tool("scan", "Quét lại", () =>
+            {
+                Edit(x => x with { Scan = x.Scan + 1 });
+                coverRead?.Cancel();
+                requestedCovers.Clear();
+                host.RequestUsb(p.Id, true);
+            });
             Tool("folders", "Thư mục");
             Tool("history", "Lịch sử");
+            if(bound) Tool("unlink","Quên thiết bị USB",() =>
+            {
+                if(MessageBox.Show(this,"Quên thiết bị USB với "+p.Name+"? Dữ liệu và liên kết Wi-Fi được giữ nguyên.","LocalVault",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;
+                host.ForgetUsb(p.Id);
+            });
             Tool("revoke", "Thu hồi");
 
+            if (active is null or "pause") continue;
             card.Children.Add(new Border { Height=1, Margin=new Thickness(0,16,0,16),
                 Background=new SolidColorBrush(Color.FromArgb(55,128,135,145)) });
-            if (active is null or "pause")
-            {
-                var foot=new WrapPanel();
-                var badge=Label(p.Paused?"Ⅱ  Đã tạm dừng":p.Albums.Any(a=>a.Selected)?"✓  Đã bật sao lưu":"Chưa chọn thư mục",13);
-                badge.Foreground=new SolidColorBrush(p.Paused?Colors.DarkOrange:green);
-                foot.Children.Add(badge);
-                foot.Children.Add(Label("     ●   "+(online?live.Status:"Chờ kết nối"),13));
-                card.Children.Add(foot);
-                continue;
-            }
             if (active == "history")
             {
                 card.Children.Add(ActivityPanel(p.Id));
@@ -705,10 +1074,15 @@ internal sealed class PhonesWindow : Window
                 var message = p.Paused ? "Đã yêu cầu quét lại. Chọn Tiếp tục để bắt đầu." : "Đã gửi yêu cầu đối chiếu lại các thư mục đã chọn.";
                 var retry = ActionButton("Sao lưu lại tệp đã xóa", () =>
                 {
-                    if (MessageBox.Show(this, "Cho phép nhập lại tệp đã xóa vĩnh viễn của máy này?", "Sao lưu lại", MessageBoxButton.YesNo) == MessageBoxResult.Yes)
-                    {
-                        host.Store.AllowReimport(p.Id); Edit(x => x with { Scan = x.Scan + 1 });
-                    }
+                    if (MessageBox.Show(this,
+                        "Sao lưu lại các tệp đã xóa vĩnh viễn trên PC nếu bản gốc vẫn còn trong thư mục đã chọn trên điện thoại?\n\nTệp còn trong Thùng rác cần được khôi phục từ Thùng rác.",
+                        "Sao lưu lại", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                    coverRead?.Cancel();
+                    requestedCovers.Clear();
+                    host.ReimportDeleted(p.Id);
+                    expanded.Remove(p.Id);
+                    signature="";
+
                 });
                 retry.Icon = new SymbolIcon(SymbolRegular.ArrowClockwise16);
                 retry.Background = Brushes.Transparent;
@@ -720,6 +1094,7 @@ internal sealed class PhonesWindow : Window
             {
                 var confirm = ActionButton("Xác nhận thu hồi", () =>
                 {
+                    if (host.Store.IsUsbBound(p.Id)) host.ForgetUsb(p.Id);
                     host.Store.Save(p with { Revoked = true });
                     host.Disconnect(p.Id);
                     expanded.Remove(p.Id);
@@ -734,6 +1109,7 @@ internal sealed class PhonesWindow : Window
                 card.Children.Add(Label("Đang chờ quyền đọc ảnh và video trên Android."));
                 continue;
             }
+            LoadUsbCovers(p);
             bool Selected(Album a) => draft.GetValueOrDefault((p.Id,a.Id),a.Selected);
             int count = p.Albums.Count(Selected);
             var tools = new WrapPanel();
@@ -760,11 +1136,14 @@ internal sealed class PhonesWindow : Window
             selectAll.Icon=new SymbolIcon(SymbolRegular.CheckboxChecked20);
             var commands=new StackPanel {Orientation=Orientation.Horizontal};
             commands.Children.Add(selectAll);tools.Children.Add(commands);
-            var save = ActionButton("Lưu và sao lưu", () =>
+            var save = ActionButton(p.Paused ? "Lưu lựa chọn" : "Lưu và sao lưu", () =>
             {
                 Edit(x => x with { Albums = x.Albums.Select(a => a.Selected == Selected(a)
                     ? a : a with { Selected=Selected(a), Status=null }).ToArray() });
                 foreach (var a in p.Albums) draft.Remove((p.Id,a.Id));
+                coverRead?.Cancel();
+                requestedCovers.Clear();
+                host.RequestUsb(p.Id);
             }, ControlAppearance.Primary);
             save.IsEnabled = p.Albums.Any(a => draft.ContainsKey((p.Id,a.Id)));
             save.Icon=new SymbolIcon(SymbolRegular.CloudArrowUp20);
@@ -773,8 +1152,8 @@ internal sealed class PhonesWindow : Window
 
             var remaining=host.Store.Remaining(p);
             long total=remaining.Values.Sum(r=>(long)r.Count);
-            bool uncertain=remaining.Values.Any(r=>r.Estimated);
-            var summary=Label(uncertain&&total==0?"Chờ đối chiếu":total==0?"Đã sao lưu toàn bộ":
+            bool uncertain=remaining.Values.Any(r=>r.Estimated) && !(bound && total==0 && p.Albums.All(a=>a.Status!="Cần đối chiếu lại"));
+            var summary=Label(total==0&&!uncertain?"Đã sao lưu toàn bộ":
                 $"{(uncertain?"≈ ":"")}{total:N0} tệp chưa lưu",12);
             summary.ToolTip="Tổng số tệp chưa lưu trong tất cả thư mục. Dấu ≈ cho biết số ước tính.";
             summary.Foreground=new SolidColorBrush(total==0&&!uncertain?green:dark?Colors.Goldenrod:Colors.DarkGoldenrod);
@@ -835,7 +1214,7 @@ internal sealed class PhonesWindow : Window
             foreach (var a in p.Albums)
             {
                 bool selected = Selected(a);
-                grid.Children.Add(FolderTile(p.Id,a,remaining[a.Id],selected,() =>
+                grid.Children.Add(FolderTile(p.Id,a,remaining[a.Id],bound,selected,() =>
                 {
                     if (selected == a.Selected) draft[(p.Id,a.Id)] = !selected;
                     else draft.Remove((p.Id,a.Id));
@@ -898,7 +1277,7 @@ internal sealed class PhonesWindow : Window
         return panel;
     }
 
-    Button FolderTile(string device, Album album, PhoneStore.FolderRemaining remaining, bool selected, Action toggle)
+    Button FolderTile(string device, Album album, PhoneStore.FolderRemaining remaining, bool usbBound, bool selected, Action toggle)
     {
         var accent = new SolidColorBrush(Color.FromRgb(19,122,222));
         var tile = new StackPanel();
@@ -914,7 +1293,8 @@ internal sealed class PhonesWindow : Window
             HorizontalAlignment=HorizontalAlignment.Right, VerticalAlignment=VerticalAlignment.Top, Margin=new Thickness(4),
             Child=selected?new SymbolIcon(SymbolRegular.Checkmark16){ Foreground=Brushes.White, FontSize=14 }:null
         });
-        bool complete=remaining.Count==0&&!remaining.Estimated;
+        bool complete=remaining.Count==0 && (!remaining.Estimated ||
+            album.Status=="Đã sao lưu toàn bộ" || usbBound && album.Status!="Cần đối chiếu lại");
         if(complete&&selected)photo.Children.Add(new Border { BorderBrush=Brushes.MediumSeaGreen,
             BorderThickness=new Thickness(2),CornerRadius=new CornerRadius(8) });
         tile.Children.Add(photo);
@@ -929,10 +1309,10 @@ internal sealed class PhonesWindow : Window
         }
         var name = Path.GetFileName(album.Name.TrimEnd('/','\\'));
         Line(string.IsNullOrEmpty(name) ? "Thư mục gốc" : name,true);
-        string pending=complete?"Đã sao lưu toàn bộ":remaining.Estimated&&remaining.Count==0?"Chờ đối chiếu":
+        string pending=complete?"Đã sao lưu toàn bộ":
             $"Còn {(remaining.Estimated?"≈ ":"")}{remaining.Count:N0} mục";
         bool night=vault.Config.Theme!="Light";
-        if(complete||remaining.Count==0)
+        if(complete)
             Line(pending,false,complete?(night?Brushes.MediumAquamarine:Brushes.SeaGreen):null);
         else
         {
@@ -954,7 +1334,7 @@ internal sealed class PhonesWindow : Window
             !selected&&remaining.Estimated?(night?Brushes.Goldenrod:Brushes.DarkGoldenrod):null);
         var button = new Button {
             HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch, Tag=album.Name+" "+album.Id, Content=tile, Margin=new Thickness(0,4,7,4), Padding=new Thickness(7), CornerRadius=new CornerRadius(12),
-            BorderThickness=new Thickness(1), ToolTip=$"{album.Id}\n{pending} · Tổng {album.Count:N0} mục · {album.Bytes/1048576d:N1} MB\n{detail}",
+            BorderThickness=new Thickness(1), ToolTip=$"{album.Id}\n{pending} · Tổng {album.Count:N0} mục · {album.Bytes/1048576d:N1} MB\n{(complete&&remaining.Estimated?"Theo ước tính từ danh sách tệp đã lưu. ":"")}{detail}",
             BorderBrush=selected?accent:new SolidColorBrush(Color.FromArgb(70,125,139,156))
         };
         if(selected)button.Background=new SolidColorBrush(Color.FromArgb(42,8,144,224));

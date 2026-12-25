@@ -33,6 +33,17 @@ final class FolderCovers {
         }
         return image;
     }
+    private static Bitmap lastSheet,lastPhoto;
+    static Bitmap singleImage(String id){
+        Bitmap sheet=image(id);
+        Cover cover=cache.get(id);
+        if(sheet==null||cover==null||cover.sources.size()!=4)return sheet;
+        if(lastSheet!=sheet){
+            lastSheet=sheet;
+            lastPhoto=Bitmap.createBitmap(sheet,0,0,78,78);
+        }
+        return lastPhoto;
+    }
     void cancel(){
         generation++;
         if(pending!=null)pending.cancel(true);

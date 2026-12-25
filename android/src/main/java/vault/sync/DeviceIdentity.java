@@ -74,7 +74,15 @@ final class DeviceIdentity {
         return custom.isEmpty() ? systemName() : custom;
     }
 
+    String installation() {
+        String value = prefs.getString("usbInstallation", null);
+        if (value != null && value.matches("[0-9a-f]{32}")) return value;
+        value = UUID.randomUUID().toString().replace("-", "");
+        prefs.edit().putString("usbInstallation", value).apply();
+        return value;
+    }
+
     JSONObject json() throws JSONException {
-        return new JSONObject().put("deviceKey", key).put("name", name()).put("model", model());
+        return new JSONObject().put("deviceKey", key).put("name", name()).put("model", model()).put("installation", installation());
     }
 }
