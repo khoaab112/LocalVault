@@ -3134,4 +3134,207 @@ public sealed class PocVerificationTests : IDisposable
         Assert.Equal(120, insertedIds.Count);
         Assert.Equal(120, repo.QueryMedia().Count);
     }
+
+    [Fact]
+    public void SchemaMigrator_UpgradesV11ToV12_CreatesAutoBackupAndAddsIndexes()
+    {
+        string vaultDir = Path.Combine(_testRoot, "MigrateV11ToV12");
+        using (var initial = VaultSession.Open(vaultDir))
+        {
+            // Giả lập DB thật đang ở phiên bản Schema V11 (chưa có V12 và chưa có 3 index mới)
+            initial.ConnectionFactory.ExecuteWrite(conn =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    DROP INDEX IF EXISTS idx_dup_existing_source;
+                    DROP INDEX IF EXISTS idx_dup_incoming_source;
+                    DROP INDEX IF EXISTS idx_import_items_job_state;
+                    DELETE FROM schema_migrations WHERE version >= 12;
+                    """;
+                cmd.ExecuteNonQuery();
+            });
+        }
+
+        // Mở lại kho -> phải tự động chụp pre_upgrade_latest.db trước khi nâng lên V12!
+        using var upgraded = VaultSession.Open(vaultDir);
+        string backupLatest = Path.Combine(upgraded.Paths.BackupsDirectory, "pre_upgrade_latest.db");
+        Assert.True(File.Exists(backupLatest), "Phải tự động tạo bản sao lưu DB trước khi migrate từ V11 lên V12.");
+
+        using var conn2 = upgraded.ConnectionFactory.OpenConnection();
+        using var verCmd = conn2.CreateCommand();
+        verCmd.CommandText = "SELECT MAX(version) FROM schema_migrations;";
+        Assert.Equal(LocalVault.Core.Data.SchemaMigrator.LatestSchemaVersion, Convert.ToInt32(verCmd.ExecuteScalar()));
+
+        using var idxCmd = conn2.CreateCommand();
+        idxCmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_dup_existing_source','idx_dup_incoming_source','idx_import_items_job_state');";
+        Assert.Equal(3L, Convert.ToInt64(idxCmd.ExecuteScalar()));
+    }
+
+    [Fact]
+    public void StartupRecovery_RestoresInterruptedPurgingFileIfDbRowStillExists_AndDeletesOtherwise()
+    {
+        string vaultDir = Path.Combine(_testRoot, "PurgingRecoveryVault");
+        long mediaId;
+        string mediaRel;
+        string purgingDir;
+
+        using (var session = VaultSession.Open(vaultDir))
+        {
+            session.Config.ProtectOriginalMediaReadOnly = false;
+            mediaRel = "media/2026/Q4/recover_me.jpg";
+            mediaId = session.Repository.InsertMedia(new MediaItem
+            {
+                Sha256 = new string('b', 64),
+                RelativePath = mediaRel,
+                OriginalFileName = "recover_me.jpg",
+                MediaType = MediaKind.Image,
+                Extension = ".jpg",
+                FileSize = 12,
+                ImportedAtUtc = DateTime.UtcNow,
+                TrashedAtUtc = DateTime.UtcNow
+            });
+
+            purgingDir = Path.Combine(session.Paths.StagingDirectory, "purging");
+            Directory.CreateDirectory(purgingDir);
+
+            // File 1: DB row vẫn tồn tại -> phải khôi phục về media/2026/Q4/recover_me.jpg
+            File.WriteAllText(Path.Combine(purgingDir, $"{mediaId}_primary_{Guid.NewGuid():N}.jpg"), "primary-data");
+            // File 2: DB row không còn (ID 999999) -> phải xóa sạch file tạm
+            File.WriteAllText(Path.Combine(purgingDir, $"999999_primary_{Guid.NewGuid():N}.jpg"), "orphan-data");
+        }
+
+        using var recovered = VaultSession.Open(vaultDir);
+        string restoredFull = recovered.Paths.ToFullPath(mediaRel);
+        Assert.True(File.Exists(restoredFull));
+        Assert.Equal("primary-data", File.ReadAllText(restoredFull));
+        Assert.Empty(Directory.GetFiles(purgingDir));
+    }
+
+    [Fact]
+    public async Task AppUpdateService_RejectsMissingSha256_AndConsumesLastUpdateError()
+    {
+        string vaultDir = Path.Combine(_testRoot, "UpdaterGuardVault");
+        using var session = VaultSession.Open(vaultDir);
+
+        var unsignedUpdate = new LocalVault.Core.Updates.AppUpdateInfo(
+            CurrentVersion: new Version(1, 0, 0),
+            LatestVersion: new Version(2, 0, 0),
+            TagName: "v2.0.0",
+            ReleaseTitle: "v2.0.0",
+            ReleaseNotes: "notes",
+            ReleasePageUrl: "https://example.com",
+            DownloadAssetName: "LocalVault-update.zip",
+            DownloadUrl: "https://example.com/update.zip",
+            DownloadSizeBytes: 1024,
+            ExpectedSha256: null,
+            PublishedAtUtc: DateTimeOffset.UtcNow);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            session.UpdateService.DownloadAndStageUpdateAsync(unsignedUpdate));
+
+        string errLog = Path.Combine(session.Paths.LogsDirectory, "update_error.log");
+        File.WriteAllText(errLog, "[2026-12-25] Update failed: locked");
+        string? consumed = session.UpdateService.ConsumeLastUpdateError();
+        Assert.Contains("Update failed", consumed);
+        Assert.False(File.Exists(errLog));
+        Assert.Null(session.UpdateService.ConsumeLastUpdateError());
+    }
+
+    [Fact]
+    public async Task DuplicateManager_MultiIndexHashScan_FindsSimilarPairsInLargeLibrary()
+    {
+        string vaultDir = Path.Combine(_testRoot, "MultiIndexSimilarVault");
+        using var session = VaultSession.Open(vaultDir);
+
+        // Tạo 70 ảnh với dHash hoàn toàn khác nhau + 1 cặp có khoảng cách Hamming = 5 (<= 6, vượt ngưỡng kích hoạt Multi-Index Hashing >= 64 ảnh)
+        for (int i = 0; i < 70; i++)
+        {
+            ulong distinctHash = (ulong)(i + 1) * 0x9E3779B97F4A7C15UL;
+            session.Repository.InsertMedia(new MediaItem
+            {
+                Sha256 = $"a{i:D63}",
+                PerceptualHash = distinctHash.ToString("x16"),
+                RelativePath = $"media/2026/Q4/img_{i:D3}.jpg",
+                OriginalFileName = $"img_{i:D3}.jpg",
+                MediaType = MediaKind.Image,
+                Extension = ".jpg",
+                FileSize = 1000 + i,
+                Width = 800,
+                Height = 600,
+                ImportedAtUtc = DateTime.UtcNow
+            });
+        }
+
+        ulong baseHash = 0x123456789ABCDEF0UL;
+        ulong nearHash = baseHash ^ 0b101010101UL; // 5 bit khác nhau (Hamming distance = 5)
+        session.Repository.InsertMedia(new MediaItem
+        {
+            Sha256 = new string('c', 64),
+            PerceptualHash = baseHash.ToString("x16"),
+            RelativePath = "media/2026/Q4/pair_a.jpg",
+            OriginalFileName = "pair_a.jpg",
+            MediaType = MediaKind.Image,
+            Extension = ".jpg",
+            FileSize = 2000,
+            Width = 1000,
+            Height = 1000,
+            ImportedAtUtc = DateTime.UtcNow
+        });
+        session.Repository.InsertMedia(new MediaItem
+        {
+            Sha256 = new string('d', 64),
+            PerceptualHash = nearHash.ToString("x16"),
+            RelativePath = "media/2026/Q4/pair_b.jpg",
+            OriginalFileName = "pair_b.jpg",
+            MediaType = MediaKind.Image,
+            Extension = ".jpg",
+            FileSize = 1500,
+            Width = 800,
+            Height = 800,
+            ImportedAtUtc = DateTime.UtcNow
+        });
+
+        var scan1 = await session.DuplicateManager.ScanLibraryForSimilarPhotosAsync();
+        Assert.Equal(1, scan1.NewPairsFound);
+
+        // Chạy lại lần 2 -> không sinh thêm cặp trùng
+        var scan2 = await session.DuplicateManager.ScanLibraryForSimilarPhotosAsync();
+        Assert.Equal(0, scan2.NewPairsFound);
+    }
+
+    [Fact]
+    public void PhoneStore_PrunesExcessEventsOnReopen_WhilePreservingLifecycleMarkers()
+    {
+        string vaultDir = Path.Combine(_testRoot, "PhoneEventPruneVault");
+        string phoneId;
+        using (var session = VaultSession.Open(vaultDir))
+        {
+            var store = new LocalVault.Core.Sync.PhoneStore(session);
+            var token = store.Pair("TestPhone");
+            phoneId = store.Authenticate(token)!.Id;
+            store.Log(phoneId, "Đã quên thiết bị USB");
+
+            // Chèn 550 dòng trạng thái thường
+            session.ConnectionFactory.ExecuteWriteTransaction((conn, tx) =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT INTO phone_events VALUES($id, datetime('now','localtime'), $msg, 0);";
+                cmd.Parameters.AddWithValue("$id", phoneId);
+                var pMsg = cmd.Parameters.Add("$msg", Microsoft.Data.Sqlite.SqliteType.Text);
+                for (int i = 0; i < 550; i++)
+                {
+                    pMsg.Value = $"status #{i}";
+                    cmd.ExecuteNonQuery();
+                }
+            });
+        }
+
+        // Mở lại PhoneStore -> tự động thu gọn xuống tối đa 500 sự kiện thường + giữ nguyên mốc vòng đời!
+        using var reopened = VaultSession.Open(vaultDir);
+        var store2 = new LocalVault.Core.Sync.PhoneStore(reopened);
+        Assert.True(store2.WasUsbForgotten(phoneId));
+        var remaining = store2.Events(phoneId);
+        Assert.True(remaining.Length <= 505, $"Số sự kiện còn lại ({remaining.Length}) phải được thu gọn quanh ngưỡng 500.");
+    }
 }

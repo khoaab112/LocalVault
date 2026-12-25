@@ -10,6 +10,7 @@ import java.io.*;
 import java.security.*;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.*;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Progress is display-only. Only signed, pinned PC receipts can update the UI. */
@@ -25,19 +26,55 @@ final class UsbProgress {
             "com.android.externalstorage.documents".equals(tree.getAuthority()) &&
             DocumentsContract.isTreeUri(tree) && TREE.equals(DocumentsContract.getTreeDocumentId(tree));
     }
-    static synchronized void show(JSONObject progress,String state) {
+    static String remainingSummary(JSONObject config) {
+        if(config==null)return "";
+        JSONArray albums=config.optJSONArray("albums");
+        JSONObject stats=config.optJSONObject("remaining");
+        if(albums==null||stats==null)return "";
+        int sum=0;boolean estimate=false,any=false;
+        for(int i=0;i<albums.length();i++){
+            JSONObject a=albums.optJSONObject(i);
+            if(a==null||!a.optBoolean("selected"))continue;
+            JSONObject n=stats.optJSONObject(a.optString("id"));
+            if(n==null)return "";
+            if(n.optBoolean("mismatch"))return "Cần đối chiếu lại";
+            any=true;sum+=n.optInt("count");estimate|=n.optBoolean("estimated");
+        }
+        if(any && sum==0)return "Đã sao lưu toàn bộ";
+        return any?String.format(Locale.forLanguageTag("vi-VN"),"Còn "+(estimate?"≈ ":"")+"%,d tệp",sum):"";
+    }
+    static String idleStatus(SharedPreferences prefs) {
+        try{
+            JSONObject config=new JSONObject(prefs.getString("usbConfig","{}"));
+            if(config.optBoolean("paused")){
+                String rem=remainingSummary(config);
+                return rem.isEmpty()?"Đã tạm dừng sao lưu USB":"Đã tạm dừng sao lưu USB · "+rem;
+            }
+            String mode=config.optString("backupState");
+            if("Complete".equals(mode)||"Unchanged".equals(mode))return "Đã sao lưu hoàn thành";
+            if("Review".equals(mode))return "USB · Có thư mục cần đối chiếu";
+        }catch(Exception ignored){}
+        return "USB đã kết nối";
+    }
+    static synchronized void show(JSONObject progress,String state) { show(progress,state,null); }
+    static synchronized void show(JSONObject progress,String state,JSONObject config) {
         boolean active="running".equals(state);
         int done=Math.max(0,progress.optInt("done"));
         int count=Math.max(done,progress.optInt("count"));
+        int left=Math.max(0,count-done);
+        double speed=Math.max(0,progress.optDouble("speed",0));
         if(current==null || !recent()) started=System.currentTimeMillis();
         current=active ? new SyncService.Transfer(done,count,Math.max(0,progress.optLong("sent")),
-            count-done,(int)(100d*done/Math.max(1,count)),Math.max(0,progress.optDouble("speed",0)),albumId,started) : null;
+            left,(int)(100d*done/Math.max(1,count)),speed,albumId,started) : null;
+        String rem=remainingSummary(config);
         message=switch(state){
-            case "running" -> count==0?"USB · Đang đối chiếu":"Đang sao lưu USB · "+done+" / "+count+" tệp";
-            case "paused" -> "Đã tạm dừng sao lưu USB";
+            case "running" -> count==0?"USB · Đang đối chiếu":
+                String.format(Locale.forLanguageTag("vi-VN"),"Đang sao lưu USB · Còn %,d tệp (%,d/%,d)",left,done,count)
+                +(speed>0?String.format(Locale.getDefault()," · %.1f MB/s",speed/1048576d):"");
+            case "paused" -> rem.isEmpty()?"Đã tạm dừng sao lưu USB":"Đã tạm dừng sao lưu USB · "+rem;
             case "complete" -> "Đã hoàn tất USB · "+done+" tệp đã xử lý";
             case "check" -> "USB · Có thư mục cần đối chiếu";
-            default -> "USB · Đã dừng";
+            default -> rem.isEmpty()?"USB · Đã dừng":"USB · Đã dừng · "+rem;
         };
         seen=SystemClock.elapsedRealtime();
     }
@@ -124,7 +161,15 @@ final class UsbProgress {
                 update.apply();
                 }
             }
-            if(!"config".equals(latest.getString("state")))show(latest.getJSONObject("progress"),latest.getString("state"));
+            String state=latest.getString("state");
+            if(!"config".equals(state))show(latest.getJSONObject("progress"),state,config);
+            else if(latest.optBoolean("paused"))show(new JSONObject(),"paused",config);
+            else if(current!=null && !"Running".equals(latest.optString("backupState"))){
+                String mode=latest.optString("backupState");
+                if("Complete".equals(mode)||"Unchanged".equals(mode))show(latest.getJSONObject("progress"),"complete",config);
+                else if("Review".equals(mode))show(new JSONObject(),"check",config);
+                else show(new JSONObject(),"stopped",config);
+            }
             prefs.edit().putLong("usbLast",last).apply();
         }
         // Only receipts signed by the approved PC for this installation and exact filename.

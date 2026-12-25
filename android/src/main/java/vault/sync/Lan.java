@@ -44,13 +44,30 @@ final class Lan {
         factory=tls.getSocketFactory();
     }
 
+    private boolean tryConnect(String ip,int connectTimeoutMs) {
+        if(ip==null||!ip.matches("[0-9.]{7,15}"))return false;
+        try{
+            InetAddress a=InetAddress.getByName(ip);
+            if(!a.isSiteLocalAddress()&&!a.isLinkLocalAddress())return false;
+            try(SSLSocket test=(SSLSocket)factory.createSocket()){
+                test.connect(new InetSocketAddress(a,PORT),connectTimeoutMs);
+                test.setSoTimeout(2500);
+                test.startHandshake();
+                address=ip;
+                prefs.edit().putString("ip",ip).apply();
+                return true;
+            }
+        }catch(IOException ignored){return false;}
+    }
+
     void find(JSONArray hints) throws Exception {
+        String cached=hints==null?prefs.getString("ip",""):"";
+        if(tryConnect(cached,500))return;
         LinkedHashSet<String> ips=new LinkedHashSet<>();
         if(hints!=null)for(int i=0;i<hints.length();i++)ips.add(hints.getString(i));
-        else ips.add(prefs.getString("ip",""));
         try(DatagramSocket socket=new DatagramSocket()){
             socket.setBroadcast(true);
-            socket.setSoTimeout(900);
+            socket.setSoTimeout(500);
             byte[] query=("LV2 "+pin).getBytes(StandardCharsets.US_ASCII);
             socket.send(new DatagramPacket(query,query.length,InetAddress.getByName("255.255.255.255"),PORT));
             DatagramPacket reply=new DatagramPacket(new byte[128],128);
@@ -58,17 +75,8 @@ final class Lan {
             if(Arrays.equals(query,Arrays.copyOf(reply.getData(),reply.getLength())))ips.add(reply.getAddress().getHostAddress());
         }catch(IOException ignored){}
         for(String ip:ips){
-            if(!ip.matches("[0-9.]{7,15}"))continue;
-            InetAddress a=InetAddress.getByName(ip);
-            if(!a.isSiteLocalAddress()&&!a.isLinkLocalAddress())continue;
-            try(SSLSocket test=(SSLSocket)factory.createSocket()){
-                test.connect(new InetSocketAddress(a,PORT),1200);
-                test.setSoTimeout(3000);
-                test.startHandshake();
-                address=ip;
-                prefs.edit().putString("ip",ip).apply();
-                return;
-            }catch(IOException ignored){}
+            if(ip.equals(cached))continue;
+            if(tryConnect(ip,1000))return;
         }
         throw new IOException("Đang tìm PC");
     }
@@ -97,6 +105,7 @@ final class Lan {
             c.setRequestProperty("X-Offset",Long.toString(offset));
         }
         c.setFixedLengthStreamingMode(n);
+        boolean ok=false;
         try{
             try(OutputStream out=c.getOutputStream()){out.write(bytes,0,n);}
             int code=c.getResponseCode();
@@ -113,8 +122,9 @@ final class Lan {
                 for(String line;(line=r.readLine())!=null;)s.append(line);
                 JSONObject result=new JSONObject(s.toString());
                 if(!path.equals("pair")&&!path.equals("previews"))SyncService.contact=android.os.SystemClock.elapsedRealtime();
+                ok=true;
                 return result;
             }
-        }finally{c.disconnect();}
+        }finally{if(!ok)c.disconnect();}
     }
 }

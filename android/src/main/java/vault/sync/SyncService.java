@@ -81,23 +81,49 @@ public class SyncService extends Service {
     void refreshUsb(){
         try{
             channel.tick();
-            if(UsbChannel.session.isEmpty())return;
+            if(UsbChannel.session.isEmpty()){
+                if(UsbProgress.current!=null || notified!=0){
+                    UsbProgress.current=null;
+                    UsbProgress.seen=0;
+                    notified=0;
+                    getSystemService(NotificationManager.class).cancel(2);
+                    if(foreground && transfer==null){count=0;done=0;progress(UsbChannel.status);}
+                }
+                return;
+            }
             UsbProgress.read(this,prefs,identity.installation());
             channel.acknowledge();
             if(UsbProgress.recent() && UsbProgress.seen!=notified){
                 notified=UsbProgress.seen;
                 var t=UsbProgress.current;
-                Notification notice=new Notification.Builder(this,"sync").setSmallIcon(android.R.drawable.stat_sys_upload)
-                    .setContentTitle("LocalVault Sync · USB").setContentText(UsbProgress.message)
-                    .setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE))
-                    .setOnlyAlertOnce(true).setTimeoutAfter(16000)
-                    .setProgress(t==null?0:t.count(),t==null?0:t.done(),t!=null&&t.count()==0).build();
-                if(foreground && !prefs.contains("token")){
-                    count=t==null?0:t.count();
-                    done=t==null?0:t.done();
-                    progress(UsbProgress.message);
-                }else if(!foreground || !prefs.contains("token") || SystemClock.elapsedRealtime()-contact>12000)
-                    getSystemService(NotificationManager.class).notify(2,notice);
+                boolean usbRunning=t!=null;
+                String title=usbRunning?"LocalVault Sync · Đang sao lưu USB":
+                    UsbProgress.message.startsWith("Đã tạm dừng")?"LocalVault Sync · Đã tạm dừng":"LocalVault Sync · USB";
+                if(foreground){
+                    getSystemService(NotificationManager.class).cancel(2);
+                    count=usbRunning?t.count():0;
+                    done=usbRunning?t.done():0;
+                    notifyState(title,UsbProgress.message,count,done,usbRunning,usbRunning&&count==0);
+                }else{
+                    Notification.Builder nb=new Notification.Builder(this,"sync").setSmallIcon(android.R.drawable.stat_sys_upload)
+                        .setContentTitle(title).setContentText(UsbProgress.message)
+                        .setVisibility(Notification.VISIBILITY_PUBLIC)
+                        .setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE))
+                        .setOnlyAlertOnce(true).setTimeoutAfter(16000);
+                    if(usbRunning)nb.setProgress(t.count(),t.done(),t.count()==0);
+                    getSystemService(NotificationManager.class).notify(2,nb.build());
+                }
+            }else if(!UsbProgress.recent() && UsbProgress.current!=null){
+                UsbProgress.current=null;
+                notified=0;
+                String idle=UsbProgress.idleStatus(prefs);
+                if(foreground && transfer==null){
+                    count=0;done=0;
+                    String title=idle.startsWith("Đã tạm dừng")?"LocalVault Sync · Đã tạm dừng":"LocalVault Sync";
+                    notifyState(title,idle,0,0,false,false);
+                }else if(!foreground){
+                    getSystemService(NotificationManager.class).cancel(2);
+                }
             }
         }catch(Exception failure){
             UsbChannel.status="Chưa thể truy cập tệp";
@@ -129,7 +155,7 @@ public class SyncService extends Service {
         prefs=getSharedPreferences("vault",MODE_PRIVATE);
         identity=new DeviceIdentity(this);
         channel=new UsbChannel(this,prefs,identity);
-        receipts.scheduleWithFixedDelay(this::refreshUsb,1,2,TimeUnit.SECONDS);
+        receipts.scheduleWithFixedDelay(this::refreshUsb,300,1000,TimeUnit.MILLISECONDS);
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel("sync","Sao lưu",NotificationManager.IMPORTANCE_LOW));
         wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalVault:Sync");
@@ -161,13 +187,17 @@ public class SyncService extends Service {
         if(foreground)stopForeground(STOP_FOREGROUND_REMOVE);
         foreground=false;
     }
-    Notification notification(String text){
-        Notification.Builder builder=new Notification.Builder(this,"sync").setContentTitle("LocalVault Sync")
+    Notification notification(String title,String text,int max,int current,boolean showProgress,boolean indeterminate){
+        Notification.Builder builder=new Notification.Builder(this,"sync").setContentTitle(title)
             .setSmallIcon(android.R.drawable.stat_sys_upload).setContentText(text).setOngoing(true).setOnlyAlertOnce(true)
-            .setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE))
-            .setProgress(count,done,false);
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE));
+        if(showProgress)builder.setProgress(max,current,indeterminate);
         if(Build.VERSION.SDK_INT>=31)builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         return builder.build();
+    }
+    Notification notification(String text){
+        return notification("LocalVault Sync",text,0,0,false,false);
     }
     synchronized void promote(String text){
         if(foreground||worker.isShutdown())return;
@@ -179,9 +209,12 @@ public class SyncService extends Service {
             android.util.Log.w("LocalVault","Không thể chạy nền",e);
         }
     }
-    synchronized void progress(String text){
+    synchronized void notifyState(String title,String text,int max,int current,boolean showProgress,boolean indeterminate){
         status=text;
-        if(foreground)getSystemService(NotificationManager.class).notify(1,notification(text));
+        if(foreground)getSystemService(NotificationManager.class).notify(1,notification(title,text,max,current,showProgress,indeterminate));
+    }
+    synchronized void progress(String text){
+        notifyState("LocalVault Sync",text,0,0,false,false);
     }
     static final Object eventLock=new Object();
     void event(String title,String type,int files,long bytes,int failures){
@@ -203,6 +236,9 @@ public class SyncService extends Service {
         return queued||prefs.contains("usbTree")||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
     }
     private boolean localPreview;
+    void refreshCovers(Map<String,List<Item>> source){
+        if(allowed(this))covers.refresh(getContentResolver(),source,null);
+    }
     void loop(){
         while(!worker.isShutdown() && (visible || foreground && keepRunning())){
             try{
@@ -220,19 +256,19 @@ public class SyncService extends Service {
                     covers.cancel();
                     pair(invite);
                 }
+                if(!localPreview && allowed(this) && (prefs.contains("config") || prefs.contains("usbConfig"))){
+                    localPreview=true;
+                    try{
+                        catalog();
+                        covers.refresh(getContentResolver(),folders,null);
+                    }catch(Exception ignored){ folders.clear(); localPreview=false; }
+                }
                 if(!prefs.contains("token")){
                     if(visible || foreground && keepRunning()){
                         Thread.sleep(2000);
                         continue;
                     }
                     break;
-                }
-                if(!localPreview && allowed(this) && prefs.contains("config")){
-                    localPreview=true;
-                    try{
-                        catalog();
-                        covers.refresh(getContentResolver(),folders,null);
-                    }catch(Exception ignored){ folders.clear(); }
                 }
                 if(lan==null){
                     if(!status.startsWith("Kiểm tra"))status="Đang tìm PC";
@@ -258,13 +294,25 @@ public class SyncService extends Service {
                 status=msg;contact=0;lan=null;
             }finally{
                 transfer=null;
+                count=0;done=0;
                 if(wake.isHeld())wake.release();
                 synchronized(this){
                     if(!keepRunning())backgroundOff();
-                    else if(!UsbProgress.recent()) progress(status);
+                    else if(!UsbProgress.recent()){
+                        if(config!=null && config.optBoolean("paused")){
+                            String rem=UsbProgress.remainingSummary(config);
+                            String pauseMsg=rem.isEmpty()?"Đã tạm dừng":"Đã tạm dừng · "+rem;
+                            notifyState("LocalVault Sync · Đã tạm dừng",pauseMsg,0,0,false,false);
+                        }else if(status.startsWith("Đang sao lưu")){
+                            progress("Chờ kết nối");
+                        }else{
+                            progress(status);
+                        }
+                    }
                 }
             }
-            try{Thread.sleep(2500);}catch(InterruptedException e){break;}
+            long pauseMs=(queued||dirty||hasEdits())?200:(visible&&lan==null?1200:2500);
+            try{Thread.sleep(pauseMs);}catch(InterruptedException e){break;}
         }
         new Handler(Looper.getMainLooper()).post(()->{
             running=false;
@@ -325,16 +373,28 @@ public class SyncService extends Service {
         }
         if (config.optBoolean("usbActive")) {
             JSONObject usb=config.optJSONObject("usbProgress");
-            UsbProgress.show(usb==null?new JSONObject():usb,config.optBoolean("paused")?"paused":"running");
+            UsbProgress.show(usb==null?new JSONObject():usb,config.optBoolean("paused")?"paused":"running",config);
             var liveUsb=UsbProgress.current;
-            count=liveUsb==null?0:liveUsb.count();
-            done=liveUsb==null?0:liveUsb.done();
+            boolean usbRunning=liveUsb!=null;
+            count=usbRunning?liveUsb.count():0;
+            done=usbRunning?liveUsb.done():0;
+            String title=usbRunning?"LocalVault Sync · Đang sao lưu USB":"LocalVault Sync · Đã tạm dừng";
             if(visible)promote(UsbProgress.message);
-            progress(UsbProgress.message);
+            notifyState(title,UsbProgress.message,count,done,usbRunning,usbRunning&&count==0);
             dirty=true;
             return;
         }
         if(config.optBoolean("usbPreferred")){
+            if(UsbProgress.current!=null){UsbProgress.current=null;count=0;done=0;}
+            if(config.optBoolean("paused")){
+                String rem=UsbProgress.remainingSummary(config);
+                String msg=rem.isEmpty()?"Đã tạm dừng sao lưu USB":"Đã tạm dừng sao lưu USB · "+rem;
+                notifyState("LocalVault Sync · Đã tạm dừng",msg,0,0,false,false);
+            }else if(!UsbProgress.recent()){
+                String mode=config.optString("backupState");
+                if("Complete".equals(mode)||"Unchanged".equals(mode))progress("Đã sao lưu hoàn thành");
+                else progress("USB đã kết nối");
+            }
             dirty=true;
             return;
         }
@@ -359,7 +419,16 @@ public class SyncService extends Service {
         configure(new JSONObject().put("albums",catalog));
         revision=config.getInt("revision");
         covers.refresh(getContentResolver(),folders,lan);
-        if(paused||config.optBoolean("paused")){if(!prefs.getBoolean("wasPaused",false))event("Tạm dừng sao lưu","pause",0,0,0);prefs.edit().putBoolean("wasPaused",true).apply();report("Đã tạm dừng",false);lastScan=SystemClock.elapsedRealtime();return;}
+        if(paused||config.optBoolean("paused")){
+            if(!prefs.getBoolean("wasPaused",false))event("Tạm dừng sao lưu","pause",0,0,0);
+            prefs.edit().putBoolean("wasPaused",true).apply();
+            String rem=UsbProgress.remainingSummary(config);
+            String pauseMsg=rem.isEmpty()?"Đã tạm dừng":"Đã tạm dừng · "+rem;
+            notifyState("LocalVault Sync · Đã tạm dừng",pauseMsg,0,0,false,false);
+            configure(new JSONObject().put("status","Đã tạm dừng").put("error",false));
+            lastScan=SystemClock.elapsedRealtime();
+            return;
+        }
         prefs.edit().putBoolean("wasPaused",false).apply();
         if(needsCharge){report("Chờ cắm sạc",false);lastScan=SystemClock.elapsedRealtime();return;}
         List<Item> selected=new ArrayList<>();
@@ -402,7 +471,6 @@ public class SyncService extends Service {
         hashMs=beginMs=chunkMs=chunks=0;
         if(!pending.isEmpty()&&(visible||foreground)){
             if(visible)promote("Đang sao lưu");
-            progress("Đang sao lưu");
         }
         if(!pending.isEmpty())reportTransfer();
         for(Item item:pending){
@@ -486,10 +554,14 @@ public class SyncService extends Service {
         perf("progress");
         lastReport=SystemClock.elapsedRealtime();
         double speed=sent*1000d/Math.max(1,lastReport-started);
-        transfer=new Transfer(done,count,sent,count-done,(int)(100d*done/Math.max(1,count)),speed,currentAlbum,System.currentTimeMillis()-lastReport+started);
-        String text=String.format(Locale.getDefault(),"Đang sao lưu %d/%d · %.1f MB",done,count,sent/1048576d);
+        int left=Math.max(0,count-done);
+        transfer=new Transfer(done,count,sent,left,(int)(100d*done/Math.max(1,count)),speed,currentAlbum,System.currentTimeMillis()-lastReport+started);
+        String text=String.format(Locale.forLanguageTag("vi-VN"),"Đang sao lưu · Còn %,d tệp (%,d/%,d) · %.1f MB",left,done,count,sent/1048576d);
         if(speed>0)text+=String.format(Locale.getDefault()," · %.1f MB/s · ~%d s",speed/1048576,(long)(Math.max(0,total-sent)/speed));
-        progress(text);
+        String notifText=String.format(Locale.forLanguageTag("vi-VN"),"Còn %,d tệp (%,d/%,d)",left,done,count);
+        if(speed>0)notifText+=String.format(Locale.getDefault()," · %.1f MB/s",speed/1048576);
+        notifyState("LocalVault Sync · Đang sao lưu",notifText,count,done,true,count==0);
+        status=text;
         configure(new JSONObject().put("status",text).put("progress",new JSONObject()
             .put("done",done).put("count",count).put("sent",sent).put("total",total).put("speed",speed)));
     }

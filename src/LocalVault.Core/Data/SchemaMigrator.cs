@@ -4,85 +4,103 @@ namespace LocalVault.Core.Data;
 
 public static class SchemaMigrator
 {
-    public const int LatestSchemaVersion = 11;
+    public const int LatestSchemaVersion = 12;
 
-    public static void EnsureSchema(SqliteConnectionFactory factory)
+    public static void EnsureSchema(SqliteConnectionFactory factory, string? backupsDirectory = null)
     {
-        using var conn = factory.OpenConnection();
-
-        using (var init = conn.CreateCommand())
+        int currentVersion = factory.ExecuteWrite(conn =>
         {
-            init.CommandText = """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version INTEGER PRIMARY KEY,
-                    applied_at_utc TEXT NOT NULL
-                );
-                """;
-            init.ExecuteNonQuery();
+            using (var init = conn.CreateCommand())
+            {
+                init.CommandText = """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version INTEGER PRIMARY KEY,
+                        applied_at_utc TEXT NOT NULL
+                    );
+                    """;
+                init.ExecuteNonQuery();
+            }
+
+            return GetCurrentVersion(conn);
+        });
+
+        if (currentVersion >= LatestSchemaVersion)
+            return;
+
+        // Bảo vệ dữ liệu thực tế: tự động tạo snapshot nguyên tử trước khi nâng cấp DB cũ lên schema mới.
+        if (currentVersion > 0 && !string.IsNullOrWhiteSpace(backupsDirectory))
+        {
+            var repo = new VaultRepository(factory);
+            repo.BackupBeforeUpgrade(backupsDirectory);
         }
 
-        int currentVersion = GetCurrentVersion(conn);
         if (currentVersion < 1)
         {
-            ApplyV1(conn);
+            factory.ExecuteWriteTransaction(ApplyV1);
         }
 
         if (currentVersion < 2)
         {
-            ApplyV2(conn);
+            factory.ExecuteWriteTransaction(ApplyV2);
         }
 
         if (currentVersion < 3)
         {
-            ApplyV3(conn);
+            factory.ExecuteWriteTransaction(ApplyV3);
         }
 
         if (currentVersion < 4)
         {
-            ApplyV4(conn);
+            factory.ExecuteWriteTransaction(ApplyV4);
         }
 
         if (currentVersion < 5)
         {
-            ApplyV5(conn);
+            factory.ExecuteWriteTransaction(ApplyV5);
         }
 
         if (currentVersion < 6)
         {
-            ApplyV6(conn);
+            factory.ExecuteWriteTransaction(ApplyV6);
         }
 
         if (currentVersion < 7)
         {
-            ApplyV7(conn);
+            factory.ExecuteWriteTransaction(ApplyV7);
         }
 
         if (currentVersion < 8)
         {
-            ApplyV8(conn);
+            factory.ExecuteWriteTransaction(ApplyV8);
         }
 
         if (currentVersion < 9)
         {
-            ApplyV9(conn);
+            factory.ExecuteWriteTransaction(ApplyV9);
         }
 
         if (currentVersion < 10)
         {
-            ApplyV10(conn);
+            factory.ExecuteWriteTransaction(ApplyV10);
         }
 
         if (currentVersion < 11)
         {
-            using var tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                ALTER TABLE media_items ADD COLUMN screenshot_dismissed INTEGER NOT NULL DEFAULT 0;
-                INSERT INTO schema_migrations(version, applied_at_utc) VALUES (11, datetime('now'));
-                """;
-            cmd.ExecuteNonQuery();
-            tx.Commit();
+            factory.ExecuteWriteTransaction((conn, tx) =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    ALTER TABLE media_items ADD COLUMN screenshot_dismissed INTEGER NOT NULL DEFAULT 0;
+                    INSERT INTO schema_migrations(version, applied_at_utc) VALUES (11, datetime('now'));
+                    """;
+                cmd.ExecuteNonQuery();
+            });
+        }
+
+        if (currentVersion < 12)
+        {
+            factory.ExecuteWriteTransaction(ApplyV12);
         }
     }
 
@@ -94,9 +112,8 @@ public static class SchemaMigrator
         return result is null || result == DBNull.Value ? 0 : Convert.ToInt32(result);
     }
 
-    private static void ApplyV1(SqliteConnection conn)
+    private static void ApplyV1(SqliteConnection conn, SqliteTransaction tx)
     {
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -234,12 +251,10 @@ public static class SchemaMigrator
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (1, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
-        tx.Commit();
     }
 
-    private static void ApplyV2(SqliteConnection conn)
+    private static void ApplyV2(SqliteConnection conn, SqliteTransaction tx)
     {
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -249,12 +264,10 @@ public static class SchemaMigrator
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (2, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
-        tx.Commit();
     }
 
-    private static void ApplyV3(SqliteConnection conn)
+    private static void ApplyV3(SqliteConnection conn, SqliteTransaction tx)
     {
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -263,12 +276,10 @@ public static class SchemaMigrator
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (3, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
-        tx.Commit();
     }
 
-    private static void ApplyV4(SqliteConnection conn)
+    private static void ApplyV4(SqliteConnection conn, SqliteTransaction tx)
     {
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -325,12 +336,10 @@ public static class SchemaMigrator
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (4, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
-        tx.Commit();
     }
 
-    private static void ApplyV5(SqliteConnection conn)
+    private static void ApplyV5(SqliteConnection conn, SqliteTransaction tx)
     {
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -352,14 +361,14 @@ public static class SchemaMigrator
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (5, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
-        tx.Commit();
     }
 
-    private static void ApplyV6(SqliteConnection conn)
+    private static void ApplyV6(SqliteConnection conn, SqliteTransaction tx)
     {
         bool hasIsLocked = false;
         using (var check = conn.CreateCommand())
         {
+            check.Transaction = tx;
             check.CommandText = "PRAGMA table_info(albums);";
             using var r = check.ExecuteReader();
             while (r.Read())
@@ -372,7 +381,6 @@ public static class SchemaMigrator
             }
         }
 
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = hasIsLocked
@@ -383,14 +391,14 @@ public static class SchemaMigrator
               INSERT INTO schema_migrations(version, applied_at_utc) VALUES (6, datetime('now'));
               """;
         cmd.ExecuteNonQuery();
-        tx.Commit();
     }
 
-    private static void ApplyV7(SqliteConnection conn)
+    private static void ApplyV7(SqliteConnection conn, SqliteTransaction tx)
     {
         bool hasPartialHash = false;
         using (var check = conn.CreateCommand())
         {
+            check.Transaction = tx;
             check.CommandText = "PRAGMA table_info(media_items);";
             using var r = check.ExecuteReader();
             while (r.Read())
@@ -403,7 +411,6 @@ public static class SchemaMigrator
             }
         }
 
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = hasPartialHash
@@ -421,12 +428,10 @@ public static class SchemaMigrator
               INSERT INTO schema_migrations(version, applied_at_utc) VALUES (7, datetime('now'));
               """;
         cmd.ExecuteNonQuery();
-        tx.Commit();
     }
 
-    private static void ApplyV8(SqliteConnection conn)
+    private static void ApplyV8(SqliteConnection conn, SqliteTransaction tx)
     {
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -443,15 +448,15 @@ public static class SchemaMigrator
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (8, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
-        tx.Commit();
     }
 
-    private static void ApplyV9(SqliteConnection conn)
+    private static void ApplyV9(SqliteConnection conn, SqliteTransaction tx)
     {
         bool hasLiveSha = false;
         bool hasLiveSize = false;
         using (var check = conn.CreateCommand())
         {
+            check.Transaction = tx;
             check.CommandText = "PRAGMA table_info(media_items);";
             using var r = check.ExecuteReader();
             while (r.Read())
@@ -464,7 +469,6 @@ public static class SchemaMigrator
             }
         }
 
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         var sb = new System.Text.StringBuilder();
@@ -475,12 +479,10 @@ public static class SchemaMigrator
         sb.AppendLine("INSERT INTO schema_migrations(version, applied_at_utc) VALUES (9, datetime('now'));");
         cmd.CommandText = sb.ToString();
         cmd.ExecuteNonQuery();
-        tx.Commit();
     }
 
-    private static void ApplyV10(SqliteConnection conn)
+    private static void ApplyV10(SqliteConnection conn, SqliteTransaction tx)
     {
-        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -499,6 +501,21 @@ public static class SchemaMigrator
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (10, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
-        tx.Commit();
+    }
+
+    private static void ApplyV12(SqliteConnection conn, SqliteTransaction tx)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            CREATE INDEX IF NOT EXISTS idx_dup_existing_source
+                ON duplicate_candidates(existing_media_id, incoming_source_display);
+            CREATE INDEX IF NOT EXISTS idx_dup_incoming_source
+                ON duplicate_candidates(incoming_source_display);
+            CREATE INDEX IF NOT EXISTS idx_import_items_job_state
+                ON import_items(job_id, state);
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (12, datetime('now'));
+            """;
+        cmd.ExecuteNonQuery();
     }
 }

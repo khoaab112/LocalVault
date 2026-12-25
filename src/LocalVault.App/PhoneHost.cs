@@ -96,6 +96,7 @@ internal sealed partial class PhoneHost : IDisposable
     WebApplication? app;
     X509Certificate2? cert;
     byte[]? identity;
+    long lastIdentityCheckTick;
     Task? workers;
     public PhoneStore Store { get; }
     public record Transfer(int Done, int Count, long Sent, long Total, double Speed);
@@ -158,9 +159,12 @@ internal sealed partial class PhoneHost : IDisposable
                 var bytes = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
                 return X509CertificateLoader.LoadPkcs12(bytes, null, X509KeyStorageFlags.DefaultKeySet);
             }
-            catch (CryptographicException)
+            catch (CryptographicException ex)
             {
-                File.Move(path, path + "." + Guid.NewGuid());
+                // Bảo vệ dữ liệu thật trên ổ di động: KHÔNG tự động xóa phone.key hay gọi Store.InvalidateLanTokens()
+                // khi mở kho trên máy tính / tài khoản Windows khác, tránh làm mất ghép nối Wi-Fi trên máy PC gốc.
+                Error = "Chứng chỉ Wi-Fi (phone.key) được tạo trên máy tính/tài khoản Windows khác. Đã tạm tắt đồng bộ Wi-Fi để giữ nguyên ghép nối trên máy gốc.";
+                throw new CryptographicException(Error, ex);
             }
         }
         Store.InvalidateLanTokens();
@@ -169,6 +173,19 @@ internal sealed partial class PhoneHost : IDisposable
         using var result = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
         File.WriteAllBytes(path, ProtectedData.Protect(result.Export(X509ContentType.Pfx), null, DataProtectionScope.CurrentUser));
         return X509CertificateLoader.LoadPkcs12(result.Export(X509ContentType.Pfx), null);
+    }
+
+    private void VerifyVaultIdentityOnDisk()
+    {
+        long now = Environment.TickCount64;
+        if (now - Volatile.Read(ref lastIdentityCheckTick) < 2000)
+            return;
+
+        if (!File.Exists(vault.Paths.DatabasePath) ||
+            !File.ReadAllBytes(Path.Combine(vault.Paths.DataDirectory, "phone.key")).AsSpan().SequenceEqual(identity))
+            throw new IOException("Ổ lưu trữ không khả dụng hoặc đã đổi kho");
+
+        Volatile.Write(ref lastIdentityCheckTick, now);
     }
 
     public async Task Start()
@@ -291,9 +308,7 @@ internal sealed partial class PhoneHost : IDisposable
         string? id = null;
         try
         {
-            if (!File.Exists(vault.Paths.DatabasePath) ||
-                !File.ReadAllBytes(Path.Combine(vault.Paths.DataDirectory,"phone.key")).AsSpan().SequenceEqual(identity))
-                throw new IOException("Ổ lưu trữ không khả dụng hoặc đã đổi kho");
+            VerifyVaultIdentityOnDisk();
             if (req.Path == "/pair") { await (await Pair(req)).ExecuteAsync(context); return; }
             string key = req.Headers.Authorization.ToString();
             if (key.Length != 71 || !key.StartsWith("Bearer ")) throw new UnauthorizedAccessException();

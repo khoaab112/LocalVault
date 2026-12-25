@@ -55,9 +55,40 @@ public partial class MainWindow
     }
     BackupRow[] _backups = [];
 
+    void UpdateConnectedPhoneBadge(PhoneHost host)
+    {
+        var connectedIds = host.AttachedUsb
+            .Concat(host.Activity.Where(kv => DateTime.UtcNow - kv.Value.Seen < TimeSpan.FromSeconds(12)).Select(kv => kv.Key))
+            .Distinct()
+            .ToArray();
+        if (connectedIds.Length == 0)
+        {
+            BtnPhoneConnected.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var names = new List<string>();
+        foreach (var id in connectedIds)
+        {
+            try
+            {
+                var p = host.Store.Get(id);
+                if (!p.Revoked) names.Add(p.Name);
+            }
+            catch { }
+        }
+        if (names.Count == 0)
+        {
+            BtnPhoneConnected.Visibility = Visibility.Collapsed;
+            return;
+        }
+        TxtPhoneConnectedName.Text = names.Count == 1 ? names[0] : $"{names[0]} (+{names.Count - 1})";
+        BtnPhoneConnected.Visibility = Visibility.Visible;
+    }
+
     void RefreshPhoneQueue()
     {
         if (_phoneHost is not { } host) return;
+        UpdateConnectedPhoneBadge(host);
         if (_jobsChanged)
         {
             _jobsChanged = false;
@@ -120,7 +151,7 @@ public partial class MainWindow
     void WatchUsb(PhoneHost host)
     {
         var source = (System.Windows.Interop.HwndSource)PresentationSource.FromVisual(this);
-        var debounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+        var debounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
         bool closed = false, scanning = false;
         IntPtr OnMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l, ref bool handled)
         {
@@ -147,14 +178,18 @@ public partial class MainWindow
                     host.AndroidWithoutStorage=android;
                     host.CheckPresence(locators);
                     if (locators.Length>0) _=host.DiscoverUsb();
+                    UpdateConnectedPhoneBadge(host);
                     BtnPhone.Content=host.Ports.Values.Any(x=>x.Offer)?"Đồng bộ điện thoại · USB cần xác nhận":"Đồng bộ điện thoại";
                 }
             }
             catch (Exception ex) { host.CheckPresence([]); host.Error = "USB · " + ex.Message; }
             finally { scanning = false; }
         };
-        var control = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
-        control.Tick += async (_,_) => await host.CheckUsbConfig();
+        var control = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        control.Tick += async (_,_) => {
+            if (host.Ports.Values.Any(r => r.Link is { Connected: false })) await host.DiscoverUsb();
+            await host.CheckUsbConfig();
+        };
         control.Start();
         Closed += (_,_) => control.Stop();
         source.AddHook(OnMessage);
@@ -616,7 +651,7 @@ internal sealed class PhonesWindow : Window
         {
             var line=new DockPanel();
             var amber=Dark?Color.FromRgb(255,197,75):Color.FromRgb(149,86,0);
-            var action=Chip(Label("Hãy mở khóa thiết bị",14,true),SymbolRegular.ArrowSync16,amber);
+            var action=Chip(Label("Cấp quyền đọc file",14,true),SymbolRegular.ArrowSync16,amber);
             action.BorderThickness=new Thickness(1);
             action.BorderBrush=new SolidColorBrush(Color.FromArgb(128,amber.R,amber.G,amber.B));
             action.Padding=new Thickness(13,4,13,4);
@@ -910,6 +945,7 @@ internal sealed class PhonesWindow : Window
             var link=host.Ports.Values.FirstOrDefault(row=>row.Id==p.Id);
             if(link!=null && !host.AttachedUsb.Contains(p.Id))return link.Text;
             var mode=Mode(p);
+            bool calculating=Calculating(p);
             if(mode is BackupState.NoFolders or BackupState.Empty)return mode.Caption();
             if (host.UsbStatus.TryGetValue(p.Id,out var state)) return state;
             if (Wifi(p.Id) && host.ResumingLan(p.Id) && live.Progress == null && live.Status != "Đang đối chiếu" && live.Status?.StartsWith("Đang sao lưu") != true)
@@ -921,8 +957,17 @@ internal sealed class PhonesWindow : Window
                 host.AttachedUsb.Contains(p.Id) ? "Sẵn sàng" : "Chờ kết nối";
             return (host.PreferUsb(p.Id) ? "USB · " : "") + label;
         }
+        bool Calculating(Phone p)
+        {
+            if (p.Paused || host.ConfirmingPause(p) || Mode(p) != BackupState.Running) return false;
+            var live = host.Current(p.Id);
+            return live.Progress is null or { Done: 0, Sent: 0 };
+        }
         requestedCovers.RemoveWhere(id => !host.AttachedUsb.Contains(id));
-        string key = usbView + "|" + host.PreviewVersion + "|" + string.Join("|", devices.Select(d => $"{d.Phone.Id}:{d.Phone.Revision}:{d.Count}:{d.Last}:{d.Error}:{Wifi(d.Phone.Id)}:{Mode(d.Phone)}:{Status(d.Phone)}"));
+        string key = usbView + "|" + host.PreviewVersion + "|" + string.Join("|", devices.Select(d => {
+            var pr = host.Current(d.Phone.Id).Progress;
+            return $"{d.Phone.Id}:{d.Phone.Revision}:{d.Count}:{d.Last}:{d.Error}:{Wifi(d.Phone.Id)}:{Mode(d.Phone)}:{Status(d.Phone)}:{Calculating(d.Phone)}:{pr?.Done}:{pr?.Sent}";
+        }));
         key = $"{host.Store.FolderVersion}:{revokedTab}:{history.Length}:{history.FirstOrDefault()?.Id}:" + key;
         foreach(var log in logs.Values)if(log.IsVisible)log.Reload();
         if (key == signature && list.Children.Count > 0) return;
@@ -947,6 +992,7 @@ internal sealed class PhonesWindow : Window
             bool bound=host.Store.IsUsbBound(p.Id);
             bool connected=host.Ports.Values.Any(row=>row.Id==p.Id && row.Link?.Connected==true);
             var mode=Mode(p);
+            bool calculating=Calculating(p);
             var header=new DockPanel {Margin=new Thickness(0,0,0,9)};
             var badges=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
             badges.Children.Add(TransportBadge("Wi-Fi",SymbolRegular.Globe24,Wifi(p.Id)));
@@ -960,26 +1006,69 @@ internal sealed class PhonesWindow : Window
             identityBlock.Children.Add(code);
             header.Children.Add(PhoneTitle(identityBlock));
             card.Children.Add(header);
-            card.Children.Add(Label(Status(p),17,true));
+            var statusText=Label(Status(p),17,true);
+            if(p.Paused && !host.ConfirmingPause(p))
+            {
+                var amber=new SolidColorBrush(dark?Color.FromRgb(245,158,11):Color.FromRgb(180,83,9));
+                statusText.Foreground=amber;
+                var statusRow=WithIcon(SymbolRegular.PauseCircle20,statusText);
+                ((SymbolIcon)statusRow.Children[0]).Foreground=amber;
+                ((SymbolIcon)statusRow.Children[0]).FontSize=18;
+                card.Children.Add(statusRow);
+            }
+            else card.Children.Add(statusText);
             if(online && !p.Paused && live.Progress is { } t)
             {
-                double percent=Math.Clamp(100d*t.Done/Math.Max(1,t.Count),0,100);
-                var progress=new WrapPanel { Margin=new Thickness(0,8,0,4) };
-                progress.Children.Add(Label($"Đang sao lưu {t.Done:N0} / {t.Count:N0} tệp",15,true));
-                progress.Children.Add(Chip(Label($"{percent:N1}%",12,true),SymbolRegular.ArrowSync16,blue));
-                card.Children.Add(progress);
-                card.Children.Add(new ProgressBar { Height=8,Value=percent,Maximum=100,
-                    Foreground=SyncStripe.Create() });
-                var stats=new WrapPanel { Margin=new Thickness(-8,6,0,4) };
-                stats.Children.Add(Chip(Label($"{t.Speed/1048576:N1} MB/s",13,true),SymbolRegular.Flash16,dark?Colors.Orange:Colors.DarkGoldenrod));
-                stats.Children.Add(Chip(Label($"{t.Sent/1048576d:N1} MB / {t.Total/1048576d:N1} MB",13,true),SymbolRegular.Save20,blue));
-                if(t.Speed>0 && !host.UsbRunning(p.Id))stats.Children.Add(Chip(Label($"Còn ~{Math.Ceiling(Math.Max(0d,(double)t.Total-t.Sent)/t.Speed):N0} s",13),SymbolRegular.Timer20,blue));
-                card.Children.Add(stats);
+                if(calculating)
+                {
+                    var progress=new WrapPanel { Margin=new Thickness(0,8,0,4) };
+                    progress.Children.Add(Label(t.Count>0 ? $"Đang đồng bộ · {t.Count:N0} tệp" : "Đang đồng bộ…",15,true));
+                    progress.Children.Add(Chip(Label("Đang tính toán…",12,true),SymbolRegular.ArrowSync16,blue));
+                    card.Children.Add(progress);
+                    card.Children.Add(new ProgressBar { Height=8,IsIndeterminate=true,
+                        Foreground=SyncStripe.Create() });
+                }
+                else
+                {
+                    double percent=Math.Clamp(100d*t.Done/Math.Max(1,t.Count),0,100);
+                    var progress=new WrapPanel { Margin=new Thickness(0,8,0,4) };
+                    progress.Children.Add(Label($"Đang sao lưu {t.Done:N0} / {t.Count:N0} tệp",15,true));
+                    progress.Children.Add(Chip(Label($"{percent:N1}%",12,true),SymbolRegular.ArrowSync16,blue));
+                    card.Children.Add(progress);
+                    card.Children.Add(new ProgressBar { Height=8,Value=percent,Maximum=100,
+                        Foreground=SyncStripe.Create() });
+                    var stats=new WrapPanel { Margin=new Thickness(-8,6,0,4) };
+                    stats.Children.Add(Chip(Label($"{t.Speed/1048576:N1} MB/s",13,true),SymbolRegular.Flash16,dark?Colors.Orange:Colors.DarkGoldenrod));
+                    stats.Children.Add(Chip(Label($"{t.Sent/1048576d:N1} MB / {t.Total/1048576d:N1} MB",13,true),SymbolRegular.Save20,blue));
+                    if(t.Speed>0 && !host.UsbRunning(p.Id))stats.Children.Add(Chip(Label($"Còn ~{Math.Ceiling(Math.Max(0d,(double)t.Total-t.Sent)/t.Speed):N0} s",13),SymbolRegular.Timer20,blue));
+                    card.Children.Add(stats);
+                }
             }
             var last = string.IsNullOrWhiteSpace(d.Last) ? "Chưa sao lưu" : $"Lần lưu cuối: {d.Last[..Math.Min(16,d.Last.Length)]}";
-            var saved=Label($"{d.Count:N0} tệp     ·     {d.Bytes / 1048576d:N1} MB     ·     {last}",13);
-            saved.Foreground=Muted;
-            saved.Margin=new Thickness(0,2,0,10);
+            var saved = new WrapPanel { Margin = new Thickness(0, 6, 0, 10), VerticalAlignment = VerticalAlignment.Center };
+            void Meta(SymbolRegular glyph, string text)
+            {
+                var item = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                item.Children.Add(new SymbolIcon(glyph) { FontSize = 15, Foreground = Muted, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+                var t = Label(text, 13);
+                t.Foreground = Muted;
+                t.VerticalAlignment = VerticalAlignment.Center;
+                item.Children.Add(t);
+                saved.Children.Add(item);
+            }
+            void Dot()
+            {
+                var dot = Label("·", 13);
+                dot.Foreground = Muted;
+                dot.Margin = new Thickness(12, 0, 12, 0);
+                dot.VerticalAlignment = VerticalAlignment.Center;
+                saved.Children.Add(dot);
+            }
+            Meta(SymbolRegular.Document20, $"{d.Count:N0} tệp");
+            Dot();
+            Meta(SymbolRegular.HardDrive20, $"{d.Bytes / 1048576d:N1} MB");
+            Dot();
+            Meta(SymbolRegular.Clock20, last);
             card.Children.Add(saved);
             var buttons = new WrapPanel();
             card.Children.Add(buttons);
@@ -987,10 +1076,10 @@ internal sealed class PhonesWindow : Window
             void Edit(Func<Phone, Phone> change) => host.Store.Save(change(host.Store.Get(p.Id)));
             void Tool(string id, string caption, Action? click = null)
             {
-                if(id=="pause" && host.ConfirmingPause(p))
+                if(id=="pause" && (host.ConfirmingPause(p) || calculating))
                 {
                     var loading=new StackPanel {Margin=new Thickness(0,6,8,4),MinWidth=155,Height=36};
-                    var captionText=Label("Đang tạm dừng…",14,true);
+                    var captionText=Label(host.ConfirmingPause(p) ? "Đang tạm dừng…" : "Đang đồng bộ…",14,true);
                     captionText.TextAlignment=TextAlignment.Center;
                     loading.Children.Add(captionText);
                     loading.Children.Add(new ProgressBar {IsIndeterminate=true,Height=3,Foreground=Brushes.DeepSkyBlue});
@@ -1025,11 +1114,30 @@ internal sealed class PhonesWindow : Window
                 tool.FontSize=14;
                 tool.VerticalContentAlignment=VerticalAlignment.Center;
                 tool.Margin=new Thickness(0,6,8,4);
-                if(id=="pause"){
-                    tool.Background=new SolidColorBrush(p.Paused?Color.FromRgb(2,132,199):Color.FromRgb(245,158,11));
-                    tool.BorderThickness=new Thickness(0);tool.BorderBrush=tool.Background;tool.Foreground=Brushes.White;
-                    tool.MouseOverBackground=new SolidColorBrush(p.Paused?Color.FromRgb(3,105,161):Color.FromRgb(217,119,6));
-
+                var (bg,hover)=id switch {
+                    "pause" => p.Paused
+                        ? (Color.FromRgb(22,163,74), Color.FromRgb(21,128,61))
+                        : (Color.FromRgb(245,158,11), Color.FromRgb(217,119,6)),
+                    "scan" => (Color.FromRgb(37,99,235), Color.FromRgb(29,78,216)),
+                    "folders" => (Color.FromRgb(180,108,10), Color.FromRgb(146,84,8)),
+                    "history" => (Color.FromRgb(67,70,168), Color.FromRgb(55,58,145)),
+                    "unlink" => (Color.FromRgb(239,68,68), Color.FromRgb(220,38,38)),
+                    _ => (Color.FromRgb(185,28,28), Color.FromRgb(153,27,27))
+                };
+                tool.Background=new SolidColorBrush(bg);
+                tool.MouseOverBackground=new SolidColorBrush(hover);
+                tool.Foreground=Brushes.White;
+                tool.CornerRadius=new CornerRadius(10);
+                tool.Padding=new Thickness(14,0,14,0);
+                if(active==id)
+                {
+                    tool.BorderThickness=new Thickness(1.5);
+                    tool.BorderBrush=new SolidColorBrush(Color.FromArgb(200,255,255,255));
+                }
+                else
+                {
+                    tool.BorderThickness=new Thickness(0);
+                    tool.BorderBrush=tool.Background;
                 }
                 buttons.Children.Add(tool);
             }

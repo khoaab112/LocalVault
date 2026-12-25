@@ -534,6 +534,16 @@
                         </Grid>
 
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ui:Button x:Name="BtnPhoneConnected" Visibility="Collapsed" Click="OnPhoneClick"
+                                       Margin="0,0,8,0" Padding="12,7" CornerRadius="8">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ui:SymbolIcon Symbol="Phone20" FontSize="16" Foreground="#22C55E" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="TxtPhoneConnectedName" Text="" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <TextBlock Text=" · " FontSize="13.5" Opacity="0.5" VerticalAlignment="Center" />
+                                    <TextBlock Text="Đang kết nối" FontSize="13.5" Foreground="#22C55E" FontWeight="Medium" VerticalAlignment="Center" />
+                                    <Ellipse Width="7" Height="7" Fill="#22C55E" Margin="5,0,0,8" VerticalAlignment="Top" />
+                                </StackPanel>
+                            </ui:Button>
                             <ui:Button x:Name="BtnPhone" Content="Đồng bộ điện thoại"
                                        Icon="{ui:SymbolIcon Phone20}" Click="OnPhoneClick"
                                        Margin="0,0,8,0" Padding="13,7" CornerRadius="8" />
@@ -3308,9 +3318,16 @@
                                    TextTrimming="CharacterEllipsis" />
                         <TextBlock x:Name="StatusBreadcrumbChevron" DockPanel.Dock="Left" Text=" › "
                                    FontSize="13" Opacity="0.45" Margin="4,0" VerticalAlignment="Center" />
-                        <TextBlock x:Name="StatusCurrentFileText" Text=""
-                                   FontSize="12" Opacity="0.65" VerticalAlignment="Center"
+                        <TextBlock x:Name="StatusCurrentFileText" DockPanel.Dock="Left" Text=""
+                                   FontSize="12" Opacity="0.65" VerticalAlignment="Center" MaxWidth="260"
                                    TextTrimming="CharacterEllipsis" />
+                        <StackPanel x:Name="StatusBackingUpPanel" DockPanel.Dock="Left" Orientation="Horizontal"
+                                    Visibility="Collapsed" VerticalAlignment="Center">
+                            <Border Width="1" Height="14" Background="{DynamicResource ControlElevationBorderBrush}"
+                                    Margin="11,0" VerticalAlignment="Center" />
+                            <ui:ProgressRing Width="13" Height="13" IsIndeterminate="True" Margin="0,0,7,0" VerticalAlignment="Center" />
+                            <TextBlock x:Name="StatusBackingUpText" Text="Đang sao lưu..." FontSize="12" Opacity="0.78" VerticalAlignment="Center" />
+                        </StackPanel>
                     </DockPanel>
                 </Grid>
 

@@ -782,6 +782,15 @@ public partial class MainWindow : FluentWindow
             }, DispatcherPriority.Background);
         });
 
+        // Báo cáo nếu lần tự cập nhật trước gặp sự cố và đã tự động khôi phục về bản cũ
+        string? lastUpdateError = _session.UpdateService.ConsumeLastUpdateError();
+        if (!string.IsNullOrWhiteSpace(lastUpdateError))
+        {
+            StatusText.Text = Strings.T(
+                "Cảnh báo: Bản cập nhật trước gặp sự cố và đã tự động giữ nguyên phiên bản cũ. Xem chi tiết trong logs/.",
+                "Warning: The previous app update failed and rolled back safely. See logs/ for details.");
+        }
+
         // Báo cáo nếu có Crash Recovery vừa chạy lúc mở kho
         var rec = _session.StartupRecoveryReport;
         if (rec.DeletedTempPartFiles > 0 || rec.RecoveredOrphanedRecords > 0 || rec.InterruptedJobsMarked > 0)
@@ -7635,6 +7644,9 @@ public partial class MainWindow : FluentWindow
                 bool hasCurrentFile = !string.IsNullOrWhiteSpace(detail);
                 StatusBreadcrumbChevron.Visibility = hasCurrentFile ? Visibility.Visible : Visibility.Collapsed;
                 StatusCurrentFileText.Text = detail ?? string.Empty;
+                StatusBackingUpPanel.Visibility = usePhone && phone!.Busy ? Visibility.Visible : Visibility.Collapsed;
+                if (usePhone && phone!.Busy)
+                    StatusBackingUpText.Text = Strings.T("Đang sao lưu...", "Backing up...");
 
                 if (speed > 1024 && !paused)
                 {

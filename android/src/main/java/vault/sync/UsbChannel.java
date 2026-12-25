@@ -50,6 +50,7 @@ final class UsbChannel {
                 notices.cancel(3);
             }
             attached=connected;
+            if(connected && !service.receipts.isShutdown())service.receipts.execute(service::refreshUsb);
         }
     };
 
@@ -263,6 +264,7 @@ final class UsbChannel {
                 status="USB đã kết nối";
                 var folders=new LinkedHashMap<String,List<SyncService.Item>>();
                 albums=service.catalog(folders);
+                service.refreshCovers(folders);
                 for(int i=0;i<albums.length();i++){
                     var album=albums.getJSONObject(i);
                     var entries=new ArrayList<String>();

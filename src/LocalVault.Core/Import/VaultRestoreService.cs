@@ -127,14 +127,20 @@ public sealed class VaultRestoreService
     private readonly VaultPaths _paths;
     private readonly SqliteConnectionFactory _connectionFactory;
     private readonly VaultRepository _repo;
+    private readonly VaultConfig? _config;
 
     private string RestoreHistoryPath => Path.Combine(_paths.DataDirectory, "restore_history.txt");
 
-    public VaultRestoreService(VaultPaths paths, SqliteConnectionFactory connectionFactory, VaultRepository repo)
+    public VaultRestoreService(
+        VaultPaths paths,
+        SqliteConnectionFactory connectionFactory,
+        VaultRepository repo,
+        VaultConfig? config = null)
     {
         _paths = paths;
         _connectionFactory = connectionFactory;
         _repo = repo;
+        _config = config;
     }
 
     public Task<VaultRestorePlan> InspectZipFilesAsync(
@@ -387,13 +393,13 @@ public sealed class VaultRestoreService
                 var backupSemanticByMedia = ReadBackupSemanticEmbeddings(backupConn);
                 var backupRows = ReadBackupMediaRows(backupConn);
 
-                // Chuẩn bị map album (oldAlbumId -> newAlbumId), chặn xung đột Locked
+                // Chuẩn bị map album (oldAlbumId -> newAlbumId), chặn xung đột Locked, và map named people dưới khóa ghi BEGIN IMMEDIATE
                 var albumIdMap = new Dictionary<long, long>();
                 var blockedAlbumIds = new HashSet<long>();
                 var lockedConflictNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var personIdMap = new Dictionary<long, long>();
 
-                using (var liveConn = _connectionFactory.OpenConnection())
-                using (var tx = liveConn.BeginTransaction())
+                _connectionFactory.ExecuteWriteTransaction((liveConn, tx) =>
                 {
                     foreach (var alb in backupAlbums)
                     {
@@ -418,7 +424,6 @@ public sealed class VaultRestoreService
                     }
 
                     // Map named people (chỉ gộp nhóm đã đặt tên & không bị ẩn để không trộn nhầm người)
-                    var personIdMap = new Dictionary<long, long>();
                     foreach (var p in backupPeople)
                     {
                         if (liveSnapshot.NamedPeopleByName.TryGetValue(p.Name, out long existingPid))
@@ -432,132 +437,153 @@ public sealed class VaultRestoreService
                             personIdMap[p.Id] = newPid;
                         }
                     }
+                });
 
-                    foreach (var row in backupRows)
+                foreach (var row in backupRows)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string shaKey = row.Sha256;
+                    if (string.IsNullOrWhiteSpace(shaKey))
                     {
-                        ct.ThrowIfCancellationRequested();
-                        string shaKey = row.Sha256;
-                        if (string.IsNullOrWhiteSpace(shaKey))
+                        processedWork++;
+                        continue;
+                    }
+
+                    if (liveSnapshot.ExistingBySha.TryGetValue(shaKey, out var liveRow))
+                    {
+                        // Đã có trong kho -> kiểm tra chữa lành tệp vật lý ngoài khóa DB
+                        bool healedAny = false;
+                        if (TryHealFileFromZip(entryMap, row.RelativePath, liveRow.RelativePath, liveRow.Sha256, liveRow.FileSize, verifyExistingHashes, out long healedPrimaryBytes, ct))
                         {
-                            processedWork++;
-                            continue;
+                            healedAny = true;
+                            processedBytes += healedPrimaryBytes;
+                            result.BytesExtracted += healedPrimaryBytes;
+                            ApplyReadOnlyIfEnabled(_paths.ToFullPath(liveRow.RelativePath));
                         }
 
-                        if (liveSnapshot.ExistingBySha.TryGetValue(shaKey, out var liveRow))
+                        if (!string.IsNullOrWhiteSpace(liveRow.LiveVideoRelativePath)
+                            && !string.IsNullOrWhiteSpace(row.LiveVideoRelativePath)
+                            && TryHealFileFromZip(
+                                entryMap,
+                                row.LiveVideoRelativePath,
+                                liveRow.LiveVideoRelativePath,
+                                liveRow.LiveVideoSha256 ?? row.LiveVideoSha256,
+                                liveRow.LiveVideoFileSize ?? row.LiveVideoFileSize ?? 0,
+                                verifyExistingHashes,
+                                out long healedLiveBytes,
+                                ct))
                         {
-                            // Đã có trong kho -> kiểm tra chữa lành tệp vật lý nếu thiếu hoặc hỏng hash
-                            bool healedAny = false;
-                            if (TryHealFileFromZip(entryMap, row.RelativePath, liveRow.RelativePath, liveRow.Sha256, liveRow.FileSize, verifyExistingHashes, out long healedPrimaryBytes, ct))
-                            {
-                                healedAny = true;
-                                processedBytes += healedPrimaryBytes;
-                                result.BytesExtracted += healedPrimaryBytes;
-                            }
+                            healedAny = true;
+                            processedBytes += healedLiveBytes;
+                            result.BytesExtracted += healedLiveBytes;
+                            ApplyReadOnlyIfEnabled(_paths.ToFullPath(liveRow.LiveVideoRelativePath));
+                        }
 
-                            if (!string.IsNullOrWhiteSpace(liveRow.LiveVideoRelativePath)
-                                && !string.IsNullOrWhiteSpace(row.LiveVideoRelativePath)
-                                && TryHealFileFromZip(
-                                    entryMap,
-                                    row.LiveVideoRelativePath,
-                                    liveRow.LiveVideoRelativePath,
-                                    liveRow.LiveVideoSha256 ?? row.LiveVideoSha256,
-                                    liveRow.LiveVideoFileSize ?? row.LiveVideoFileSize ?? 0,
-                                    verifyExistingHashes,
-                                    out long healedLiveBytes,
-                                    ct))
+                        if (!string.IsNullOrWhiteSpace(liveRow.ThumbnailRelativePath)
+                            && !string.IsNullOrWhiteSpace(row.ThumbnailRelativePath))
+                        {
+                            string thumbTarget = _paths.ToFullPath(liveRow.ThumbnailRelativePath);
+                            if (!File.Exists(thumbTarget) && entryMap.TryGetValue(NormalizeZipKey(row.ThumbnailRelativePath), out var tEntry))
                             {
-                                healedAny = true;
-                                processedBytes += healedLiveBytes;
-                                result.BytesExtracted += healedLiveBytes;
+                                ExtractEntryAtomic(tEntry, thumbTarget);
                             }
+                        }
 
-                            if (!string.IsNullOrWhiteSpace(liveRow.ThumbnailRelativePath)
-                                && !string.IsNullOrWhiteSpace(row.ThumbnailRelativePath))
+                        if (healedAny)
+                            result.FilesHealed++;
+                        else
+                            result.SkippedAlreadyPresent++;
+
+                        bool shouldUpdateMeta = policy == RestoreConflictPolicy.PreferNewerBackup && HasMeaningfulMetadataDifference(liveRow, row);
+                        List<long>? mappedExistingAlbums = null;
+                        if (backupAlbumMedia.TryGetValue(row.Id, out var oldAlbIds))
+                        {
+                            foreach (long oldAlbId in oldAlbIds)
                             {
-                                string thumbTarget = _paths.ToFullPath(liveRow.ThumbnailRelativePath);
-                                if (!File.Exists(thumbTarget) && entryMap.TryGetValue(NormalizeZipKey(row.ThumbnailRelativePath), out var tEntry))
+                                if (!blockedAlbumIds.Contains(oldAlbId) && albumIdMap.TryGetValue(oldAlbId, out long targetAlbId))
                                 {
-                                    ExtractEntryAtomic(tEntry, thumbTarget);
+                                    mappedExistingAlbums ??= new List<long>();
+                                    mappedExistingAlbums.Add(targetAlbId);
                                 }
                             }
+                        }
 
-                            if (healedAny)
-                                result.FilesHealed++;
-                            else
-                                result.SkippedAlreadyPresent++;
-
-                            // Cập nhật metadata nếu người dùng chọn PreferNewerBackup (không chạm is_locked / trashed_at_utc!)
-                            if (policy == RestoreConflictPolicy.PreferNewerBackup && HasMeaningfulMetadataDifference(liveRow, row))
+                        if (shouldUpdateMeta || mappedExistingAlbums is { Count: > 0 })
+                        {
+                            _connectionFactory.ExecuteWriteTransaction((liveConn, tx) =>
                             {
-                                UpdateExistingMediaMetadata(liveConn, tx, liveRow, row);
-                                result.MetadataUpdated++;
-                            }
-
-                            // Bổ sung liên kết album còn thiếu (đã lọc xung đột Locked)
-                            if (backupAlbumMedia.TryGetValue(row.Id, out var oldAlbIds))
-                            {
-                                foreach (long oldAlbId in oldAlbIds)
+                                if (shouldUpdateMeta)
                                 {
-                                    if (!blockedAlbumIds.Contains(oldAlbId) && albumIdMap.TryGetValue(oldAlbId, out long targetAlbId))
+                                    UpdateExistingMediaMetadata(liveConn, tx, liveRow, row);
+                                }
+                                if (mappedExistingAlbums is not null)
+                                {
+                                    foreach (long targetAlbId in mappedExistingAlbums)
                                         InsertAlbumMediaIgnore(liveConn, tx, targetAlbId, liveRow.Id);
                                 }
-                            }
-
-                            processedWork++;
-                            if (processedWork % 10 == 0 || processedWork == totalWork)
-                            {
-                                progress?.Report(new VaultRestoreProgress(
-                                    processedWork, totalWork, Math.Min(processedBytes, totalBytes), totalBytes,
-                                    row.OriginalFileName, $"Đang đối chiếu & gộp từ {zipInfo.FileName}..."));
-                            }
-                            continue;
+                            });
+                            if (shouldUpdateMeta)
+                                result.MetadataUpdated++;
                         }
 
-                        // Mục MỚI -> rút tệp chính từ ZIP, xác minh SHA-256, chống va chạm đường dẫn
-                        if (!entryMap.TryGetValue(NormalizeZipKey(row.RelativePath), out var primaryEntry))
+                        processedWork++;
+                        if (processedWork % 10 == 0 || processedWork == totalWork)
                         {
-                            result.MissingInZip++;
-                            processedWork++;
-                            continue;
+                            progress?.Report(new VaultRestoreProgress(
+                                processedWork, totalWork, Math.Min(processedBytes, totalBytes), totalBytes,
+                                row.OriginalFileName, $"Đang đối chiếu & gộp từ {zipInfo.FileName}..."));
                         }
+                        continue;
+                    }
 
-                        string targetPrimaryRel = AllocateSafeRelativePath(row.RelativePath, row.Sha256, usedRelPaths);
-                        string targetPrimaryFull = _paths.ToFullPath(targetPrimaryRel);
-                        string tmpPrimary = targetPrimaryFull + ".lv_rst_tmp";
-                        EnsureParentDirectory(targetPrimaryFull);
+                    // Mục MỚI -> rút tệp ra đĩa & xác minh SHA-256 trước (không giữ khóa DB khi giải nén I/O),
+                    // sau đó commit nguyên tử vào DB; nếu commit DB lỗi thì dọn sạch tệp mới để không bao giờ để lại tệp mồ côi.
+                    if (!entryMap.TryGetValue(NormalizeZipKey(row.RelativePath), out var primaryEntry))
+                    {
+                        result.MissingInZip++;
+                        processedWork++;
+                        continue;
+                    }
 
-                        long extractedPrimaryBytes;
-                        try
-                        {
-                            extractedPrimaryBytes = ExtractAndHashEntry(primaryEntry, tmpPrimary, out string actualSha, ct);
-                            if (!string.Equals(actualSha, row.Sha256, StringComparison.OrdinalIgnoreCase))
-                            {
-                                TryDeleteFile(tmpPrimary);
-                                result.HashMismatchSkipped++;
-                                processedWork++;
-                                continue;
-                            }
-                            ClearReadOnlySafe(targetPrimaryFull);
-                            File.Move(tmpPrimary, targetPrimaryFull, overwrite: true);
-                        }
-                        catch
+                    string targetPrimaryRel = AllocateSafeRelativePath(row.RelativePath, row.Sha256, usedRelPaths);
+                    string targetPrimaryFull = _paths.ToFullPath(targetPrimaryRel);
+                    string tmpPrimary = targetPrimaryFull + ".lv_rst_tmp";
+                    EnsureParentDirectory(targetPrimaryFull);
+
+                    long extractedPrimaryBytes;
+                    try
+                    {
+                        extractedPrimaryBytes = ExtractAndHashEntry(primaryEntry, tmpPrimary, out string actualSha, ct);
+                        if (!string.Equals(actualSha, row.Sha256, StringComparison.OrdinalIgnoreCase))
                         {
                             TryDeleteFile(tmpPrimary);
-                            throw;
+                            result.HashMismatchSkipped++;
+                            processedWork++;
+                            continue;
                         }
+                        ClearReadOnlySafe(targetPrimaryFull);
+                        File.Move(tmpPrimary, targetPrimaryFull, overwrite: true);
+                    }
+                    catch
+                    {
+                        TryDeleteFile(tmpPrimary);
+                        throw;
+                    }
 
-                        processedBytes += extractedPrimaryBytes;
-                        result.BytesExtracted += extractedPrimaryBytes;
+                    string? targetLiveRel = null;
+                    string? targetLiveFull = null;
+                    string? actualLiveSha = row.LiveVideoSha256;
+                    long? actualLiveSize = row.LiveVideoFileSize;
+                    long extractedLiveBytes = 0;
 
-                        // Rút video Live Photo (nếu có)
-                        string? targetLiveRel = null;
-                        string? actualLiveSha = row.LiveVideoSha256;
-                        long? actualLiveSize = row.LiveVideoFileSize;
+                    try
+                    {
                         if (!string.IsNullOrWhiteSpace(row.LiveVideoRelativePath)
                             && entryMap.TryGetValue(NormalizeZipKey(row.LiveVideoRelativePath), out var liveEntry))
                         {
-                            targetLiveRel = AllocateSafeRelativePath(row.LiveVideoRelativePath, row.LiveVideoSha256 ?? row.Sha256, usedRelPaths);
-                            string targetLiveFull = _paths.ToFullPath(targetLiveRel);
+                            var reservedPaths = new HashSet<string>(usedRelPaths, StringComparer.OrdinalIgnoreCase) { targetPrimaryRel };
+                            targetLiveRel = AllocateSafeRelativePath(row.LiveVideoRelativePath, row.LiveVideoSha256 ?? row.Sha256, reservedPaths);
+                            targetLiveFull = _paths.ToFullPath(targetLiveRel);
                             string tmpLive = targetLiveFull + ".lv_rst_tmp";
                             EnsureParentDirectory(targetLiveFull);
                             try
@@ -568,6 +594,7 @@ public sealed class VaultRestoreService
                                 {
                                     TryDeleteFile(tmpLive);
                                     targetLiveRel = null;
+                                    targetLiveFull = null;
                                 }
                                 else
                                 {
@@ -575,8 +602,7 @@ public sealed class VaultRestoreService
                                     File.Move(tmpLive, targetLiveFull, overwrite: true);
                                     actualLiveSha = lSha;
                                     actualLiveSize = liveBytes;
-                                    processedBytes += liveBytes;
-                                    result.BytesExtracted += liveBytes;
+                                    extractedLiveBytes = liveBytes;
                                 }
                             }
                             catch
@@ -588,6 +614,7 @@ public sealed class VaultRestoreService
 
                         // Rút thumbnail (nếu có)
                         string? targetThumbRel = null;
+                        long extractedThumbBytes = 0;
                         if (!string.IsNullOrWhiteSpace(row.ThumbnailRelativePath)
                             && entryMap.TryGetValue(NormalizeZipKey(row.ThumbnailRelativePath), out var thumbEntry))
                         {
@@ -595,45 +622,12 @@ public sealed class VaultRestoreService
                             string targetThumbFull = _paths.ToFullPath(targetThumbRel);
                             if (!File.Exists(targetThumbFull))
                             {
-                                long tBytes = ExtractEntryAtomic(thumbEntry, targetThumbFull);
-                                processedBytes += tBytes;
-                                result.BytesExtracted += tBytes;
+                                extractedThumbBytes = ExtractEntryAtomic(thumbEntry, targetThumbFull);
                             }
                         }
 
-                        // Chèn vào DB
-                        long newMediaId = InsertMediaItem(liveConn, tx, row, targetPrimaryRel, targetThumbRel, targetLiveRel, actualLiveSha, actualLiveSize);
-                        usedRelPaths.Add(targetPrimaryRel);
-                        if (targetLiveRel is not null)
-                            usedRelPaths.Add(targetLiveRel);
-
-                        liveSnapshot.ExistingBySha[shaKey] = new LiveMediaRow(
-                            newMediaId, row.Sha256, targetPrimaryRel, targetThumbRel, row.FileSize,
-                            targetLiveRel, actualLiveSha, actualLiveSize,
-                            row.DateTakenUtc, row.DateTakenSource, row.Latitude, row.Longitude,
-                            row.PlaceCountry, row.PlaceCity, row.Description,
-                            row.IsFavorite, row.IsArchived, row.IsLocked, row.TrashedAtUtc,
-                            row.OcrText, row.OcrTextNormalized);
-
-                        // Chuyển dữ liệu FTS5 OCR
-                        if (!string.IsNullOrWhiteSpace(row.OcrText))
-                            InsertOcrFts(liveConn, tx, newMediaId, row.OcrText, row.OcrTextNormalized ?? string.Empty);
-
-                        // Chuyển vector Semantic Search (nếu có)
-                        if (backupSemanticByMedia.TryGetValue(row.Id, out var sem))
-                            InsertSemanticEmbedding(liveConn, tx, newMediaId, sem);
-
-                        // Liên kết album
-                        if (backupAlbumMedia.TryGetValue(row.Id, out var newOldAlbIds))
-                        {
-                            foreach (long oldAlbId in newOldAlbIds)
-                            {
-                                if (!blockedAlbumIds.Contains(oldAlbId) && albumIdMap.TryGetValue(oldAlbId, out long targetAlbId))
-                                    InsertAlbumMediaIgnore(liveConn, tx, targetAlbId, newMediaId);
-                            }
-                        }
-
-                        // Liên kết khuôn mặt đã đặt tên (kèm avatar nếu có)
+                        // Rút trước avatar của các khuôn mặt đã đặt tên (ngoài khóa DB)
+                        var resolvedFaces = new List<(long TargetPersonId, BackupFaceRow Face, string? AvatarRel)>();
                         if (backupFacesByMedia.TryGetValue(row.Id, out var faces))
                         {
                             foreach (var face in faces)
@@ -649,10 +643,58 @@ public sealed class VaultRestoreService
                                     if (!File.Exists(avFull))
                                         ExtractEntryAtomic(avEntry, avFull);
                                 }
-                                InsertFaceRow(liveConn, tx, newMediaId, targetPersonId, face, avatarRel);
-                                result.PeopleLinked++;
+                                resolvedFaces.Add((targetPersonId, face, avatarRel));
                             }
                         }
+
+                        // Chèn nguyên tử vào DB qua ExecuteWriteTransaction (BEGIN IMMEDIATE + _writeLock + WriteVersion++)
+                        long newMediaId = _connectionFactory.ExecuteWriteTransaction((liveConn, tx) =>
+                        {
+                            long mid = InsertMediaItem(liveConn, tx, row, targetPrimaryRel, targetThumbRel, targetLiveRel, actualLiveSha, actualLiveSize);
+
+                            if (!string.IsNullOrWhiteSpace(row.OcrText))
+                                InsertOcrFts(liveConn, tx, mid, row.OcrText, row.OcrTextNormalized ?? string.Empty);
+
+                            if (backupSemanticByMedia.TryGetValue(row.Id, out var sem))
+                                InsertSemanticEmbedding(liveConn, tx, mid, sem);
+
+                            if (backupAlbumMedia.TryGetValue(row.Id, out var newOldAlbIds))
+                            {
+                                foreach (long oldAlbId in newOldAlbIds)
+                                {
+                                    if (!blockedAlbumIds.Contains(oldAlbId) && albumIdMap.TryGetValue(oldAlbId, out long targetAlbId))
+                                        InsertAlbumMediaIgnore(liveConn, tx, targetAlbId, mid);
+                                }
+                            }
+
+                            foreach (var (targetPersonId, face, avatarRel) in resolvedFaces)
+                            {
+                                InsertFaceRow(liveConn, tx, mid, targetPersonId, face, avatarRel);
+                            }
+
+                            return mid;
+                        });
+
+                        ApplyReadOnlyIfEnabled(targetPrimaryFull);
+                        if (targetLiveFull is not null)
+                            ApplyReadOnlyIfEnabled(targetLiveFull);
+
+                        long addedBytes = extractedPrimaryBytes + extractedLiveBytes + extractedThumbBytes;
+                        processedBytes += addedBytes;
+                        result.BytesExtracted += addedBytes;
+                        result.PeopleLinked += resolvedFaces.Count;
+
+                        usedRelPaths.Add(targetPrimaryRel);
+                        if (targetLiveRel is not null)
+                            usedRelPaths.Add(targetLiveRel);
+
+                        liveSnapshot.ExistingBySha[shaKey] = new LiveMediaRow(
+                            newMediaId, row.Sha256, targetPrimaryRel, targetThumbRel, row.FileSize,
+                            targetLiveRel, actualLiveSha, actualLiveSize,
+                            row.DateTakenUtc, row.DateTakenSource, row.Latitude, row.Longitude,
+                            row.PlaceCountry, row.PlaceCity, row.Description,
+                            row.IsFavorite, row.IsArchived, row.IsLocked, row.TrashedAtUtc,
+                            row.OcrText, row.OcrTextNormalized);
 
                         switch ((MediaKind)row.MediaType)
                         {
@@ -660,22 +702,27 @@ public sealed class VaultRestoreService
                             case MediaKind.LivePhoto: result.NewLivePhotosAdded++; break;
                             default: result.NewPhotosAdded++; break;
                         }
-
-                        processedWork++;
-                        progress?.Report(new VaultRestoreProgress(
-                            processedWork, totalWork, Math.Min(processedBytes, totalBytes), totalBytes,
-                            row.OriginalFileName, $"Đang khôi phục từ {zipInfo.FileName}..."));
                     }
-
-                    // Nếu kho ban đầu rỗng và bản backup là FullVault -> copy inbox history nếu có
-                    if (plan.IsEmptyTargetVault && entryMap.TryGetValue("data/inbox_processed_zips.txt", out var inboxEntry))
+                    catch
                     {
-                        string inboxTarget = Path.Combine(_paths.DataDirectory, "inbox_processed_zips.txt");
-                        if (!File.Exists(inboxTarget))
-                            ExtractEntryAtomic(inboxEntry, inboxTarget);
+                        TryDeleteFile(targetPrimaryFull);
+                        if (targetLiveFull is not null)
+                            TryDeleteFile(targetLiveFull);
+                        throw;
                     }
 
-                    tx.Commit();
+                    processedWork++;
+                    progress?.Report(new VaultRestoreProgress(
+                        processedWork, totalWork, Math.Min(processedBytes, totalBytes), totalBytes,
+                        row.OriginalFileName, $"Đang khôi phục từ {zipInfo.FileName}..."));
+                }
+
+                // Nếu kho ban đầu rỗng và bản backup là FullVault -> copy inbox history nếu có
+                if (plan.IsEmptyTargetVault && entryMap.TryGetValue("data/inbox_processed_zips.txt", out var inboxEntry))
+                {
+                    string inboxTarget = Path.Combine(_paths.DataDirectory, "inbox_processed_zips.txt");
+                    if (!File.Exists(inboxTarget))
+                        ExtractEntryAtomic(inboxEntry, inboxTarget);
                 }
 
                 result.ZipsProcessed++;
@@ -1703,6 +1750,20 @@ public sealed class VaultRestoreService
             return fi.Exists ? fi.Length : fallback;
         }
         catch { return fallback; }
+    }
+
+    private void ApplyReadOnlyIfEnabled(string fullPath)
+    {
+        if (_config?.ProtectOriginalMediaReadOnly != true)
+            return;
+        try
+        {
+            if (!File.Exists(fullPath)) return;
+            var attrs = File.GetAttributes(fullPath);
+            if ((attrs & FileAttributes.ReadOnly) == 0)
+                File.SetAttributes(fullPath, attrs | FileAttributes.ReadOnly);
+        }
+        catch { }
     }
 
     private static void ClearReadOnlySafe(string path)

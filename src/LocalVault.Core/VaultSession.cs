@@ -63,7 +63,7 @@ public sealed class VaultSession : IDisposable
         Config = VaultConfig.Load(Paths.ConfigPath);
 
         ConnectionFactory = new SqliteConnectionFactory(Paths.DatabasePath);
-        SchemaMigrator.EnsureSchema(ConnectionFactory);
+        SchemaMigrator.EnsureSchema(ConnectionFactory, Paths.BackupsDirectory);
 
         Repository = new VaultRepository(ConnectionFactory);
         FfmpegLocator = new FfmpegLocator(Paths);
@@ -74,12 +74,12 @@ public sealed class VaultSession : IDisposable
         DriveScanner = new DriveScannerService(Paths, Config, Repository);
         ImportQueue = new ImportQueueService(ImportService, ConnectionFactory, Paths.QueueStatePath);
         TakeoutInboxWatcher = new TakeoutInboxWatcherService(Paths, Config, ImportQueue, Repository);
-        DuplicateManager = new DuplicateManagerService(Paths, Repository, Thumbnails);
+        DuplicateManager = new DuplicateManagerService(Paths, Repository, Thumbnails, Config);
         IntegrityService = new VaultIntegrityService(Paths, Repository);
         BackupService = new VaultBackupService(Paths, Repository);
-        RestoreService = new VaultRestoreService(Paths, ConnectionFactory, Repository);
+        RestoreService = new VaultRestoreService(Paths, ConnectionFactory, Repository, Config);
         UpdateService = new AppUpdateService(Paths, Config);
-        TrashCleanup = new TrashCleanupService(Paths, Repository);
+        TrashCleanup = new TrashCleanupService(Paths, Repository, Config);
         AiScanner = new LocalAiScanService(Paths, Repository, () => IsUiBusyWithDisk);
         DocumentScanner = new DocumentOcrService(Paths, Repository, () => IsUiBusyWithDisk);
         SemanticSearch = new SiglipSemanticSearchService(Paths, Repository, () => IsUiBusyWithDisk);

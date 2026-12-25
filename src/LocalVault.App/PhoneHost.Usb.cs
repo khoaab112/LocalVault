@@ -58,15 +58,38 @@ internal sealed partial class PhoneHost
 
     void ShutdownUsb()
     {
+        foreach (var cancel in usbCopies.Values)
+            try { cancel.Cancel(); } catch (ObjectDisposedException) { }
+
         if (!usbDispatcher.IsValueCreated) return;
         var dispatcher = usbDispatcher.Value;
-        dispatcher.BeginInvoke(async () =>
+        var done = new ManualResetEventSlim(false);
+        try
         {
-            while (checkingControl || HasUsbWork || probing!=0) await Task.Delay(100);
-            foreach (var port in Ports.Keys) Drop(port);
-            progressKey?.Dispose();
-            dispatcher.InvokeShutdown();
-        });
+            dispatcher.BeginInvoke(async () =>
+            {
+                try
+                {
+                    long deadline = Environment.TickCount64 + 5000;
+                    while ((checkingControl || HasUsbWork || probing != 0) && Environment.TickCount64 < deadline)
+                        await Task.Delay(50);
+                    foreach (var port in Ports.Keys) Drop(port);
+                    progressKey?.Dispose();
+                    progressKey = null;
+                }
+                finally
+                {
+                    try { dispatcher.InvokeShutdown(); } catch { }
+                    done.Set();
+                }
+            });
+            done.Wait(TimeSpan.FromSeconds(6));
+        }
+        catch { }
+        finally
+        {
+            done.Dispose();
+        }
     }
 
     ECDsa? progressKey;
@@ -77,7 +100,19 @@ internal sealed partial class PhoneHost
         var path = Path.Combine(vault.Paths.DataDirectory, "usb-progress.key");
         var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         if (File.Exists(path))
-            key.ImportPkcs8PrivateKey(ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser),out _);
+        {
+            try
+            {
+                key.ImportPkcs8PrivateKey(ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser), out _);
+            }
+            catch (CryptographicException ex)
+            {
+                key.Dispose();
+                throw new CryptographicException(
+                    "Khóa phiên USB (usb-progress.key) được bảo vệ bởi tài khoản Windows trên máy tính khác. Đã giữ nguyên khóa cũ để không mất liên kết trên máy chính.",
+                    ex);
+            }
+        }
         else
         {
             using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
@@ -353,9 +388,9 @@ internal sealed partial class PhoneHost
             int unchanged = 0;
             long lastSnapshot = -10000;
             long lastProgress = -1000;
-            void Report(string state)
+            void Report(string state, bool forceUi = false)
             {
-                if (state == "running" && watch.ElapsedMilliseconds - lastProgress < 350) return;
+                if (state == "running" && !forceUi && watch.ElapsedMilliseconds - lastProgress < 350) return;
                 lastProgress = watch.ElapsedMilliseconds;
                 var progress = new Transfer(done + skipped + unchanged,totalFiles,copied,totalBytes,
                     copied / Math.Max(0.001,watch.Elapsed.TotalSeconds));
@@ -414,6 +449,7 @@ internal sealed partial class PhoneHost
                         if (states[n] == "saved") { unchanged++; continue; }
                         if (states[n] == "deleted") { skipped++; continue; }
                         if (states[n] != "hash") throw new IOException("Thiếu thông tin tệp USB.");
+                        if (done + skipped + unchanged > 0) Report("running", forceUi: true);
                         UsbStatus[id] = $"USB · {album.Name} · Tệp {n+1:N0}/{files.Count:N0}";
                         await Dispatcher.Yield(DispatcherPriority.Background);
                         if (!CanRead(album.Id)) { stopped = true; return; }
@@ -471,7 +507,7 @@ internal sealed partial class PhoneHost
             {
                 try
                 {
-                    if (!cable.IsCancellationRequested)
+                    if (!stop.IsCancellationRequested && (!cable.IsCancellationRequested || Authorized(id, candidate.Locator)))
                         Report(stopped ? (Store.Get(id).Paused ? "paused" : "stopped") :
                             mismatches == 0 ? "complete" : "check");
                 }

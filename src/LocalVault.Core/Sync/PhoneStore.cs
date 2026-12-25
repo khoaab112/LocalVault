@@ -91,6 +91,7 @@ public sealed class PhoneStore
             END;
             CREATE TABLE IF NOT EXISTS phone_moves(hash TEXT PRIMARY KEY, target TEXT, item TEXT);
             CREATE TABLE IF NOT EXISTS phone_events(device TEXT, time TEXT, message TEXT, error INTEGER);
+            CREATE INDEX IF NOT EXISTS idx_phone_events_device ON phone_events(device);
             CREATE TABLE IF NOT EXISTS phone_thumbs(id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS phone_embedded(hash TEXT PRIMARY KEY, image INTEGER REFERENCES media_items(id) ON DELETE CASCADE);
             CREATE TRIGGER IF NOT EXISTS phone_embedded_trash AFTER UPDATE OF trashed_at_utc ON media_items
@@ -102,6 +103,18 @@ public sealed class PhoneStore
                 DELETE FROM phone_deleted WHERE hash=NEW.sha256 OR hash=NEW.live_video_sha256
                     OR hash IN (SELECT hash FROM phone_embedded WHERE image=NEW.id);
             END;
+            """);
+        // Tự động thu gọn bảng phone_events cũ (nếu đã tích lũy lớn trên kho thực tế) nhưng bảo toàn 100% mốc vòng đời USB/ghép nối
+        Write($"""
+            DELETE FROM phone_events
+            WHERE message NOT IN ({LifecycleEventMessagesSql})
+              AND rowid NOT IN (
+                  SELECT rowid FROM (
+                      SELECT rowid, ROW_NUMBER() OVER (PARTITION BY device ORDER BY rowid DESC) AS rn
+                      FROM phone_events
+                      WHERE message NOT IN ({LifecycleEventMessagesSql})
+                  ) WHERE rn <= {MaxStatusEventsPerDevice}
+              );
             """);
         foreach (var row in Query("SELECT hash,target,item FROM phone_moves"))
         {
@@ -171,14 +184,38 @@ public sealed class PhoneStore
           (SELECT time||'  '||message FROM phone_events WHERE device=p.id AND error=1 ORDER BY rowid DESC LIMIT 1)
         FROM phones p LEFT JOIN {UniqueSources} s ON p.id=s.device GROUP BY p.id
         """).Select(r => new Summary(JsonSerializer.Deserialize<Phone>(r[0])!, long.Parse(r[1]), long.Parse(r[2]), r[3], r[4])).ToList();
+    const int MaxStatusEventsPerDevice = 500;
+    const string LifecycleEventMessagesSql = "'USB đã kết nối','USB linked','USB binding restored','Ghép nối mới','Khôi phục thiết bị','Đã quên thiết bị USB'";
+    int logPruneCounter;
+
     public record ActivityEntry(long Id,string Time,string Message,bool Error);
     public ActivityEntry[] Events(string id) => Query("SELECT rowid,time,message,error FROM phone_events WHERE device=$0 ORDER BY rowid DESC",id)
         .Select(r=>new ActivityEntry(long.Parse(r[0]),r[1],r[2],r[3]=="1")).ToArray();
     public void ClearEvents(string id,long through) => Write("DELETE FROM phone_events WHERE device=$0 AND rowid<=$1",id,through);
     public string History(string id) => string.Join("\n", Query("SELECT time,message FROM phone_events WHERE device=$0 ORDER BY rowid DESC LIMIT 30", id)
         .Select(r => r[0] + "  " + r[1]));
-    public void Log(string id, string message, bool error = false) =>
-        Write("INSERT INTO phone_events VALUES($0,datetime('now','localtime'),$1,$2)", id, message, error);
+    public void Log(string id, string message, bool error = false)
+    {
+        bool shouldPrune = (Interlocked.Increment(ref logPruneCounter) & 31) == 0;
+        if (shouldPrune)
+        {
+            Write($"""
+                INSERT INTO phone_events VALUES($0,datetime('now','localtime'),$1,$2);
+                DELETE FROM phone_events
+                WHERE device=$0
+                  AND message NOT IN ({LifecycleEventMessagesSql})
+                  AND rowid <= COALESCE((
+                      SELECT rowid FROM phone_events
+                      WHERE device=$0 AND message NOT IN ({LifecycleEventMessagesSql})
+                      ORDER BY rowid DESC LIMIT 1 OFFSET {MaxStatusEventsPerDevice}
+                  ), 0);
+                """, id, message, error);
+        }
+        else
+        {
+            Write("INSERT INTO phone_events VALUES($0,datetime('now','localtime'),$1,$2)", id, message, error);
+        }
+    }
 
     public Phone? FindDevice(string? key) => key == null ? null :
         Query("SELECT config FROM phones WHERE json_extract(config,'$.DeviceKey')=$0", key)
@@ -232,13 +269,14 @@ public sealed class PhoneStore
             throw new InvalidOperationException("Cấu hình trên PC đã thay đổi. Hãy đồng bộ lại.");
         if (descriptor.Selections?.Keys.Any(id => phone.Albums.All(a => a.Id != id)) == true)
             throw new InvalidOperationException("USB control references an unknown album.");
-        vault.ConnectionFactory.ExecuteWrite(db =>
+        vault.ConnectionFactory.ExecuteWriteTransaction((db, transaction) =>
         {
-            using var transaction = db.BeginTransaction();
             using var select = Command(db, "SELECT config FROM phones WHERE id=$0", deviceId);
             select.Transaction = transaction;
             var current = JsonSerializer.Deserialize<Phone>((string?)select.ExecuteScalar() ?? throw new UnauthorizedAccessException())!;
-            if (current.Revision != phone.Revision || current.Revoked || !IsUsbBound(deviceId))
+            using var boundCmd = Command(db, "SELECT 1 FROM phone_usb_bindings WHERE device=$0 AND enabled=1", deviceId);
+            boundCmd.Transaction = transaction;
+            if (current.Revision != phone.Revision || current.Revoked || boundCmd.ExecuteScalar() is null)
                 throw new InvalidOperationException("USB configuration changed during command processing.");
             var albums = current.Albums.Select(a => descriptor.Selections is not null && descriptor.Selections.TryGetValue(a.Id, out var selected) && selected != a.Selected
                 ? a with { Selected = selected, Status = null } : a).ToArray();
@@ -255,7 +293,6 @@ public sealed class PhoneStore
             using var cmd = Command(db, "INSERT INTO phone_usb_control_state(device,installation,seq) VALUES($0,$1,$2) ON CONFLICT(device) DO UPDATE SET installation=excluded.installation,seq=excluded.seq", deviceId, descriptor.Installation, descriptor.ControlSequence);
             cmd.Transaction = transaction;
             cmd.ExecuteNonQuery();
-            transaction.Commit();
             phone = updated;
         });
         QueueChanged?.Invoke();
@@ -524,9 +561,8 @@ public sealed class PhoneStore
         };
         // Publish the scan and lift the deletion block together. Keep trash protected,
         // including live-video companions and clips embedded in a trashed photo.
-        vault.ConnectionFactory.ExecuteWrite(db =>
+        vault.ConnectionFactory.ExecuteWriteTransaction((db, tx) =>
         {
-            using var tx=db.BeginTransaction();
             using var update=Command(db,"""
                 UPDATE phones SET config=$1 WHERE id=$0 AND json_extract(config,'$.Revision')=$2
                 """,id,JsonSerializer.Serialize(next),phone.Revision);
@@ -545,7 +581,6 @@ public sealed class PhoneStore
                 """,id);
             allow.Transaction=tx;
             allow.ExecuteNonQuery();
-            tx.Commit();
         });
         Interlocked.Increment(ref folderVersion);
         QueueChanged?.Invoke();

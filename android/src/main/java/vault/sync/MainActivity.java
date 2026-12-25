@@ -154,19 +154,82 @@ public class MainActivity extends Activity {
         build();
     }
     void rename(){
-            EditText input=new EditText(this);
-            input.setSingleLine(true);
-            input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(48)});
-            input.setText(prefs.getString("deviceAlias",""));
-            input.setHint(identity.systemName());
-            new AlertDialog.Builder(this).setTitle("Tên hiển thị trong LocalVault")
-                .setMessage("Để trống để dùng tên trong cài đặt Android. Mã thiết bị sẽ giữ nguyên.")
-                .setView(input).setNegativeButton("Hủy",null)
-                .setPositiveButton("Lưu",(dialog,which)->{
-                    prefs.edit().putString("deviceAlias",input.getText().toString().trim()).apply();
-                    showDevice();
-                    start();
-                }).show();
+        LinearLayout card=column();
+        card.setBackground(round(Color.WHITE,0,0,20));
+        card.setPadding(dp(22),dp(22),dp(22),dp(18));
+        TextView heading=title(card,"Đổi tên thiết bị",20);
+        heading.setPadding(0,0,0,dp(8));
+        TextView desc=label(card,"Để trống để dùng tên trong cài đặt Android.\nMã thiết bị sẽ giữ nguyên.",14);
+        desc.setTextColor(muted);
+        desc.setLineSpacing(dp(3),1);
+        desc.setPadding(0,0,0,dp(16));
+        LinearLayout box=column();
+        box.setBackground(round(0xfff8fafc,0xffcbd5e1,1,12));
+        box.setPadding(dp(14),dp(8),dp(12),dp(10));
+        card.addView(box,new LinearLayout.LayoutParams(-1,-2));
+        TextView fieldLabel=label(box,"Tên thiết bị",12);
+        fieldLabel.setTextColor(0xff64748b);
+        fieldLabel.setPadding(0,0,0,dp(2));
+        LinearLayout inputRow=row(box);
+        EditText input=new EditText(this);
+        input.setSingleLine(true);
+        input.setBackground(null);
+        input.setPadding(0,dp(2),dp(8),0);
+        input.setTextSize(16);
+        input.setTextColor(ink);
+        input.setHintTextColor(0xff94a3b8);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(48)});
+        String alias=prefs.getString("deviceAlias","");
+        input.setText(alias);
+        input.setHint(identity.systemName());
+        input.setSelection(alias.length());
+        expand(input);
+        inputRow.addView(input);
+        ImageView pen=new ImageView(this);
+        var penIcon=getDrawable(R.drawable.lv_edit).mutate();
+        penIcon.setTint(0xff475569);
+        pen.setImageDrawable(penIcon);
+        inputRow.addView(pen,dp(18),dp(18));
+        LinearLayout actions=row(card);
+        actions.setGravity(Gravity.END);
+        actions.setPadding(0,dp(20),0,0);
+        AlertDialog dialog=new AlertDialog.Builder(this).setView(card).create();
+        Button cancel=new Button(this);
+        cancel.setText("Hủy");
+        cancel.setAllCaps(false);
+        cancel.setTextSize(15);
+        cancel.setTypeface(Typeface.DEFAULT_BOLD);
+        cancel.setTextColor(0xff475569);
+        cancel.setBackgroundColor(Color.TRANSPARENT);
+        cancel.setElevation(0);cancel.setStateListAnimator(null);
+        cancel.setPadding(dp(16),0,dp(16),0);
+        cancel.setOnClickListener(v->dialog.dismiss());
+        actions.addView(cancel,new LinearLayout.LayoutParams(-2,dp(42)));
+        Button confirm=new Button(this);
+        confirm.setText("Lưu");
+        confirm.setAllCaps(false);
+        confirm.setTextSize(15);
+        confirm.setTypeface(Typeface.DEFAULT_BOLD);
+        confirm.setTextColor(Color.WHITE);
+        confirm.setBackground(round(0xff2563eb,0,0,22));
+        confirm.setElevation(0);confirm.setStateListAnimator(null);
+        confirm.setPadding(dp(26),0,dp(26),0);
+        confirm.setOnClickListener(v->{
+            prefs.edit().putString("deviceAlias",input.getText().toString().trim()).apply();
+            showDevice();
+            start();
+            dialog.dismiss();
+        });
+        LinearLayout.LayoutParams saveLp=new LinearLayout.LayoutParams(-2,dp(42));
+        saveLp.leftMargin=dp(8);
+        actions.addView(confirm,saveLp);
+        dialog.show();
+        if(dialog.getWindow()!=null){
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        input.requestFocus();
     }
     final int blue=0xff106ec8,ink=0xff172535,muted=0xff637389;
     LinearLayout[] pages=new LinearLayout[3];
@@ -378,28 +441,89 @@ public class MainActivity extends Activity {
     TextView hint;
     TextView[] metrics=new TextView[3];
     TextView routeBadge(LinearLayout parent,String name){
-        TextView b=caption(parent,name,10);b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(4),dp(2),dp(4),dp(2));
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(22));lp.bottomMargin=dp(3);b.setLayoutParams(lp);
+        TextView b=caption(parent,name,11);b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(8),dp(2),dp(8),dp(2));
+        b.setCompoundDrawablePadding(dp(4));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(68),dp(24));lp.bottomMargin=dp(4);b.setLayoutParams(lp);
         return b;
     }
     void chooseTransport(){
         boolean usb=!UsbChannel.session.isEmpty();
         boolean wifi=SyncService.contact>0&&SystemClock.elapsedRealtime()-SyncService.contact<12000&&prefs.contains("token");
         if(!usb&&!wifi)return;
-        PopupMenu menu=new PopupMenu(this,transportSelect);
-        if(usb)menu.getMenu().add("USB").setOnMenuItemClickListener(item->{setTransport("USB");return true;});
-        if(wifi)menu.getMenu().add("Wi-Fi").setOnMenuItemClickListener(item->{setTransport("Wi-Fi");return true;});
-        menu.show();
+        String current=prefs.getString("transport",usb?"USB":"Wi-Fi");
+        if(current.equals("USB")&&!usb&&wifi)current="Wi-Fi";
+        if(current.equals("Wi-Fi")&&!wifi&&usb)current="USB";
+        LinearLayout menu=column();
+        menu.setBackground(round(Color.WHITE,0xffe2e8f0,1,14));
+        menu.setElevation(dp(10));
+        menu.setClipToOutline(true);
+        PopupWindow popup=new PopupWindow(menu,dp(210),-2,true);
+        popup.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        popup.setElevation(dp(10));
+        popup.setOutsideTouchable(true);
+        String activeMode=current;
+        Runnable[] builders=new Runnable[2];
+        String[] names={"USB","Wi-Fi"};
+        int[] icons={R.drawable.lv_usb,R.drawable.lv_wifi};
+        boolean[] avail={usb,wifi};
+        for(int i=0;i<2;i++){
+            if(i>0)divider(menu);
+            String mode=names[i];
+            boolean selected=mode.equals(activeMode);
+            boolean enabled=avail[i];
+            LinearLayout item=row(menu);
+            item.setPadding(dp(14),dp(12),dp(14),dp(12));
+            if(selected)item.setBackgroundColor(0xffecfdf5);
+            TextView check=new TextView(this);
+            check.setText(selected?"✓":"");
+            check.setTextSize(17);
+            check.setTypeface(Typeface.DEFAULT_BOLD);
+            check.setTextColor(0xff10b981);
+            check.setGravity(Gravity.CENTER);
+            item.addView(check,new LinearLayout.LayoutParams(dp(24),-2));
+            ImageView sym=new ImageView(this);
+            var d=getDrawable(icons[i]).mutate();
+            d.setTint(selected?0xff10b981:enabled?0xff475569:0xff94a3b8);
+            sym.setImageDrawable(d);
+            LinearLayout.LayoutParams symLp=new LinearLayout.LayoutParams(dp(19),dp(19));
+            symLp.leftMargin=dp(6);symLp.rightMargin=dp(10);
+            item.addView(sym,symLp);
+            LinearLayout textCol=column();
+            expand(textCol);
+            item.addView(textCol);
+            TextView nameView=label(textCol,mode,15);
+            nameView.setPadding(0,0,0,0);
+            nameView.setTypeface(selected?Typeface.DEFAULT_BOLD:Typeface.DEFAULT);
+            nameView.setTextColor(enabled?ink:0xff94a3b8);
+            if(selected){
+                TextView sub=label(textCol,"Đang hoạt động",12);
+                sub.setPadding(0,dp(1),0,0);
+                sub.setTextColor(0xff197044);
+            }else if(!enabled){
+                TextView sub=label(textCol,"Chưa kết nối",12);
+                sub.setPadding(0,dp(1),0,0);
+                sub.setTextColor(0xff94a3b8);
+            }
+            if(enabled){
+                item.setOnClickListener(v->{popup.dismiss();setTransport(mode);});
+            }
+        }
+        popup.showAsDropDown(transportSelect,transportSelect.getWidth()-dp(210),dp(6));
     }
     void setTransport(String mode){
         prefs.edit().putString("transport",mode).putString("wifiSession",mode.equals("Wi-Fi")?UsbChannel.session:"").apply();
         SyncService.dirty=true;render();
     }
-    void routeState(TextView view,String name,boolean available){
+    void routeState(TextView view,String name,int iconRes,boolean available){
         view.setText(name);
-        view.setTextColor(available?0xff197044:muted);
+        int fg=available?0xff197044:muted;
+        view.setTextColor(fg);
         view.setBackground(round(available?0xffe7f7ed:0xfff0f2f5,available?0xffa9d8b7:0xffd5dae0,1,18));
+        var d=getDrawable(iconRes).mutate();
+        d.setTint(fg);
+        d.setBounds(0,0,dp(13),dp(13));
+        view.setCompoundDrawablesRelative(d,null,null,null);
     }
     void lines(TextView t,String first,String second){
         android.text.SpannableString value=new android.text.SpannableString(first+"\n"+second);
@@ -525,17 +649,24 @@ public class MainActivity extends Activity {
         divider(hardware);
         LinearLayout connectionRow=row(hardware);
         connectionRow.setPadding(0,dp(7),0,0);
-        vault=label(connectionRow,"",15);
+        vault=label(connectionRow,"",16);
+        vault.setGravity(Gravity.CENTER_VERTICAL);
+        vault.setSingleLine(false);
+        vault.setEllipsize(TextUtils.TruncateAt.END);
         expand(vault);
         icon(vault,R.drawable.lv_pc);
         LinearLayout routes=column();
-        connectionRow.addView(routes,new LinearLayout.LayoutParams(dp(56),-2));
+        connectionRow.addView(routes,new LinearLayout.LayoutParams(dp(68),-2));
         usbBadge=routeBadge(routes,"USB");
         wifiBadge=routeBadge(routes,"Wi-Fi");
         transportSelect=new Button(this);
-        transportSelect.setTextSize(13);
+        transportSelect.setTextSize(14);
+        transportSelect.setTextColor(ink);
+        transportSelect.setElevation(0);transportSelect.setStateListAnimator(null);
         transportSelect.setAllCaps(false);
-        connectionRow.addView(transportSelect,new LinearLayout.LayoutParams(dp(72),dp(42)));
+        LinearLayout.LayoutParams selLp=new LinearLayout.LayoutParams(dp(76),dp(42));
+        selLp.leftMargin=dp(8);
+        connectionRow.addView(transportSelect,selLp);
         transportSelect.setOnClickListener(v->chooseTransport());
         usbProgressButton=button(hardware,"Bật đồng bộ USB",()->{
             new AlertDialog.Builder(this).setTitle("Thiết lập USB lần đầu")
@@ -645,15 +776,15 @@ public class MainActivity extends Activity {
         boolean active=transfer!=null&&(usbLive||SyncService.status.startsWith("Đang sao lưu"));
         boolean online=SyncService.contact>0&&SystemClock.elapsedRealtime()-SyncService.contact<12000;
         boolean wifiAvailable=online&&prefs.contains("token");
-        routeState(usbBadge,"USB",usb);
-        routeState(wifiBadge,"Wi-Fi",wifiAvailable);
+        routeState(usbBadge,"USB",R.drawable.lv_usb,usb);
+        routeState(wifiBadge,"Wi-Fi",R.drawable.lv_wifi,wifiAvailable);
         String selected=prefs.getString("transport",usb?"USB":"Wi-Fi");
         if(selected.equals("USB")&&!usb&&wifiAvailable)selected="Wi-Fi";
         if(selected.equals("Wi-Fi")&&!wifiAvailable&&usb)selected="USB";
         if(usb||wifiAvailable){
             transportSelect.setVisibility(View.VISIBLE);
-            transportSelect.setText(selected.equals("USB")?"USB"+(wifiAvailable?" ▾":""):"Wi-Fi"+(usb?" ▾":""));
-            transportSelect.setBackground(round(0xfff4f7fb,0xffd5dce5,1,20));
+            transportSelect.setText(selected+" ▾");
+            transportSelect.setBackground(round(0xfff4f7fb,0xffd5dce5,1,12));
         }else transportSelect.setVisibility(View.GONE);
         boolean hasWifi=prefs.contains("token"), hasUsb=prefs.contains("usbTrusted"), hasData=hasWifi||hasUsb;
         String usbPc=prefs.getString("usbPc",""), wifiPc=prefs.getString("vault","");
@@ -667,9 +798,15 @@ public class MainActivity extends Activity {
                 "restore".equals(UsbChannel.lastKind)?"USB · Đang khôi phục phiên làm việc":"USB · Đang thiết lập kết nối";
             lines(vault,"Đang kết nối tới "+connectingTarget+"…",connectingSub);
         }else if(usb){
-            lines(vault,usbPc.isEmpty()?"PC":usbPc,SyncService.allowed(this)?"USB · Truyền tệp":"Cấp quyền đọc ảnh và video");
+            String pcName=usbPc.isEmpty()?"PC":usbPc;
+            if(SyncService.allowed(this)){
+                vault.setTextColor(ink);vault.setTextSize(16);vault.setTypeface(Typeface.DEFAULT_BOLD);
+                vault.setText(pcName);
+            }else lines(vault,pcName,"Cấp quyền đọc ảnh và video");
         }else if(online){
-            lines(vault,wifiPc.isEmpty()?"Máy tính":wifiPc,"Wi-Fi");
+            String pcName=wifiPc.isEmpty()?"Máy tính":wifiPc;
+            vault.setTextColor(ink);vault.setTextSize(16);vault.setTypeface(Typeface.DEFAULT_BOLD);
+            vault.setText(pcName);
         }else if(SyncService.pairing || prefs.contains("invite")){
             lines(vault,"Đang kết nối tới máy tính…","Wi-Fi · Đang xác thực mã QR");
         }else if(!hasData){

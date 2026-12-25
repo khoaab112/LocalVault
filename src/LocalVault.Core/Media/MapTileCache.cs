@@ -98,25 +98,31 @@ public sealed class MapTileCache
 
         byte[]? stale = null;
         int generation;
+        bool hasEntry;
         lock (_gate)
         {
             Load();
             generation = _generation;
-            if (_entries.TryGetValue(path, out var entry))
+            hasEntry = _entries.TryGetValue(path, out var entry);
+            if (hasEntry && entry is not null)
             {
-                try
-                {
-                    var data = File.ReadAllBytes(path);
-                    if (data.Length > 0)
-                    {
-                        _entries[path] = entry with { Used = DateTime.UtcNow };
-                        if (DateTime.UtcNow - File.GetLastWriteTimeUtc(path) < TimeSpan.FromDays(osm ? 7 : 30))
-                            return data;
-                        stale = data;
-                    }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                _entries[path] = entry with { Used = DateTime.UtcNow };
             }
+        }
+
+        if (hasEntry)
+        {
+            try
+            {
+                var data = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
+                if (data.Length > 0)
+                {
+                    if (DateTime.UtcNow - File.GetLastWriteTimeUtc(path) < TimeSpan.FromDays(osm ? 7 : 30))
+                        return data;
+                    stale = data;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
 
         byte[] bytes;
@@ -130,27 +136,36 @@ public sealed class MapTileCache
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { return stale; }
 
-        lock (_gate)
+        var tmp = path + Guid.NewGuid().ToString("N") + ".tmp";
+        try
         {
-            if (_generation != generation) return bytes;
-            var tmp = path + Guid.NewGuid().ToString("N") + ".tmp";
-            try
+            if (IsLinked(new FileInfo(path).Directory)) return bytes;
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllBytesAsync(tmp, bytes, ct).ConfigureAwait(false);
+
+            lock (_gate)
             {
-                if (IsLinked(new FileInfo(path).Directory)) return bytes;
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                if (_generation != generation || IsLinked(new FileInfo(path).Directory))
+                {
+                    try { File.Delete(tmp); } catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
+                    return bytes;
+                }
                 if (_bytes + bytes.Length > _limit)
                     Trim(Math.Min(_limit - bytes.Length, _limit * 95 / 100));
-                if (_bytes + bytes.Length > _limit) return bytes;
-                File.WriteAllBytes(tmp, bytes);
+                if (_bytes + bytes.Length > _limit)
+                {
+                    try { File.Delete(tmp); } catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
+                    return bytes;
+                }
                 File.Move(tmp, path, true);
                 if (_entries.Remove(path, out var old)) _bytes -= old.Size;
                 _entries[path] = new Entry(bytes.Length, DateTime.UtcNow);
                 _bytes += bytes.Length;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                try { File.Delete(tmp); } catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
-            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            try { File.Delete(tmp); } catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
         }
         return bytes;
     }
