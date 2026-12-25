@@ -2717,25 +2717,29 @@
 
                                                     <!-- Colored Report Stat Pills when Task has Report -->
                                                     <WrapPanel Orientation="Horizontal" Margin="0,7,0,0" Visibility="{Binding ReportPillsVisibility}">
-                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#DCFCE7">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#DCFCE7"
+                                                                Visibility="{Binding ReportImportedVisibility}">
                                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                                 <ui:SymbolIcon Symbol="ArrowDownload16" FontSize="11.5" Foreground="#15803D" Margin="0,0,4,0" VerticalAlignment="Center" />
                                                                 <TextBlock Text="{Binding ReportImportedText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#15803D" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#FEF3C7">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#FEF3C7"
+                                                                Visibility="{Binding ReportDuplicatesVisibility}">
                                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                                 <ui:SymbolIcon Symbol="Warning16" FontSize="11.5" Foreground="#B45309" Margin="0,0,4,0" VerticalAlignment="Center" />
                                                                 <TextBlock Text="{Binding ReportDuplicatesText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#B45309" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#F1F5F9">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#F1F5F9"
+                                                                Visibility="{Binding ReportRejectedVisibility}">
                                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                                 <ui:SymbolIcon Symbol="Prohibited16" FontSize="11.5" Foreground="#DC2626" Margin="0,0,4,0" VerticalAlignment="Center" />
                                                                 <TextBlock Text="{Binding ReportRejectedText}" FontSize="11.5" FontWeight="Medium" Foreground="#475569" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,0,2" Background="#F1F5F9">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,0,2" Background="#F1F5F9"
+                                                                Visibility="{Binding ReportFailedVisibility}">
                                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                                 <ui:SymbolIcon Symbol="DismissCircle16" FontSize="11.5" Foreground="#DC2626" Margin="0,0,4,0" VerticalAlignment="Center" />
                                                                 <TextBlock Text="{Binding ReportFailedText}" FontSize="11.5" FontWeight="Medium" Foreground="#475569" />
@@ -2891,25 +2895,29 @@
                                                     </StackPanel>
 
                                                     <WrapPanel Orientation="Horizontal" Margin="0,7,0,0">
-                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#EFF6FF">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#EFF6FF"
+                                                                Visibility="{Binding TotalVisibility}">
                                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                                 <ui:SymbolIcon Symbol="DocumentMultiple20" FontSize="11.5" Foreground="#1D4ED8" Margin="0,0,4,0" VerticalAlignment="Center" />
                                                                 <TextBlock Text="{Binding TotalText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#DCFCE7">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#DCFCE7"
+                                                                Visibility="{Binding ImportedVisibility}">
                                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                                 <ui:SymbolIcon Symbol="ArrowDownload16" FontSize="11.5" Foreground="#15803D" Margin="0,0,4,0" VerticalAlignment="Center" />
                                                                 <TextBlock Text="{Binding ImportedText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#15803D" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#FEF3C7">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,7,2" Background="#FEF3C7"
+                                                                Visibility="{Binding DuplicatesVisibility}">
                                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                                 <ui:SymbolIcon Symbol="Warning16" FontSize="11.5" Foreground="#B45309" Margin="0,0,4,0" VerticalAlignment="Center" />
                                                                 <TextBlock Text="{Binding DuplicatesText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#B45309" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,0,2" Background="#F1F5F9">
+                                                        <Border Padding="8,3" CornerRadius="9" Margin="0,0,0,2" Background="#F1F5F9"
+                                                                Visibility="{Binding FailedVisibility}">
                                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                                 <ui:SymbolIcon Symbol="DismissCircle16" FontSize="11.5" Foreground="#DC2626" Margin="0,0,4,0" VerticalAlignment="Center" />
                                                                 <TextBlock Text="{Binding FailedText}" FontSize="11.5" FontWeight="Medium" Foreground="#475569" />

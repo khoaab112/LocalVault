@@ -83,11 +83,15 @@ internal sealed partial class PhoneHost
                     permissionVersion = ex.PermissionVersion,
                     counts = new
                     {
+                        photos = ex.PhotosCount,
                         favorites = ex.FavoritesCount,
                         videos = ex.VideosCount,
                         screenshots = ex.ScreenshotsCount,
                         documents = ex.DocumentsCount,
-                        livePhotos = ex.LivePhotosCount
+                        livePhotos = ex.LivePhotosCount,
+                        locked = ex.LockedCount,
+                        trash = ex.TrashCount,
+                        archived = ex.ArchivedCount
                     },
                     albums = ex.Albums.Select(a => new { id = a.Id, name = a.Name, count = a.Count, coverMediaId = a.CoverMediaId }).ToArray(),
                     people = ex.People.Select(g => new { id = g.Id, name = g.Name, count = g.Count, coverMediaId = g.CoverMediaId }).ToArray(),
@@ -315,6 +319,7 @@ internal sealed partial class PhoneHost
 
         AuthorizedBrowseMedia auth;
         string targetPath;
+        long baseOffset = 0;
         CancellationToken browseCt;
         await gate.WaitAsync(ct);
         try
@@ -323,11 +328,26 @@ internal sealed partial class PhoneHost
             auth = Store.AuthorizeBrowseMedia(p, q.MediaId);
             browseCt = GetBrowseToken(p.Id);
             targetPath = auth.FullPath;
-            if (q.LiveVideo && !string.IsNullOrWhiteSpace(auth.Item.LiveVideoRelativePath))
+            if (q.LiveVideo)
             {
-                var candidate = vault.Paths.ToFullPath(auth.Item.LiveVideoRelativePath);
-                if (File.Exists(candidate))
-                    targetPath = candidate;
+                bool foundLive = false;
+                if (!string.IsNullOrWhiteSpace(auth.Item.LiveVideoRelativePath))
+                {
+                    var candidate = vault.Paths.ToFullPath(auth.Item.LiveVideoRelativePath);
+                    if (File.Exists(candidate))
+                    {
+                        targetPath = candidate;
+                        foundLive = true;
+                    }
+                }
+                if (!foundLive)
+                {
+                    long? embeddedOffset = LocalVault.Core.Media.MotionPhotoExtractor.FindEmbeddedMp4Offset(targetPath);
+                    if (embeddedOffset is > 0)
+                        baseOffset = embeddedOffset.Value;
+                    else
+                        throw new FileNotFoundException("Ảnh động này không có luồng video.");
+                }
             }
             Activity[p.Id] = Activity.TryGetValue(p.Id, out var prior)
                 ? prior with { Seen = DateTime.UtcNow }
@@ -340,7 +360,7 @@ internal sealed partial class PhoneHost
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, browseCt);
         var fi = new FileInfo(targetPath);
-        long totalSize = fi.Length;
+        long totalSize = Math.Max(0, fi.Length - baseOffset);
         long offset = Math.Max(0, q.Offset);
         if (offset >= totalSize)
         {
@@ -353,7 +373,7 @@ internal sealed partial class PhoneHost
             return;
         }
 
-        int requested = Math.Clamp(q.Length <= 0 ? 524288 : q.Length, 1, 2 * 1024 * 1024);
+        int requested = Math.Clamp(q.Length <= 0 ? 1024 * 1024 : q.Length, 1, 4 * 1024 * 1024);
         int toRead = (int)Math.Min(requested, totalSize - offset);
 
         context.Response.StatusCode = 200;
@@ -370,7 +390,7 @@ internal sealed partial class PhoneHost
             FileShare.ReadWrite | FileShare.Delete,
             128 * 1024,
             FileOptions.Asynchronous | FileOptions.RandomAccess);
-        fs.Seek(offset, SeekOrigin.Begin);
+        fs.Seek(baseOffset + offset, SeekOrigin.Begin);
 
         var buffer = new byte[Math.Min(toRead, 128 * 1024)];
         int remaining = toRead;

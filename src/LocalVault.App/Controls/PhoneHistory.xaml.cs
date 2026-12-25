@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using LocalVault.App.Dialogs;
 using SymbolRegular = Wpf.Ui.Controls.SymbolRegular;
 using ControlAppearance = Wpf.Ui.Controls.ControlAppearance;
 using Entry = LocalVault.Core.Sync.PhoneStore.ActivityEntry;
@@ -55,7 +56,7 @@ public partial class PhoneHistory : UserControl
         ((Button)Filters.Children[3]).Content = $"Lỗi & Cảnh báo ({rows.Count(e => e.Error)})";
         error = rows.FirstOrDefault(e => e.Error);
         Warning.Visibility = error == null ? Visibility.Collapsed : Visibility.Visible;
-        ErrorText.Text = error == null ? "" : $"Lỗi gần nhất  {error.Time} — {error.Message}";
+        ErrorText.Text = error == null ? "" : $"Lỗi gần nhất  {error.Time} — {FormatFriendlyError(error.Message)}";
         Draw();
     }
 
@@ -117,7 +118,7 @@ public partial class PhoneHistory : UserControl
                 : system ? ("Thiết bị", SymbolRegular.Desktop16, green)
                 : Has("đã sao lưu") ? ("Hoàn tất", SymbolRegular.CheckmarkCircle16, green)
                 : ("Thông tin", SymbolRegular.Info16, blue);
-            data.Add(new Row(entry, day, valid ? time.ToString("HH:mm:ss") : entry.Time, category,
+            data.Add(new Row(entry with { Message = FormatFriendlyError(entry.Message) }, day, valid ? time.ToString("HH:mm:ss") : entry.Time, category,
                 state, icon, new SolidColorBrush(color), new SolidColorBrush(Color.FromArgb(34,color.R,color.G,color.B))));
             count++;
         }
@@ -133,8 +134,29 @@ public partial class PhoneHistory : UserControl
         DateFilter.SelectedDate = null;
         Draw();
     }
-    void Details(Entry entry) => System.Windows.MessageBox.Show(Window.GetWindow(this),
-        entry.Time + "\n" + entry.Message,"Chi tiết hoạt động");
+    internal static string FormatFriendlyError(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return message;
+        if (message.Contains("Attempted to perform an unauthorized operation", StringComparison.OrdinalIgnoreCase))
+            return "Không đủ quyền truy cập thao tác này (Windows từ chối quyền ghi/đọc). Hãy kiểm tra quyền truy cập thư mục kho hoặc thử kết nối lại.";
+        if (message.Contains("Access to the path", StringComparison.OrdinalIgnoreCase) && message.Contains("is denied", StringComparison.OrdinalIgnoreCase))
+            return "Không có quyền truy cập tệp hoặc thư mục (Access denied). Hãy kiểm tra quyền ghi của ổ đĩa kho.";
+        if (message.Contains("The process cannot access the file", StringComparison.OrdinalIgnoreCase))
+            return "Tệp đang được chương trình khác sử dụng nên chưa thể đọc/ghi.";
+        if (message.Contains("The operation was canceled", StringComparison.OrdinalIgnoreCase) || message.Contains("A task was canceled", StringComparison.OrdinalIgnoreCase))
+            return "Thao tác đã bị hủy hoặc hết thời gian chờ kết nối.";
+        if (message.Contains("No such host is known", StringComparison.OrdinalIgnoreCase) || message.Contains("A connection attempt failed", StringComparison.OrdinalIgnoreCase))
+            return "Không thể kết nối tới điện thoại. Hãy kiểm tra mạng Wi-Fi hoặc cáp USB.";
+        return message;
+    }
+
+    void Details(Entry entry) => ModernMessageDialog.ShowInfo(
+        Window.GetWindow(this),
+        title: "Chi tiết hoạt động",
+        headline: FormatFriendlyError(entry.Message),
+        subtitle: $"Thời gian: {entry.Time}",
+        kind: entry.Error ? ModernDialogKind.Warning : ModernDialogKind.Info,
+        okText: "Đóng");
     void ShowError(object sender, RoutedEventArgs e) { if (error != null) Details(error); }
     void ShowDetails(object sender, MouseButtonEventArgs e)
     {
@@ -145,9 +167,15 @@ public partial class PhoneHistory : UserControl
         if (rows.Length == 0) return;
         long through = rows[0].Id;
         var owner = Window.GetWindow(this);
-        if (System.Windows.MessageBox.Show(owner,"Xóa lịch sử hoạt động của thiết bị này? Ảnh và tiến độ sẽ được giữ lại.",
-            "Xóa lịch sử", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        if (!ModernMessageDialog.ShowConfirm(
+            owner,
+            title: "Xóa lịch sử",
+            headline: "Xóa lịch sử hoạt động của thiết bị này?",
+            subtitle: "Ảnh và tiến độ sao lưu sẽ được giữ nguyên.",
+            kind: ModernDialogKind.Warning,
+            confirmText: "Xóa lịch sử",
+            cancelText: "Hủy")) return;
         try { clear(through); Reload(); }
-        catch (Exception ex) { System.Windows.MessageBox.Show(owner, ex.Message); }
+        catch (Exception ex) { ModernMessageDialog.ShowError(owner, FormatFriendlyError(ex.Message), "Xóa lịch sử"); }
     }
 }

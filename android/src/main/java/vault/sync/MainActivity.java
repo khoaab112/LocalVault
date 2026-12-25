@@ -349,7 +349,10 @@ public class MainActivity extends Activity {
         if(index==1 && libraryTab!=null)libraryTab.onTabShown();
         rendered=null;render();
     }
-    @Override public void onBackPressed(){if(tab!=0)go(0);else super.onBackPressed();}
+    @Override public void onBackPressed(){
+        if(tab==1 && libraryTab!=null && libraryTab.handleBack())return;
+        if(tab!=0)go(0);else super.onBackPressed();
+    }
     String size(long n){return android.text.format.Formatter.formatShortFileSize(this,n);}
     String fmt(long time,String pattern){return new java.text.SimpleDateFormat(pattern,Locale.getDefault()).format(new Date(time));}
     void pickDate(){

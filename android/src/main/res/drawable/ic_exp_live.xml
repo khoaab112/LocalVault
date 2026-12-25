@@ -1,0 +1,34 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Center solid dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,9.2A2.8,2.8 0 1,0 12,14.8A2.8,2.8 0 1,0 12,9.2z" />
+    <!-- Inner solid ring -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.7"
+        android:pathData="M12,6.2A5.8,5.8 0 1,0 12,17.8A5.8,5.8 0 1,0 12,6.2z" />
+    <!-- Outer dotted ring (16 dots around r=9.2) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,2.1a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M15.5,2.8a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M18.5,4.8a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M20.4,7.8a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M21.1,11.1a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M20.4,14.5a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M18.5,17.5a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M15.5,19.4a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M12,20.1a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M8.5,19.4a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M5.5,17.5a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M3.6,14.5a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M2.9,11.1a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M3.6,7.8a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M5.5,4.8a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z
+                          M8.5,2.8a0.9,0.9 0 1,0 0,1.8a0.9,0.9 0 1,0 0,-1.8z" />
+</vector>

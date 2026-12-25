@@ -53,7 +53,11 @@ public record BrowseExploreSummary(
     int LivePhotosCount,
     BrowseAlbumItem[] Albums,
     BrowseExploreGroup[] People,
-    BrowseExploreGroup[] Places);
+    BrowseExploreGroup[] Places,
+    int PhotosCount = 0,
+    int LockedCount = 0,
+    int TrashCount = 0,
+    int ArchivedCount = 0);
 
 public record BrowseMediaItem(
     long Id,
@@ -301,8 +305,9 @@ public sealed partial class PhoneStore
         if (!perm.Enabled) return false;
 
         var item = vault.Repository.GetMediaById(mediaId);
-        if (item == null || item.IsLocked || item.TrashedAtUtc != null) return false;
+        if (item == null) return false;
         if (perm.Mode == "all") return true;
+        if (item.IsLocked || item.TrashedAtUtc != null) return false;
         if (perm.Mode != "albums" || perm.AlbumIds.Length == 0) return false;
 
         string idList = string.Join(",", perm.AlbumIds);
@@ -418,9 +423,29 @@ public sealed partial class PhoneStore
         using var db = vault.ConnectionFactory.OpenConnection();
         var parameters = new Dictionary<string, object>();
 
-        if (filter == "videos")
+        if (filter == "photos")
+        {
+            whereParts.Add("m.media_type = 0");
+        }
+        else if (filter == "videos")
         {
             whereParts.Add("m.media_type = 1");
+        }
+        else if (filter == "locked")
+        {
+            if (perm.Mode != "all")
+                throw new UnauthorizedAccessException("Thư mục khóa chỉ khả dụng khi cấp quyền toàn bộ thư viện.");
+            whereParts[0] = "m.trashed_at_utc IS NULL AND COALESCE(m.is_locked, 0) = 1";
+        }
+        else if (filter == "trash")
+        {
+            if (perm.Mode != "all")
+                throw new UnauthorizedAccessException("Thùng rác chỉ khả dụng khi cấp quyền toàn bộ thư viện.");
+            whereParts[0] = "m.trashed_at_utc IS NOT NULL AND COALESCE(m.is_locked, 0) = 0";
+        }
+        else if (filter == "archive")
+        {
+            whereParts.Add("COALESCE(m.is_archived, 0) = 1");
         }
         else if (filter == "favorites")
         {
@@ -596,7 +621,7 @@ public sealed partial class PhoneStore
         if (!perm.Enabled) throw new UnauthorizedAccessException("Thiết bị chưa được cấp quyền xem thư viện.");
 
         string scope = BuildBrowseScopeWhere(perm, "m");
-        int favs = 0, vids = 0, shots = 0, docs = 0, lives = 0;
+        int favs = 0, vids = 0, shots = 0, docs = 0, lives = 0, photos = 0, locked = 0, trash = 0, archived = 0;
 
         using var db = vault.ConnectionFactory.OpenConnection();
         using (var c = db.CreateCommand())
@@ -607,7 +632,9 @@ public sealed partial class PhoneStore
                     SUM(CASE WHEN m.media_type = 1 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN COALESCE(m.screenshot_dismissed, 0) = 0 AND (m.original_file_name LIKE '%screenshot%' COLLATE NOCASE OR m.original_file_name LIKE '%screen_%' COLLATE NOCASE OR m.original_file_name LIKE '%anh chup%' COLLATE NOCASE OR m.original_file_name LIKE '%ảnh chụp%' COLLATE NOCASE) THEN 1 ELSE 0 END),
                     SUM(CASE WHEN COALESCE(m.is_document, 0) = 1 THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN m.media_type = 2 THEN 1 ELSE 0 END)
+                    SUM(CASE WHEN m.media_type = 2 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN m.media_type = 0 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN COALESCE(m.is_archived, 0) = 1 THEN 1 ELSE 0 END)
                 FROM media_items m
                 WHERE {scope};
                 """;
@@ -619,6 +646,24 @@ public sealed partial class PhoneStore
                 shots = r.IsDBNull(2) ? 0 : r.GetInt32(2);
                 docs = r.IsDBNull(3) ? 0 : r.GetInt32(3);
                 lives = r.IsDBNull(4) ? 0 : r.GetInt32(4);
+                photos = r.IsDBNull(5) ? 0 : r.GetInt32(5);
+                archived = r.IsDBNull(6) ? 0 : r.GetInt32(6);
+            }
+        }
+
+        if (perm.Mode == "all")
+        {
+            using (var lc = db.CreateCommand())
+            {
+                lc.CommandText = "SELECT COUNT(*) FROM media_items m WHERE m.trashed_at_utc IS NULL AND COALESCE(m.is_locked, 0) = 1;";
+                var obj = lc.ExecuteScalar();
+                locked = obj == null || obj == DBNull.Value ? 0 : Convert.ToInt32(obj);
+            }
+            using (var tc = db.CreateCommand())
+            {
+                tc.CommandText = "SELECT COUNT(*) FROM media_items m WHERE m.trashed_at_utc IS NOT NULL AND COALESCE(m.is_locked, 0) = 0;";
+                var obj = tc.ExecuteScalar();
+                trash = obj == null || obj == DBNull.Value ? 0 : Convert.ToInt32(obj);
             }
         }
 
@@ -681,7 +726,11 @@ public sealed partial class PhoneStore
             favs, vids, shots, docs, lives,
             albums.Take(16).ToArray(),
             people.ToArray(),
-            places.ToArray());
+            places.ToArray(),
+            photos,
+            locked,
+            trash,
+            archived);
     }
 
     public AuthorizedBrowseMedia AuthorizeBrowseMedia(Phone phone, long mediaId)

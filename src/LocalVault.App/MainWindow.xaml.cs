@@ -127,9 +127,13 @@ public sealed class QueueTaskRowViewModel : INotifyPropertyChanged
     public Visibility DetailLineVisibility { get; private set; } = Visibility.Visible;
     public Visibility ReportPillsVisibility { get; private set; } = Visibility.Collapsed;
     public string ReportImportedText { get; private set; } = string.Empty;
+    public Visibility ReportImportedVisibility { get; private set; } = Visibility.Collapsed;
     public string ReportDuplicatesText { get; private set; } = string.Empty;
+    public Visibility ReportDuplicatesVisibility { get; private set; } = Visibility.Collapsed;
     public string ReportRejectedText { get; private set; } = string.Empty;
+    public Visibility ReportRejectedVisibility { get; private set; } = Visibility.Collapsed;
     public string ReportFailedText { get; private set; } = string.Empty;
+    public Visibility ReportFailedVisibility { get; private set; } = Visibility.Collapsed;
     public string MetricsLine { get; private set; } = string.Empty;
     public Visibility MetricsVisibility => string.IsNullOrWhiteSpace(MetricsLine) ? Visibility.Collapsed : Visibility.Visible;
     public double ProgressPercent { get; private set; }
@@ -252,7 +256,12 @@ public sealed class QueueTaskRowViewModel : INotifyPropertyChanged
         }
         else if (task.Report is { } r)
         {
-            ReportPillsVisibility = Visibility.Visible;
+            ReportImportedVisibility = r.ImportedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+            ReportDuplicatesVisibility = r.DuplicatePendingCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+            ReportRejectedVisibility = r.RejectedInvalidCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+            ReportFailedVisibility = r.FailedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+            bool anyPill = r.ImportedCount > 0 || r.DuplicatePendingCount > 0 || r.RejectedInvalidCount > 0 || r.FailedCount > 0;
+            ReportPillsVisibility = anyPill ? Visibility.Visible : Visibility.Collapsed;
             DetailLineVisibility = Visibility.Collapsed;
             ReportImportedText = Strings.T($"Nhập mới: {r.ImportedCount:N0}", $"Imported: {r.ImportedCount:N0}");
             ReportDuplicatesText = Strings.T($"Trùng chờ duyệt: {r.DuplicatePendingCount:N0}", $"Duplicates: {r.DuplicatePendingCount:N0}");
@@ -307,9 +316,13 @@ public sealed class ImportHistoryRowViewModel
     public Brush SourceIconForeground { get; }
     public string TimeSummary { get; }
     public string TotalText { get; }
+    public Visibility TotalVisibility { get; }
     public string ImportedText { get; }
+    public Visibility ImportedVisibility { get; }
     public string DuplicatesText { get; }
+    public Visibility DuplicatesVisibility { get; }
     public string FailedText { get; }
+    public Visibility FailedVisibility { get; }
 
     public ImportHistoryRowViewModel(ImportJob job)
     {
@@ -425,9 +438,13 @@ public sealed class ImportHistoryRowViewModel
         TimeSummary = $"{localStart:dd/MM/yyyy HH:mm}{durText}";
 
         TotalText = Strings.T($"Tổng: {job.TotalFiles:N0}", $"Total: {job.TotalFiles:N0}");
+        TotalVisibility = job.TotalFiles > 0 ? Visibility.Visible : Visibility.Collapsed;
         ImportedText = Strings.T($"Nhập mới: {job.ImportedCount:N0}", $"Imported: {job.ImportedCount:N0}");
+        ImportedVisibility = job.ImportedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
         DuplicatesText = Strings.T($"Trùng chờ duyệt: {job.DuplicateCount:N0}", $"Duplicates: {job.DuplicateCount:N0}");
+        DuplicatesVisibility = job.DuplicateCount > 0 ? Visibility.Visible : Visibility.Collapsed;
         FailedText = Strings.T($"Lỗi: {job.FailedCount:N0}", $"Failed: {job.FailedCount:N0}");
+        FailedVisibility = job.FailedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 }
 
@@ -4404,18 +4421,22 @@ public partial class MainWindow : FluentWindow
             case "people":
                 mainIcon = SymbolRegular.People24;
                 secondaryIcon = SymbolRegular.Person24;
-                badgeIcon = SymbolRegular.Sparkle16;
-                accent = Color.FromRgb(139, 92, 246);
-                title = Strings.T("Chưa có khuôn mặt nào được nhóm", "No people grouped yet");
+                badgeIcon = _session.AiScanner.HasFaceModels ? SymbolRegular.Sparkle16 : SymbolRegular.Warning16;
+                accent = _session.AiScanner.HasFaceModels ? Color.FromRgb(139, 92, 246) : Color.FromRgb(245, 158, 11);
+                title = _session.AiScanner.HasFaceModels
+                    ? Strings.T("Chưa có khuôn mặt nào được nhóm", "No people grouped yet")
+                    : Strings.T("Chưa có mô hình nhận diện khuôn mặt", "Face AI models not installed");
                 subtitle = _session.AiScanner.HasFaceModels
                     ? Strings.T(
                         "Bấm \"Quét AI ngay\" để nhận diện và gom nhóm khuôn mặt từ toàn bộ ảnh/video trong kho — xử lý 100% cục bộ bằng ONNX Runtime (DirectML/CPU).",
                         "Click \"Scan AI now\" to detect and group faces locally via ONNX Runtime (DirectML/CPU).")
                     : Strings.T(
-                        "Chưa tìm thấy file model AI khuôn mặt trong thư mục models/faces/ (det_500m.onnx & w600k_mbf.onnx).",
-                        "Face AI models not found in models/faces/ (det_500m.onnx & w600k_mbf.onnx).");
+                        "Chưa thể nhận diện khuôn mặt vì thiếu mô hình AI. Hãy đặt tệp det_500m.onnx và w600k_mbf.onnx (~16 MB) vào thư mục models/faces/ trong kho để bật Quét AI.",
+                        "Cannot group people yet because face AI models are missing. Place det_500m.onnx and w600k_mbf.onnx (~16 MB) into models/faces/ to enable AI Scan.");
                 primaryButtonText = _session.AiScanner.HasFaceModels ? Strings.T("Quét AI ngay", "Scan AI now") : null;
                 primaryButtonIcon = SymbolRegular.Sparkle20;
+                if (!_session.AiScanner.HasFaceModels)
+                    hint = string.Empty;
                 break;
 
             case "pets":
@@ -4595,6 +4616,14 @@ public partial class MainWindow : FluentWindow
         {
             BtnEmptyStatePrimary.Visibility = Visibility.Collapsed;
         }
+
+        // Tránh lặp cảnh báo thiếu mô hình AI/OCR giữa banner trên cùng và trạng thái rỗng ở giữa
+        if (_currentSection == "people" && !_session.AiScanner.IsRunning && !_session.AiScanner.HasFaceModels)
+            AiPeoplePetsBanner.Visibility = Visibility.Collapsed;
+        else if (_currentSection == "pets" && !_session.AiScanner.IsRunning && !_session.AiScanner.HasPetModels)
+            AiPeoplePetsBanner.Visibility = Visibility.Collapsed;
+        else if (_currentSection == "documents" && !_session.DocumentScanner.IsRunning && !_session.DocumentScanner.HasOcrModels)
+            AiPeoplePetsBanner.Visibility = Visibility.Collapsed;
     }
 
     private void OnTopCreateClick(object sender, RoutedEventArgs e)
@@ -10807,9 +10836,6 @@ public partial class MainWindow : FluentWindow
 
     private void OnUpdatePillClick(object sender, RoutedEventArgs e)
     {
-        if (_availableUpdate is null)
-            return;
-
         var dlg = new AppUpdateDialog(_session, _availableUpdate)
         {
             Owner = this
@@ -11056,7 +11082,7 @@ public partial class MainWindow : FluentWindow
                 if (!AiScanProgressBar.IsIndeterminate)
                     AiScanProgressBar.Value = p.ProgressPercent;
             }
-            else if (!hasModels)
+            else if (!hasModels && EmptyStatePanel.Visibility != Visibility.Visible)
             {
                 AiPeoplePetsBanner.Visibility = Visibility.Visible;
                 AiScanProgressBar.Visibility = Visibility.Collapsed;
@@ -11795,7 +11821,7 @@ public partial class MainWindow : FluentWindow
                 if (!AiScanProgressBar.IsIndeterminate)
                     AiScanProgressBar.Value = p.ProgressPercent;
             }
-            else if (!hasModels)
+            else if (!hasModels && EmptyStatePanel.Visibility != Visibility.Visible)
             {
                 AiPeoplePetsBanner.Visibility = Visibility.Visible;
                 AiScanProgressBar.Visibility = Visibility.Collapsed;

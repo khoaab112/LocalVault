@@ -86,11 +86,13 @@ public partial class ImportReportDialog : Window
         {
             TotalProcessedCountText.Text = r.TotalSourceMediaFiles.ToString("N0");
 
-            ImportedCountText.Text = r.ImportedCount.ToString("N0");
-            ImportedPillText.Text = $"+{r.ImportedCount}";
+            ImportedCountText.Text = "0";
+            ImportedCountText.Visibility = r.ImportedCount > 0 ? Visibility.Collapsed : Visibility.Visible;
+            ImportedPillText.Text = $"+{r.ImportedCount:N0}";
             ImportedPill.Visibility = r.ImportedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-            DuplicateCountText.Text = r.DuplicatePendingCount.ToString("N0");
+            DuplicateCountText.Text = "0";
+            DuplicateCountText.Visibility = r.DuplicatePendingCount > 0 ? Visibility.Collapsed : Visibility.Visible;
             DuplicatePillText.Text = r.DuplicatePendingCount.ToString("N0");
             DuplicatePill.Visibility = r.DuplicatePendingCount > 0 ? Visibility.Visible : Visibility.Collapsed;
 
@@ -98,23 +100,14 @@ public partial class ImportReportDialog : Window
             DeferredStoredText.Text = r.DeferredMetadataStoredCount.ToString("N0");
             AmbiguousCountText.Text = r.AmbiguousMetadataCount.ToString("N0");
 
-            FailedCountText.Text = r.FailedCount.ToString("N0");
+            FailedCountText.Text = "0";
+            FailedCountText.Visibility = r.FailedCount > 0 ? Visibility.Collapsed : Visibility.Visible;
             FailedPillText.Text = r.FailedCount.ToString("N0");
-            if (r.FailedCount > 0)
-            {
-                FailedPill.Background = new SolidColorBrush(Color.FromRgb(254, 226, 226));
-                FailedPillText.Foreground = new SolidColorBrush(Color.FromRgb(220, 38, 38));
-            }
-            else
-            {
-                FailedPill.Background = new SolidColorBrush(Color.FromRgb(220, 252, 231));
-                FailedPillText.Foreground = new SolidColorBrush(Color.FromRgb(21, 128, 61));
-            }
+            FailedPill.Visibility = r.FailedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
 
             if (r.RejectedInvalidCount > 0)
             {
                 RejectedSummaryRow.Visibility = Visibility.Visible;
-                RejectedCountText.Text = r.RejectedInvalidCount.ToString("N0");
                 RejectedPillText.Text = r.RejectedInvalidCount.ToString("N0");
             }
 
@@ -149,12 +142,13 @@ public partial class ImportReportDialog : Window
         else if (!string.IsNullOrWhiteSpace(errorMessage))
         {
             TotalProcessedCountText.Text = "0";
+            ImportedCountText.Visibility = Visibility.Visible;
             ImportedPill.Visibility = Visibility.Collapsed;
+            DuplicateCountText.Visibility = Visibility.Visible;
             DuplicatePill.Visibility = Visibility.Collapsed;
-            FailedCountText.Text = "1";
+            FailedCountText.Visibility = Visibility.Collapsed;
             FailedPillText.Text = "1";
-            FailedPill.Background = new SolidColorBrush(Color.FromRgb(254, 226, 226));
-            FailedPillText.Foreground = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+            FailedPill.Visibility = Visibility.Visible;
 
             DetailsBox.Background = new SolidColorBrush(Color.FromRgb(254, 242, 242));
             DetailsBox.BorderBrush = new SolidColorBrush(Color.FromRgb(254, 202, 202));

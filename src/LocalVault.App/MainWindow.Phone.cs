@@ -7,6 +7,8 @@ using System.Windows.Threading;
 using LocalVault.Core.Sync;
 using LocalVault.Wpd;
 using LocalVault.App.Localization;
+using LocalVault.App.Dialogs;
+using LocalVault.App.Controls;
 using QRCoder;
 using ControlAppearance = Wpf.Ui.Controls.ControlAppearance;
 using SymbolIcon = Wpf.Ui.Controls.SymbolIcon;
@@ -301,7 +303,7 @@ public partial class MainWindow
             _phoneHost.TogglePause(p);
             RefreshPhoneQueue();
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Đồng bộ điện thoại"); }
+        catch (Exception ex) { ModernMessageDialog.ShowError(this, PhoneHistory.FormatFriendlyError(ex.Message), "Đồng bộ điện thoại"); }
     }
 
     void CancelPhoneDownloadJob(object sender, RoutedEventArgs e)
@@ -316,7 +318,7 @@ public partial class MainWindow
             _jobsChanged = true;
             RefreshPhoneQueue();
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Tải về điện thoại"); }
+        catch (Exception ex) { ModernMessageDialog.ShowError(this, PhoneHistory.FormatFriendlyError(ex.Message), "Tải về điện thoại"); }
     }
 
     void RetryPhoneDownloadJob(object sender, RoutedEventArgs e)
@@ -330,7 +332,7 @@ public partial class MainWindow
             _jobsChanged = true;
             RefreshPhoneQueue();
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Tải về điện thoại"); }
+        catch (Exception ex) { ModernMessageDialog.ShowError(this, PhoneHistory.FormatFriendlyError(ex.Message), "Tải về điện thoại"); }
     }
 
     void DismissPhoneDownloadJob(object sender, RoutedEventArgs e)
@@ -342,7 +344,7 @@ public partial class MainWindow
             _jobsChanged = true;
             RefreshPhoneQueue();
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Tải về điện thoại"); }
+        catch (Exception ex) { ModernMessageDialog.ShowError(this, PhoneHistory.FormatFriendlyError(ex.Message), "Tải về điện thoại"); }
     }
 
     void WatchUsb(PhoneHost host)
@@ -434,7 +436,7 @@ public partial class MainWindow
             new PhonesWindow(host, _session) { Owner = this }.ShowDialog();
             RefreshPhoneQueue();
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Đồng bộ điện thoại"); }
+        catch (Exception ex) { ModernMessageDialog.ShowError(this, PhoneHistory.FormatFriendlyError(ex.Message), "Đồng bộ điện thoại"); }
         finally { BtnPhone.IsEnabled = true; }
     }
 }
@@ -484,7 +486,7 @@ internal sealed class PhonesWindow : Window
             Content = caption, Appearance = appearance, CornerRadius = new CornerRadius(7),
             Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(0, 6, 8, 6)
         };
-        button.Click += (_, _) => { try { action(); Update(); } catch (Exception ex) { MessageBox.Show(this, ex.Message); } };
+        button.Click += (_, _) => { try { action(); Update(); } catch (Exception ex) { ModernMessageDialog.ShowError(this, PhoneHistory.FormatFriendlyError(ex.Message), "Đồng bộ điện thoại"); } };
         return button;
     }
 
@@ -526,8 +528,13 @@ internal sealed class PhonesWindow : Window
         void Remove(PhoneStore.Revocation? row)
         {
             var title = row == null ? "Xóa tất cả lịch sử thu hồi?" : $"Xóa lần thu hồi của {row.Name}?";
-            if (MessageBox.Show(this, title + "\nẢnh, cấu hình sao lưu và quyền kết nối không thay đổi.",
-                "Lịch sử thu hồi", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            if (!ModernMessageDialog.ShowConfirm(this,
+                title: "Lịch sử thu hồi",
+                headline: title,
+                subtitle: "Ảnh, cấu hình sao lưu và quyền kết nối không thay đổi.",
+                kind: ModernDialogKind.Warning,
+                confirmText: "Xóa",
+                cancelText: "Hủy")) return;
             if (row == null) host.Store.ClearRevocations(rows[0].Id);
             else host.Store.DeleteRevocation(row.Id);
         }
@@ -687,7 +694,7 @@ internal sealed class PhonesWindow : Window
                 if (startup.IsChecked == true) settings.SetValue("LocalVault", command);
                 else if (settings.GetValue("LocalVault") as string == command) settings.DeleteValue("LocalVault", false);
             }
-            catch (Exception ex) { startup.IsChecked = false; MessageBox.Show(this, ex.Message); }
+            catch (Exception ex) { startup.IsChecked = false; ModernMessageDialog.ShowError(this, PhoneHistory.FormatFriendlyError(ex.Message), "Khởi động cùng Windows"); }
         };
         options.Children.Add(startup);
         if (!App.UsbDemo) head.Children.Add(options);
@@ -1004,7 +1011,7 @@ internal sealed class PhonesWindow : Window
         var actions=new WrapPanel();
         actions.Children.Add(ActionButton("Hủy kết nối",LeavePairing));
         actions.Children.Add(ActionButton("Sao chép mã",()=>{
-            if(DateTime.UtcNow>=expires){MessageBox.Show(this,"Hãy tạo mã mới.");return;}
+            if(DateTime.UtcNow>=expires){ModernMessageDialog.ShowInfo(this, title: "Ghép Wi-Fi", headline: "Mã kết nối đã hết hạn", kind: ModernDialogKind.Info, subtitle: "Hãy tạo mã mới để tiếp tục.");return;}
             Clipboard.SetText(invitation);
             tip.Text="Đã sao chép mã một lần. Chỉ dán trên điện thoại của bạn.";
         }));
@@ -1037,7 +1044,7 @@ internal sealed class PhonesWindow : Window
     async void ShowCode()
     {
         try { await host.Start(); }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message); return; }
+        catch (Exception ex) { ModernMessageDialog.ShowError(this, PhoneHistory.FormatFriendlyError(ex.Message), "Ghép Wi-Fi"); return; }
         draft.Clear();
         revokedTab=false;
         expires=DateTime.UtcNow.AddMinutes(3);
@@ -1340,32 +1347,55 @@ internal sealed class PhonesWindow : Window
                 tool.FontSize=14;
                 tool.VerticalContentAlignment=VerticalAlignment.Center;
                 tool.Margin=new Thickness(0,6,8,4);
-                var (bg,hover)=id switch {
-                    "pause" => p.Paused
-                        ? (Color.FromRgb(22,163,74), Color.FromRgb(21,128,61))
-                        : (Color.FromRgb(245,158,11), Color.FromRgb(217,119,6)),
-                    "scan" => (Color.FromRgb(37,99,235), Color.FromRgb(29,78,216)),
-                    "folders" => (Color.FromRgb(180,108,10), Color.FromRgb(146,84,8)),
-                    "browse" => (Color.FromRgb(13,148,136), Color.FromRgb(15,118,110)),
-                    "history" => (Color.FromRgb(67,70,168), Color.FromRgb(55,58,145)),
-                    "unlink" => (Color.FromRgb(239,68,68), Color.FromRgb(220,38,38)),
-                    _ => (Color.FromRgb(185,28,28), Color.FromRgb(153,27,27))
-                };
-                tool.Background=new SolidColorBrush(bg);
-                tool.MouseOverBackground=new SolidColorBrush(hover);
-                tool.Foreground=Brushes.White;
-                tool.CornerRadius=new CornerRadius(10);
-                tool.Padding=new Thickness(14,0,14,0);
-                if(active==id)
+                bool isActive = active == id;
+                bool isDanger = id is "unlink" or "revoke";
+                bool isPrimary = id == "pause" && p.Paused;
+                Color bg, hover, fg, border;
+                if (isPrimary)
                 {
-                    tool.BorderThickness=new Thickness(1.5);
-                    tool.BorderBrush=new SolidColorBrush(Color.FromArgb(200,255,255,255));
+                    bg = Color.FromRgb(22, 163, 74);
+                    hover = Color.FromRgb(21, 128, 61);
+                    fg = Colors.White;
+                    border = bg;
+                }
+                else if (isDanger)
+                {
+                    if (isActive)
+                    {
+                        bg = Color.FromRgb(220, 38, 38);
+                        hover = Color.FromRgb(185, 28, 28);
+                        fg = Colors.White;
+                        border = bg;
+                    }
+                    else
+                    {
+                        bg = dark ? Color.FromRgb(59, 24, 28) : Color.FromRgb(254, 242, 242);
+                        hover = dark ? Color.FromRgb(76, 29, 36) : Color.FromRgb(254, 226, 226);
+                        fg = dark ? Color.FromRgb(252, 165, 165) : Color.FromRgb(220, 38, 38);
+                        border = dark ? Color.FromRgb(127, 29, 29) : Color.FromRgb(254, 202, 202);
+                    }
+                }
+                else if (isActive)
+                {
+                    bg = dark ? Color.FromRgb(30, 58, 95) : Color.FromRgb(219, 234, 254);
+                    hover = dark ? Color.FromRgb(37, 73, 118) : Color.FromRgb(191, 219, 254);
+                    fg = dark ? Color.FromRgb(147, 197, 253) : Color.FromRgb(29, 78, 216);
+                    border = dark ? Color.FromRgb(59, 130, 246) : Color.FromRgb(147, 197, 253);
                 }
                 else
                 {
-                    tool.BorderThickness=new Thickness(0);
-                    tool.BorderBrush=tool.Background;
+                    bg = dark ? Color.FromRgb(38, 44, 54) : Color.FromRgb(241, 245, 249);
+                    hover = dark ? Color.FromRgb(48, 56, 70) : Color.FromRgb(226, 232, 240);
+                    fg = dark ? Color.FromRgb(226, 232, 240) : Color.FromRgb(30, 41, 59);
+                    border = dark ? Color.FromRgb(59, 68, 84) : Color.FromRgb(203, 213, 225);
                 }
+                tool.Background = new SolidColorBrush(bg);
+                tool.MouseOverBackground = new SolidColorBrush(hover);
+                tool.Foreground = new SolidColorBrush(fg);
+                tool.CornerRadius = new CornerRadius(10);
+                tool.Padding = new Thickness(14, 0, 14, 0);
+                tool.BorderThickness = new Thickness(isPrimary ? 0 : 1);
+                tool.BorderBrush = new SolidColorBrush(border);
                 buttons.Children.Add(tool);
             }
             Tool("pause", p.Paused ? "Tiếp tục sao lưu" : "Tạm dừng", () =>
@@ -1374,7 +1404,7 @@ internal sealed class PhonesWindow : Window
                 if (current.Revoked || current.Paused != p.Paused) return;
                 if (p.Paused && draft.Keys.Any(k => k.Item1 == p.Id))
                 {
-                    MessageBox.Show(this,"Hãy lưu lựa chọn thư mục trước khi tiếp tục.");
+                    ModernMessageDialog.ShowInfo(this, title: "Đồng bộ điện thoại", headline: "Chưa lưu lựa chọn thư mục", kind: ModernDialogKind.Warning, subtitle: "Hãy lưu lựa chọn thư mục trước khi tiếp tục sao lưu.");
                     return;
                 }
                 if (current.Paused) { coverRead?.Cancel(); requestedCovers.Clear(); }
@@ -1391,7 +1421,13 @@ internal sealed class PhonesWindow : Window
             Tool("history", "Lịch sử");
             if(bound) Tool("unlink","Quên thiết bị USB",() =>
             {
-                if(MessageBox.Show(this,"Quên thiết bị USB với "+p.Name+"? Dữ liệu và liên kết Wi-Fi được giữ nguyên.","LocalVault",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;
+                if (!ModernMessageDialog.ShowConfirm(this,
+                    title: "Quên thiết bị USB",
+                    headline: $"Quên thiết bị USB với {p.Name}?",
+                    subtitle: "Dữ liệu đã sao lưu và liên kết Wi-Fi sẽ được giữ nguyên.",
+                    kind: ModernDialogKind.Warning,
+                    confirmText: "Quên thiết bị USB",
+                    cancelText: "Hủy")) return;
                 host.ForgetUsb(p.Id);
             });
             Tool("revoke", "Thu hồi");
@@ -1414,9 +1450,13 @@ internal sealed class PhonesWindow : Window
                 var message = p.Paused ? "Đã yêu cầu quét lại. Chọn Tiếp tục để bắt đầu." : "Đã gửi yêu cầu đối chiếu lại các thư mục đã chọn.";
                 var retry = ActionButton("Sao lưu lại tệp đã xóa", () =>
                 {
-                    if (MessageBox.Show(this,
-                        "Sao lưu lại các tệp đã xóa vĩnh viễn trên PC nếu bản gốc vẫn còn trong thư mục đã chọn trên điện thoại?\n\nTệp còn trong Thùng rác cần được khôi phục từ Thùng rác.",
-                        "Sao lưu lại", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                    if (!ModernMessageDialog.ShowConfirm(this,
+                        title: "Sao lưu lại",
+                        headline: "Sao lưu lại các tệp đã xóa vĩnh viễn trên PC?",
+                        subtitle: "Ứng dụng sẽ sao lưu lại nếu bản gốc vẫn còn trong thư mục đã chọn trên điện thoại. Tệp đang nằm trong Thùng rác cần được khôi phục từ Thùng rác.",
+                        kind: ModernDialogKind.Question,
+                        confirmText: "Sao lưu lại",
+                        cancelText: "Hủy")) return;
                     coverRead?.Cancel();
                     requestedCovers.Clear();
                     host.ReimportDeleted(p.Id);
@@ -1729,7 +1769,7 @@ internal sealed class PhonesWindow : Window
             long[] albumsToSave = modeToSave == "albums" ? draftSet.ToArray() : [];
             if (modeToSave == "albums" && albumsToSave.Length == 0)
             {
-                MessageBox.Show(this, "Hãy chọn ít nhất 1 album hoặc chuyển sang chế độ Tắt / Toàn bộ thư viện thông thường.", "Quyền xem thư viện");
+                ModernMessageDialog.ShowInfo(this, title: "Quyền xem thư viện", headline: "Chưa chọn album nào", kind: ModernDialogKind.Warning, subtitle: "Hãy chọn ít nhất 1 album hoặc chuyển sang chế độ Tắt / Toàn bộ thư viện thông thường.");
                 return;
             }
             var res = host.Store.SetBrowsePermission(p.Id, modeToSave, albumsToSave);
