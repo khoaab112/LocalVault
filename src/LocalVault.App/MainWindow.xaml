@@ -665,6 +665,18 @@
                             </StackPanel>
 
                             <WrapPanel Grid.Column="1" HorizontalAlignment="Right" Margin="8,0,0,0" ItemHeight="36" VerticalAlignment="Center">
+                                <ui:Button x:Name="BtnBulkSendToPhone" Content="Tải về điện thoại"
+                                           Visibility="Collapsed"
+                                           Background="#DCFCE7" MouseOverBackground="#BBF7D0"
+                                           BorderBrush="#86EFAC" Foreground="#166534"
+                                           Padding="9,5" CornerRadius="8" FontSize="12" FontWeight="SemiBold"
+                                           Margin="0,2,5,2" ToolTip="Tải ảnh/video đã chọn về điện thoại vào album LocalVault"
+                                           Click="OnBulkSendToPhoneClick">
+                                    <ui:Button.Icon>
+                                        <ui:SymbolIcon Symbol="Phone20" Foreground="#15803D" />
+                                    </ui:Button.Icon>
+                                </ui:Button>
+
                                 <ui:Button x:Name="BtnBulkAddAlbum" Content="Thêm album"
                                            Icon="{ui:SymbolIcon BookAdd20}"
                                            Background="#DBEAFE" MouseOverBackground="#BFDBFE"
@@ -2613,9 +2625,17 @@
                                                     Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                                                     BorderBrush="{DynamicResource ControlElevationBorderBrush}">
                                                 <DockPanel>
-                                                    <ui:SymbolIcon Symbol="Phone20" FontSize="22" Foreground="#318BE2" Margin="0,0,14,0"/>
-                                                    <ui:Button DockPanel.Dock="Right" Content="{Binding Action}" IsEnabled="{Binding CanToggle}" Click="TogglePhoneJob"
-                                                               Tag="{Binding Id}" Margin="14,0,0,0" VerticalAlignment="Center"/>
+                                                    <ui:SymbolIcon Symbol="{Binding IconSymbol}" FontSize="22" Foreground="{Binding IconBrush}" Margin="0,0,14,0"/>
+                                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
+                                                        <ui:Button Content="Thử lại lỗi" Visibility="{Binding RetryVisibility}" Click="RetryPhoneDownloadJob"
+                                                                   Tag="{Binding Id}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                                        <ui:Button Content="{Binding Action}" IsEnabled="{Binding CanToggle}" Visibility="{Binding ActionVisibility}" Click="TogglePhoneJob"
+                                                                   Tag="{Binding Id}" VerticalAlignment="Center"/>
+                                                        <ui:Button Content="Hủy" Visibility="{Binding CancelVisibility}" Click="CancelPhoneDownloadJob"
+                                                                   Tag="{Binding Id}" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                                                        <ui:Button Icon="{ui:SymbolIcon Dismiss16}" Visibility="{Binding DismissVisibility}" Click="DismissPhoneDownloadJob"
+                                                                   Tag="{Binding Id}" Margin="6,0,0,0" Padding="6,6" ToolTip="Ẩn khỏi hàng đợi" VerticalAlignment="Center"/>
+                                                    </StackPanel>
                                                     <StackPanel>
                                                         <DockPanel>
                                                             <TextBlock DockPanel.Dock="Right" FontWeight="SemiBold" Margin="12,0,0,0"

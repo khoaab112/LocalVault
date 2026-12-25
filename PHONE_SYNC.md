@@ -1,9 +1,9 @@
-# LocalVault 2.0.0 và LocalVault Sync
+# LocalVault 2.1.0 và LocalVault Sync
 
 ## Cài và ghép nối
 
-1. Trên Windows 10/11 x64, chạy `publish/release/LocalVault-Setup-v2.0.0/LocalVault.Setup.exe` cùng thư mục `payload`. Dùng kho thử riêng trước khi áp dụng cho kho chính. Đóng bản cũ trước khi nâng cấp và giữ bản sao dự phòng độc lập.
-2. Cài `publish/release/LocalVault-Sync-v2.0.0-debug.apk` trên Android 10 trở lên. Đây là bản thử ký bằng khóa debug của máy build. Khi phát hành cần ký APK bằng khóa phát hành riêng và giữ khóa cho các lần cập nhật.
+1. Trên Windows 10/11 x64, chạy `publish/release/LocalVault-Setup-v2.1.0/LocalVault.Setup.exe` cùng thư mục `payload`. Dùng kho thử riêng trước khi áp dụng cho kho chính. Đóng bản cũ trước khi nâng cấp và giữ bản sao dự phòng độc lập.
+2. Cài `publish/release/LocalVault-Sync-v2.1.0-debug.apk` trên Android 10 trở lên. Đây là bản thử ký bằng khóa debug của máy build. Khi phát hành cần ký APK bằng khóa phát hành riêng và giữ khóa cho các lần cập nhật.
 3. Đặt PC và Android trên cùng mạng nội bộ tin cậy. PC có thể nối dây. Cho phép LocalVault qua tường lửa Windows trên mạng riêng nếu được hỏi. Cần TCP và UDP 48672. Không chuyển tiếp cổng ra Internet.
 4. Trên PC, chọn **Đồng bộ điện thoại → Thêm thiết bị**. Trên Android chọn **Quét QR ghép nối** và cấp quyền camera. Mã hết hạn sau 3 phút và chỉ nhận một yêu cầu.
 5. Kiểm tra tên máy trên PC. Chọn thiết bị mới hoặc khôi phục một thiết bị đã lưu rồi chọn **Cho phép**. Khôi phục vô hiệu hóa thông tin kết nối cũ. Nếu đã đổi tài khoản Windows hoặc máy PC, dùng QR mới và khôi phục để giữ lịch sử.
@@ -64,3 +64,32 @@ Trong **Thư mục sao lưu**, chạm vào thẻ để chọn hoặc bỏ chọn
 Khi mở quản lý thiết bị, PC đã ghép nối có thể xem ảnh đại diện của cả thư mục chưa chọn. Android gửi ảnh JPEG 160 × 160 qua HTTPS, ghép 4 ảnh nếu có ít nhất 4 mục. PC chỉ giữ các ảnh này trong bộ nhớ khi cửa sổ mở. Máy cần kết nối để nhận bản xem trước. Ảnh và video gốc chỉ được truyền từ các thư mục đã lưu lựa chọn.
 
 76/76 bài kiểm thử .NET đạt. Máy ảo Android 15 đã hiện thông báo chờ và thành công với dữ liệu QR thử, máy chủ thử phản hồi trễ. Đã kiểm tra nhận ảnh thu nhỏ, chọn nhiều thư mục, lưu, mở lại và bỏ chọn. Chưa kiểm tra bản này trên Xiaomi thật.
+
+## Tải từ PC về điện thoại (v2.1.0)
+
+### Thao tác và quyền nhận
+
+- Khi chọn ảnh hoặc video trong thư viện trên PC (ngoài Thùng rác và Thư mục khóa), nút xanh **Tải về điện thoại** xuất hiện ngay trước **Thêm album** nếu có ít nhất một thiết bị đã ghép nối Wi-Fi, đang trực tuyến và hỗ trợ nhận tệp (v2.1.0+). Trạng thái nút tự cập nhật theo kết nối ngay cả khi vùng chọn không đổi.
+- Hộp thoại chọn thiết bị tự chọn khi chỉ có một máy trực tuyến; nếu có nhiều máy sẽ hiện tên, mã ngắn, trạng thái quyền nhận và dung lượng trống của từng máy. Khi máy đang chọn mất kết nối, ứng dụng không tự chuyển sang máy khác.
+- Trước khi gửi, PC đối chiếu với Android (**Đang kiểm tra…**) để thống kê tổng số mục, số đã có trên điện thoại, số cần tải, dung lượng cần thêm và thông báo **Lưu vào album LocalVault**. Nếu không đủ dung lượng, không còn mục cần tải hoặc điện thoại chưa bật quyền nhận, nút gửi bị vô hiệu hóa kèm giải thích.
+- Trên Android, quyền **Cho phép nhận tệp từ PC này** nằm trong mục cài đặt, gắn riêng với từng PC đã ghép nối và mặc định tắt. Thiết bị cũ hoặc chưa cấp quyền sẽ được hướng dẫn bật trước lần nhận đầu tiên.
+
+### Album LocalVault và chống sao lưu vòng lặp
+
+- Ảnh và video tải về cùng lưu vào `Pictures/LocalVault/` trên bộ nhớ dùng chung qua Android `MediaStore` (`RELATIVE_PATH` + `IS_PENDING`). Tệp chỉ được công bố (`IS_PENDING = 0`) sau khi khớp đủ số byte và `SHA-256`; phần tải dở sẽ bị xóa khi hủy hoặc lỗi.
+- Giữ nguyên byte gốc, EXIF, ngày chụp và video. Khi trùng tên nhưng khác nội dung trong `Pictures/LocalVault/`, tự thêm hậu tố `(2)`, `(3)` để tránh ghi đè.
+- Ảnh động dạng nhúng MP4 (Motion Photo) giữ nguyên cấu trúc gốc khi truyền byte trực tiếp. Với Live Photo có tệp video đi kèm rời trong kho, cả ảnh và video đi kèm được đưa vào hàng đợi tải về cùng album `LocalVault` (trình xem thư viện trên một số máy Android có thể hiển thị thành ảnh và video ngắn riêng thay vì gộp thành Live Photo).
+- Nếu tệp có cùng `SHA-256` đã tồn tại trong phạm vi Android đọc được, ứng dụng báo **Đã có trên điện thoại**, giữ nguyên vị trí cũ và bỏ qua. Nếu người dùng xóa bản cũ trên điện thoại, lần gửi sau sẽ cho tải lại.
+- Sau khi lưu thành công, PC ghi liên kết giữa tệp trong kho, thiết bị và URI Android (`phone_download_links` + `phone_sources`). Album `LocalVault` không tự bật sao lưu; nếu người dùng chủ động chọn sao lưu album này, cơ chế đối chiếu nội dung vẫn bỏ qua tệp đã có trong kho để tránh vòng lặp.
+
+### Truyền, bảo mật và phục hồi
+
+- Toàn bộ quá trình đối chiếu và truyền luồng dùng kết nối LAN HTTPS đã xác thực (`Bearer` token + TLS pinning). PC kiểm tra quyền trên từng yêu cầu, chặn tệp trong Thư mục khóa, Thùng rác và đường dẫn ngoài kho. Khi thu hồi thiết bị, trigger SQLite và `PhoneHost` lập tức dừng luồng và vô hiệu hóa các tác vụ tải xuống cũ.
+- Hàng đợi trên PC hiển thị rõ chiều truyền (`Tải về điện thoại (PC → Điện thoại)` vs `Sao lưu (Điện thoại → PC)`), hỗ trợ tạm dừng, tiếp tục, hủy và thử lại tệp lỗi. Trên Android có thẻ tải xuống riêng với thanh tiến độ sọc chuyển động, tốc độ, số mục, dung lượng, nút tạm dừng/tiếp tục/hủy/thử lại và thông báo nền (Foreground Service).
+- Hàng đợi được lưu bền vững trong SQLite; đóng cửa sổ quản lý hoặc khởi động lại PC/ứng dụng sẽ khôi phục tác vụ và kiểm tra lại nguồn trước khi tiếp tục. Android lưu hàng đợi xác nhận (`dlPendingAcks`) cục bộ để gửi lại ACK khi mất mạng ngay sau khi lưu xong, tránh tải lặp tệp đã hoàn tất. Không đồng bộ thao tác xóa.
+
+### Kiểm thử 2.1.0
+
+- Kiểm thử tự động .NET: 123/123 đạt (bao gồm 7 bài mới trong `PhoneDownloadTests`: chặn Locked/Thùng rác/đường dẫn ngoài kho, chặn khi khóa/xóa sau khi tạo tác vụ, thu hồi giữa chừng vô hiệu hóa tác vụ, ghi liên kết URI và chống sao lưu vòng lặp, bỏ qua bản trùng nội dung và cho tải lại sau khi xóa, tạm dừng/tiếp tục/khôi phục sau khởi động lại/thử lại lỗi/idempotent ACK, tách biệt nhiều thiết bị).
+- Build thành công PC (`LocalVault.slnx` + bộ cài `LocalVault-Setup-v2.1.0`) và Android APK (`LocalVault-Sync-v2.1.0-debug.apk`, `versionName = 2.1.0`, `versionCode = 20100`).
+- Chưa kiểm chứng thực tế trên thiết bị Xiaomi/Android vật lý cho: nhóm ảnh & video chung album `LocalVault` trong ứng dụng Thư viện Xiaomi, khóa màn hình lâu / ngắt Wi-Fi vật lý giữa video lớn và thao tác UI trực tiếp trên màn hình cảm ứng. Cần kiểm chứng các mục này trên máy thật trước khi phát hành rộng.

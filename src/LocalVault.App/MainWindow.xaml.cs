@@ -5433,6 +5433,7 @@ public partial class MainWindow : FluentWindow
             bool inLocked = _currentSection is "locked" or "locked_albums";
 
             // Trong Thùng rác chỉ để lại đúng 3 nút: Tải xuống, Khôi phục, Xóa vĩnh viễn
+            UpdateBulkSendToPhoneVisibility();
             BtnBulkAddAlbum.Content = inLocked ? LockedAlbumActionText : Strings.T("Thêm album", "Add to album");
             BtnBulkAddAlbum.Visibility = inTrash ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkFav.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
@@ -7646,7 +7647,9 @@ public partial class MainWindow : FluentWindow
                 StatusCurrentFileText.Text = detail ?? string.Empty;
                 StatusBackingUpPanel.Visibility = usePhone && phone!.Busy ? Visibility.Visible : Visibility.Collapsed;
                 if (usePhone && phone!.Busy)
-                    StatusBackingUpText.Text = Strings.T("Đang sao lưu...", "Backing up...");
+                    StatusBackingUpText.Text = phone.IsDownload
+                        ? Strings.T("Đang tải về điện thoại...", "Downloading to phone...")
+                        : Strings.T("Đang sao lưu...", "Backing up...");
 
                 if (speed > 1024 && !paused)
                 {

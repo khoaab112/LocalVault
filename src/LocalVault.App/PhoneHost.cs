@@ -40,13 +40,14 @@ internal sealed partial class PhoneHost : IDisposable
             UsbStatus.TryRemove(id,out _);
             if (usbCopies.TryGetValue(id,out var cancel))
                 try { cancel.Cancel(); } catch (ObjectDisposedException) { }
+            CancelUsbDownload(id);
         }
-        else if (wifiChoices.TryRemove(id,out _)) RequestUsb(id);
+        else if (wifiChoices.TryRemove(id,out _)) { RequestUsb(id); RequestUsbDownload(id); }
     }
 
     public void DetectUsb(HashSet<string> attached)
     {
-        foreach (var id in AttachedUsb.Except(attached)) { wifiChoices.TryRemove(id,out _); UsbStatus.TryRemove(id,out _); }
+        foreach (var id in AttachedUsb.Except(attached)) { wifiChoices.TryRemove(id,out _); UsbStatus.TryRemove(id,out _); CancelUsbDownload(id); }
         Volatile.Write(ref attachedUsb,attached.ToImmutableHashSet());
         foreach (var (id,cancel) in usbCopies)
             if (!attached.Contains(id)) try { cancel.Cancel(); } catch (ObjectDisposedException) { }
@@ -225,6 +226,7 @@ internal sealed partial class PhoneHost : IDisposable
         foreach (var k in previews.Keys.Where(k => k.Device == id)) previews.TryRemove(k, out _);
         if (sessions.TryRemove(id, out var s)) s.Cancel();
         Activity.TryRemove(id, out _);
+        DisconnectDownloads(id);
     }
 
     public async Task<Plan> ImportUsb(string id, Source source, Stream stream)
@@ -275,7 +277,7 @@ internal sealed partial class PhoneHost : IDisposable
     }
 
     record PairRequest(string Code, string Name, string? DeviceKey, string? Model);
-    record Config(Album[]? Albums, int Revision, string? Album, bool Selected, bool? Paused, bool Scan, string? Status, bool Error, Dictionary<string, string>? Results, PhoneIdentity? Identity, Dictionary<string,bool>? Selections, Transfer? Progress,int ReceivedRevision=0,string? WifiSession=null);
+    record Config(Album[]? Albums, int Revision, string? Album, bool Selected, bool? Paused, bool Scan, string? Status, bool Error, Dictionary<string, string>? Results, PhoneIdentity? Identity, Dictionary<string,bool>? Selections, Transfer? Progress,int ReceivedRevision=0,string? WifiSession=null, bool SupportsDownload=false, bool ReceiveAllowed=false, long? FreeBytes=null, DownloadProgressReport? DownloadProgress=null);
     record Batch(Source[] Files, bool Verify);
     async Task<IResult> Pair(HttpRequest request)
     {
@@ -324,6 +326,11 @@ internal sealed partial class PhoneHost : IDisposable
             var data = rental == null ? Memory<byte>.Empty : rental.Memory[..(int)length];
             if (chunk) await req.Body.ReadExactlyAsync(data, ct);
             using var body = chunk ? null : await JsonDocument.ParseAsync(req.Body, cancellationToken: ct);
+            if (req.Path == "/download/file")
+            {
+                await StreamDownloadFileAsync(context, p, body!, ct);
+                return;
+            }
             await gate.WaitAsync(ct);
             object response;
             try
@@ -340,6 +347,7 @@ internal sealed partial class PhoneHost : IDisposable
                         context.Response.Headers["X-Folder-Batch"] = "1";
                         if (PreviewSession.Length > 0) context.Response.Headers["X-Preview-Session"] = PreviewSession;
                         var q = body!.Deserialize<Config>(JsonSerializerOptions.Web)!;
+                        UpdateDeviceCapabilities(id, q.SupportsDownload, q.ReceiveAllowed, q.FreeBytes, q.DownloadProgress);
                         var usbSession = Ports.Values.FirstOrDefault(row => row.Id == id && row.Link?.Connected == true)?.Link?.Session;
                         SelectTransport(id,q.WifiSession,usbSession);
                         if (!PreferUsb(id)) ConfirmPause(id,q.ReceivedRevision);
@@ -362,8 +370,16 @@ internal sealed partial class PhoneHost : IDisposable
                             else unchangedAt.TryRemove(id,out _);
                         }
                         response=new {backupState=BackupMode(updated,false).ToString(),usbActive,usbSession,usbPreferred=PreferUsb(id),usbProgress=usb.Progress,updated.Id,updated.Name,updated.Revision,updated.Paused,updated.Scan,
-                            updated.Albums,updated.Revoked,updated.DeviceKey,updated.Model,remaining=cached.Counts};
+                            updated.Albums,updated.Revoked,updated.DeviceKey,updated.Model,remaining=cached.Counts,
+                            preflightId=PendingPreflightId(id),downloadJob=BuildDownloadConfigSummary(id)};
 
+                        break;
+                    case "/download/preflight/poll":
+                    case "/download/preflight/result":
+                    case "/download/job":
+                    case "/download/ack":
+                    case "/download/control":
+                        response = HandleDownloadJsonEndpoint(p, req.Path.Value!, body!);
                         break;
                     case "/compare":
                         var batch = body!.Deserialize<Batch>(JsonSerializerOptions.Web)!;
@@ -399,7 +415,11 @@ internal sealed partial class PhoneHost : IDisposable
         }
         catch (Exception ex)
         {
-            if (!context.Response.HasStarted) context.Response.StatusCode = ex is UnauthorizedAccessException ? 401 : ex is IOException ? 507 : 400;
+            if (!context.Response.HasStarted)
+                context.Response.StatusCode = ex is UnauthorizedAccessException ? 401
+                    : ex is FileNotFoundException ? 404
+                    : ex is InvalidOperationException ? 409
+                    : ex is IOException ? 507 : 400;
             if (id != null && ex is not OperationCanceledException)
             {
                 try { Store.Log(id, ex.Message, true); } catch { Error = ex.Message; }

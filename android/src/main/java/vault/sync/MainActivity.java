@@ -290,8 +290,11 @@ public class MainActivity extends Activity {
         if(any && sum==0 && (!estimate || cableConfig()))return "Đã sao lưu toàn bộ";
         return any?String.format(Locale.forLanguageTag("vi-VN"),"Còn "+(estimate?"≈ ":"")+"%,d mục",sum):"";
     }
-    Stripes liveMeter;
-    LinearLayout backup;
+    Stripes liveMeter,dlStripes;
+    LinearLayout backup,downloadCard,dlActions;
+    TextView dlStatus,dlStats;
+    Button dlToggle,dlCancel,dlRetry;
+    Switch receiveToggle;
     boolean halted;
     Ring ring;
     TextView connectionNote;
@@ -642,6 +645,50 @@ public class MainActivity extends Activity {
         LinearLayout bar=row(backup);backupControls=bar;bar.setPadding(0,dp(3),0,dp(5));
         pause=button(bar,"Tạm dừng",this::backupAction);
         icon(pause,R.drawable.lv_pause);
+
+        downloadCard=card(root);
+        downloadCard.setElevation(dp(3));
+        downloadCard.setVisibility(View.GONE);
+        LinearLayout dlHead=row(downloadCard);
+        ImageView dlIcon=new ImageView(this);
+        var dlDrawable=getDrawable(R.drawable.lv_phone).mutate();
+        dlDrawable.setTint(0xff15803d);
+        dlIcon.setImageDrawable(dlDrawable);
+        LinearLayout.LayoutParams dlIconLp=new LinearLayout.LayoutParams(dp(26),dp(26));
+        dlIconLp.rightMargin=dp(10);
+        dlHead.addView(dlIcon,dlIconLp);
+        LinearLayout dlTitleCol=column();expand(dlTitleCol);dlHead.addView(dlTitleCol);
+        TextView dlHeading=title(dlTitleCol,"Tải về điện thoại",17);dlHeading.setPadding(0,0,0,0);
+        TextView dlAlbumNote=label(dlTitleCol,"Lưu vào album LocalVault",12);
+        dlAlbumNote.setTextColor(0xff15803d);dlAlbumNote.setPadding(0,dp(1),0,0);
+        dlStatus=label(downloadCard,"",13);dlStatus.setTextColor(0xff475569);dlStatus.setPadding(0,dp(4),0,dp(4));
+        dlStripes=new Stripes();
+        downloadCard.addView(dlStripes,-1,dp(10));
+        dlStats=label(downloadCard,"",12);dlStats.setTextColor(muted);dlStats.setPadding(0,dp(5),0,dp(4));
+        dlActions=row(downloadCard);
+        dlToggle=button(dlActions,"Tạm dừng",()->{
+            var cur=DownloadWorker.live;
+            if(cur==null)return;
+            String act="paused".equals(cur.status())?"resume":"pause";
+            DownloadWorker.requestControl(prefs,cur.jobId(),act);
+            SyncService.dirty=true;start();render();
+        });
+        dlCancel=button(dlActions,"Hủy",()->{
+            var cur=DownloadWorker.live;
+            if(cur==null)return;
+            DownloadWorker.requestControl(prefs,cur.jobId(),"cancel");
+            SyncService.dirty=true;start();render();
+        });
+        dlCancel.setTextColor(Color.WHITE);dlCancel.setBackground(round(0xffdc2626,0,0,10));
+        dlRetry=button(dlActions,"Thử lại lỗi",()->{
+            var cur=DownloadWorker.live;
+            if(cur==null)return;
+            DownloadWorker.requestControl(prefs,cur.jobId(),"retry");
+            SyncService.dirty=true;start();render();
+        });
+        dlRetry.setTextColor(Color.WHITE);dlRetry.setBackground(round(0xff16a34a,0,0,10));
+        dlRetry.setVisibility(View.GONE);
+
         LinearLayout hardware=card(root),deviceRow=row(hardware);
         device=label(deviceRow,"",15);expand(device);icon(device,R.drawable.lv_phone);
         Button rename=small(deviceRow,"Đổi tên",this::rename);icon(rename,R.drawable.lv_edit);
@@ -679,6 +726,19 @@ public class MainActivity extends Activity {
         preview=row(fl);title(fl,"  ›",21).setTextColor(muted);
         folders.setOnClickListener(v->go(1));
         LinearLayout settings=card(root);
+        receiveToggle=new Switch(this);
+        receiveToggle.setText("Cho phép nhận tệp từ PC này");
+        icon(receiveToggle,R.drawable.lv_phone);
+        receiveToggle.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+        receiveToggle.setTrackDrawable(round(0xffe2e8f0,0,0,18));receiveToggle.setSwitchMinWidth(dp(43));
+        receiveToggle.setTrackTintList(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_checked},{}},new int[]{0xff16a34a,0xffdce4ed}));
+        receiveToggle.setTextSize(15);receiveToggle.setTextColor(ink);
+        receiveToggle.setChecked(DownloadWorker.isReceiveAllowed(prefs));
+        receiveToggle.setOnCheckedChangeListener((v,b)->{
+            DownloadWorker.setReceiveAllowed(prefs,b);
+            SyncService.dirty=true;start();
+        });
+        settings.addView(receiveToggle,-1,dp(49));divider(settings);
         for(String key:new String[]{"charging","background"}){
             Switch toggle=new Switch(this);toggle.setText(key.equals("charging")?"Chỉ sao lưu khi sạc":"Tự động sao lưu chạy nền");
             icon(toggle,key.equals("charging")?R.drawable.lv_battery:R.drawable.lv_sync);toggle.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
@@ -749,6 +809,54 @@ public class MainActivity extends Activity {
     }
     void showDevice(){
         lines(device,identity.name(),"Mã thiết bị: "+identity.code());
+    }
+    void renderDownloadCard(){
+        boolean allowedNow=DownloadWorker.isReceiveAllowed(prefs);
+        if(receiveToggle!=null && receiveToggle.isChecked()!=allowedNow){
+            receiveToggle.setChecked(allowedNow);
+        }
+        var dl=DownloadWorker.live;
+        if(dl==null){
+            downloadCard.setVisibility(View.GONE);
+            return;
+        }
+        downloadCard.setVisibility(View.VISIBLE);
+        boolean isPaused="paused".equals(dl.status());
+        boolean isRunning="running".equals(dl.status())||"queued".equals(dl.status());
+        boolean awaitingPerm="awaiting_permission".equals(dl.status());
+        int pct=dl.totalBytes()>0
+            ?(int)Math.min(100,Math.max(0,100L*dl.receivedBytes()/dl.totalBytes()))
+            :(dl.total()>0?(int)Math.min(100,100L*dl.done()/dl.total()):0);
+        dlStripes.setProgress(pct);
+        dlStripes.setVisibility(isRunning||isPaused?View.VISIBLE:View.GONE);
+
+        String st;
+        if(awaitingPerm){
+            st="Bật \"Cho phép nhận tệp từ PC này\" bên dưới để tự động nhận tệp.";
+        }else if(isPaused){
+            st="Đã tạm dừng tải về điện thoại";
+        }else if(isRunning){
+            st=dl.currentName()!=null&&!dl.currentName().isEmpty()
+                ?"Đang tải: "+dl.currentName()
+                :"Đang tải về điện thoại…";
+        }else if("completed_with_errors".equals(dl.status())){
+            st="Hoàn tất với "+dl.failed()+" lỗi"+(dl.lastError()!=null&&!dl.lastError().isEmpty()?" · "+dl.lastError():"");
+        }else{
+            st="Trạng thái: "+dl.status();
+        }
+        dlStatus.setText(st);
+        String spd=isRunning&&dl.speed()>1024?String.format(Locale.getDefault()," · %.1f MB/s",dl.speed()/1048576d):"";
+        dlStats.setText(String.format(Locale.forLanguageTag("vi-VN"),
+            "%,d / %,d mục · %s / %s%s",
+            dl.done(),dl.total(),size(dl.receivedBytes()),size(dl.totalBytes()),spd));
+
+        dlToggle.setVisibility(isRunning||isPaused?View.VISIBLE:View.GONE);
+        dlToggle.setText(isPaused?"Tiếp tục":"Tạm dừng");
+        dlToggle.setTextColor(Color.WHITE);
+        dlToggle.setBackground(round(isPaused?0xff2563eb:0xffda7906,0,0,10));
+        dlCancel.setVisibility(isRunning||isPaused||awaitingPerm?View.VISIBLE:View.GONE);
+        dlRetry.setVisibility(dl.failed()>0&&!isRunning?View.VISIBLE:View.GONE);
+        dlActions.setVisibility(dlToggle.getVisibility()==View.VISIBLE||dlCancel.getVisibility()==View.VISIBLE||dlRetry.getVisibility()==View.VISIBLE?View.VISIBLE:View.GONE);
     }
     protected void onStart(){
         super.onStart();showDevice();SyncService.visible=true;SyncService.dirty=true;start();update.run();
@@ -894,6 +1002,7 @@ public class MainActivity extends Activity {
             pause.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
         }
         backup.setVisibility(!usbConnecting && (online || waiting || waitingCable || usbLive || (active&&online)||(halted&&prefs.contains("token")))?View.VISIBLE:View.GONE);
+        renderDownloadCard();
         Bitmap cover=active&&SyncService.allowed(this)?FolderCovers.image(transfer.album()):null;
         more.setText(String.format(Locale.forLanguageTag("vi-VN"),"+%,d",left));
         backupPreview.setVisibility(cover==null?View.GONE:View.VISIBLE);

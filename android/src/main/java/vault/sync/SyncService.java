@@ -76,6 +76,8 @@ public class SyncService extends Service {
     private Lan lan;
     private JSONObject config;
     private UsbChannel channel;
+    private DownloadWorker downloader;
+    private UsbDownloadReceiver usbDownloader;
     final ScheduledExecutorService receipts=Executors.newSingleThreadScheduledExecutor();
     private long notified;
     void refreshUsb(){
@@ -91,6 +93,7 @@ public class SyncService extends Service {
                 }
                 return;
             }
+            usbDownloader.tick();
             UsbProgress.read(this,prefs,identity.installation());
             channel.acknowledge();
             if(UsbProgress.recent() && UsbProgress.seen!=notified){
@@ -154,6 +157,8 @@ public class SyncService extends Service {
         super.onCreate();
         prefs=getSharedPreferences("vault",MODE_PRIVATE);
         identity=new DeviceIdentity(this);
+        downloader=new DownloadWorker(this,prefs);
+        usbDownloader=new UsbDownloadReceiver(this,prefs,downloader);
         channel=new UsbChannel(this,prefs,identity);
         receipts.scheduleWithFixedDelay(this::refreshUsb,300,1000,TimeUnit.MILLISECONDS);
         getSystemService(NotificationManager.class).createNotificationChannel(
@@ -233,7 +238,9 @@ public class SyncService extends Service {
     }
 
     boolean keepRunning(){
-        return queued||prefs.contains("usbTree")||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
+        boolean dlActive=DownloadWorker.currentJob!=null &&
+            ("queued".equals(DownloadWorker.currentJob.optString("status")) || "running".equals(DownloadWorker.currentJob.optString("status")));
+        return queued||dlActive||prefs.contains("usbTree")||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
     }
     private boolean localPreview;
     void refreshCovers(Map<String,List<Item>> source){
@@ -311,7 +318,7 @@ public class SyncService extends Service {
                     }
                 }
             }
-            long pauseMs=(queued||dirty||hasEdits())?200:(visible&&lan==null?1200:2500);
+            long pauseMs=(queued||dirty||hasEdits()||prefs.contains("dlControl"))?200:(visible?1000:2500);
             try{Thread.sleep(pauseMs);}catch(InterruptedException e){break;}
         }
         new Handler(Looper.getMainLooper()).post(()->{
@@ -328,6 +335,10 @@ public class SyncService extends Service {
         String selected=prefs.getString("transport",usb?"USB":"Wi-Fi");
         if(selected.equals("Wi-Fi")&&usb&&wifi)q.put("wifiSession",UsbChannel.session);
         else q.put("wifiSession","");
+        q.put("supportsDownload",true);
+        q.put("receiveAllowed",DownloadWorker.isReceiveAllowed(prefs));
+        long freeBytes=DownloadWorker.freeStorageBytes();
+        if(freeBytes>=0)q.put("freeBytes",freeBytes);
         config=lan.post("config",q);contact=SystemClock.elapsedRealtime();
         // Progress changes do not invalidate the folder grid or its draft.
         JSONObject stored=new JSONObject(config.toString());
@@ -341,6 +352,35 @@ public class SyncService extends Service {
     }
     void sync()throws Exception{
         configure(new JSONObject().put("identity",identity.json()));
+        // Handle PC -> Phone preflight and download tasks (independent of backup pause/folder state)
+        downloader.processPendingControl(lan);
+        downloader.flushPendingAcks(lan);
+        String preflightId=config.optString("preflightId","");
+        if(!preflightId.isEmpty()){
+            downloader.handlePreflight(lan,preflightId);
+        }
+        JSONObject dlJob=config.optJSONObject("downloadJob");
+        DownloadWorker.currentJob=dlJob;
+        if(dlJob!=null){
+            String dlStatus=dlJob.optString("status","");
+            boolean usbPreferred=config.optBoolean("usbPreferred");
+            if(("queued".equals(dlStatus)||"running".equals(dlStatus)) && !usbPreferred){
+                if(DownloadWorker.isReceiveAllowed(prefs)){
+                    if(visible)promote("Đang tải về điện thoại");
+                    if(foreground)wake.acquire(6*3600000L);
+                }
+                downloader.runDownloads(lan);
+            }else if(!usbPreferred){
+                DownloadWorker.live=new DownloadWorker.LiveState(
+                    dlJob.optString("id"),dlStatus,
+                    dlJob.optInt("completedItems")+dlJob.optInt("skippedItems"),
+                    dlJob.optInt("totalItems"),dlJob.optInt("failedItems"),
+                    dlJob.optLong("completedBytes"),dlJob.optLong("totalBytes"),
+                    0,"",dlJob.optString("lastError",""));
+            }
+        }else if(UsbChannel.session.isEmpty()){
+            DownloadWorker.live=null;
+        }
         int original=config.getInt("revision");
         Map<String,?> edits=prefs.getAll();
         JSONObject selections=new JSONObject();

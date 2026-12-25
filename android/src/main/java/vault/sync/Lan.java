@@ -127,4 +127,36 @@ final class Lan {
             }
         }finally{if(!ok)c.disconnect();}
     }
+
+    HttpsURLConnection openStream(String path, JSONObject data) throws Exception {
+        byte[] bytes = data.toString().getBytes(StandardCharsets.UTF_8);
+        HttpsURLConnection c = (HttpsURLConnection) new URL("https://" + address + ":" + PORT + "/" + path).openConnection(Proxy.NO_PROXY);
+        c.setSSLSocketFactory(factory);
+        c.setHostnameVerifier((host, session) -> {
+            try { return pin.equalsIgnoreCase(hex(MessageDigest.getInstance("SHA-256").digest(session.getPeerCertificates()[0].getEncoded()))); }
+            catch (Exception e) { return false; }
+        });
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(185000);
+        c.setInstanceFollowRedirects(false);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Authorization", "Bearer " + prefs.getString("token", ""));
+        c.setRequestProperty("Content-Type", "application/json");
+        c.setFixedLengthStreamingMode(bytes.length);
+        boolean ok = false;
+        try {
+            try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
+            int code = c.getResponseCode();
+            if (code == 401) throw new SecurityException("Kiểm tra quyền ghép nối hoặc tệp bị chặn trên PC");
+            if (code == 404) throw new FileNotFoundException("Tệp không còn tồn tại trên PC");
+            if (code == 409) throw new IllegalStateException("Tác vụ đã tạm dừng hoặc hủy trên PC");
+            if (code != 200) throw new IOException("PC từ chối tải tệp (" + code + ")");
+            SyncService.contact = android.os.SystemClock.elapsedRealtime();
+            ok = true;
+            return c;
+        } finally {
+            if (!ok) c.disconnect();
+        }
+    }
 }

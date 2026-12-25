@@ -42,18 +42,67 @@ public partial class MainWindow
     bool _phoneChanged;
     volatile bool _jobsChanged = true;
     PhoneJob[] _jobs = [];
+    DownloadJobSummary[] _downloadJobs = [];
+    static readonly Brush BackupIconBrush = new SolidColorBrush(Color.FromRgb(49, 139, 226));
+    static readonly Brush DownloadIconBrush = new SolidColorBrush(Color.FromRgb(22, 163, 74));
+
     record BackupRow(string Id, string Title, string Status, string Action, bool Busy, bool Waiting,
-        double Percent, double Speed, bool Indeterminate, Visibility Bar, bool Paused, string Name, PhoneHost.Transfer? Progress)
+        double Percent, double Speed, bool Indeterminate, Visibility Bar, bool Paused, string Name, PhoneHost.Transfer? Progress,
+        bool IsDownload = false, bool CanCancel = false, bool CanRetry = false, bool CanDismiss = false, string? CustomDetail = null)
     {
-        public bool CanToggle => (Busy || Paused) && Action!="Đang tạm dừng…";
+        public bool CanToggle => IsDownload ? (Busy || Waiting || Paused) : ((Busy || Paused) && Action!="Đang tạm dừng…");
+        public Visibility ActionVisibility => !IsDownload || CanToggle ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility CancelVisibility => CanCancel ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility RetryVisibility => CanRetry ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility DismissVisibility => CanDismiss ? Visibility.Visible : Visibility.Collapsed;
+        public SymbolRegular IconSymbol => IsDownload ? SymbolRegular.ArrowDownload20 : SymbolRegular.Phone20;
+        public Brush IconBrush => IsDownload ? DownloadIconBrush : BackupIconBrush;
         public string PercentText => Indeterminate ? "" : $"{Percent:N1}%";
-        public string Detail => Progress is { Count: > 0 } t
+        public string Detail => CustomDetail ?? (Progress is { Count: > 0 } t
             ? Strings.T($"{t.Done:N0} / {t.Count:N0} tệp   ·   Còn {Math.Max(0,t.Count-t.Done):N0} mục   ·   Đã truyền {t.Sent/1048576d:N1} MB   ·   {Speed/1048576d:N1} MB/s",
                         $"{t.Done:N0} / {t.Count:N0} files   ·   {Math.Max(0,t.Count-t.Done):N0} left   ·   {t.Sent/1048576d:N1} MB sent   ·   {Speed/1048576d:N1} MB/s")
-            : "";
-        public Visibility DetailVisibility => Progress is { Count: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+            : "");
+        public Visibility DetailVisibility => !string.IsNullOrEmpty(Detail) ? Visibility.Visible : Visibility.Collapsed;
     }
     BackupRow[] _backups = [];
+
+    void UpdateBulkSendToPhoneVisibility()
+    {
+        if (BtnBulkSendToPhone == null) return;
+        bool inTrash = _currentSection == "trash";
+        bool inLocked = _currentSection is "locked" or "locked_albums";
+        bool eligible = !inTrash && !inLocked
+            && _selectedMediaIds.Count > 0
+            && _phoneHost != null
+            && _phoneHost.HasOnlineDownloadDevice();
+        if (eligible)
+        {
+            var selected = GetSelectedMediaItems();
+            eligible = selected.Any(m => !m.IsLocked && m.TrashedAtUtc == null);
+        }
+        var target = eligible ? Visibility.Visible : Visibility.Collapsed;
+        if (BtnBulkSendToPhone.Visibility != target)
+            BtnBulkSendToPhone.Visibility = target;
+    }
+
+    void OnBulkSendToPhoneClick(object sender, RoutedEventArgs e)
+    {
+        if (_phoneHost is not { } host) return;
+        var selected = GetSelectedMediaItems().Where(m => !m.IsLocked && m.TrashedAtUtc == null).ToList();
+        if (selected.Count == 0) return;
+        bool dark = !string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
+        var dlg = new Dialogs.SendToPhoneDialog(host, selected, LoadCachedThumbnailBitmap, dark)
+        {
+            Owner = this
+        };
+        if (dlg.ShowDialog() == true && dlg.CreatedJob != null)
+        {
+            host.RequestUsbDownload(dlg.CreatedJob.DeviceId);
+            _jobsChanged = true;
+            RefreshPhoneQueue();
+            ClearSelection();
+        }
+    }
 
     void UpdateConnectedPhoneBadge(PhoneHost host)
     {
@@ -89,13 +138,18 @@ public partial class MainWindow
     {
         if (_phoneHost is not { } host) return;
         UpdateConnectedPhoneBadge(host);
+        UpdateBulkSendToPhoneVisibility();
         if (_jobsChanged)
         {
             _jobsChanged = false;
-            try { _jobs = host.Store.Jobs(); }
+            try
+            {
+                _jobs = host.Store.Jobs();
+                _downloadJobs = host.Store.ListDownloadJobs();
+            }
             catch (Exception ex) { _jobsChanged = true; BtnPhone.ToolTip = ex.Message; return; }
         }
-        var rows = _jobs.Select(job =>
+        var backupRows = _jobs.Select(job =>
         {
             var p = job.Device;
             var live = host.Current(p.Id);
@@ -115,8 +169,8 @@ public partial class MainWindow
             if (!p.Paused && host.UsbStatus.TryGetValue(p.Id,out var usbStatus)) status = usbStatus;
             var code = PhoneIdentity.Code(p.DeviceKey ?? p.Id);
             int folders = p.Albums.Count(a => a.Selected);
-            var title = Strings.T($"Sao lưu · {p.Name}  ({code})  ·  {folders} thư mục",
-                                  $"Backup · {p.Name}  ({code})  ·  {folders} folders");
+            var title = Strings.T($"Sao lưu (Điện thoại → PC) · {p.Name}  ({code})  ·  {folders} thư mục",
+                                  $"Backup (Phone → PC) · {p.Name}  ({code})  ·  {folders} folders");
             var percent = progress is { Count: > 0 } ? Math.Clamp(100d * progress.Done / progress.Count, 0, 100) : 0;
             var mode=host.BackupMode(p,busy);
             if (mode is BackupState.Complete or BackupState.Empty or BackupState.Review or BackupState.Unchanged)
@@ -127,7 +181,79 @@ public partial class MainWindow
             return new BackupRow(p.Id, title, status, host.ConfirmingPause(p)?"Đang tạm dừng…":mode.Caption(),
                 busy, waiting, percent, busy ? progress?.Speed ?? 0 : 0, busy && progress is not { Count: > 0 },
                 busy ? Visibility.Visible : Visibility.Collapsed, p.Paused, p.Name, busy ? progress : null);
-        }).ToArray();
+        });
+
+        var downloadRows = _downloadJobs.Select(dj =>
+        {
+            bool usbAttached = host.PreferUsb(dj.DeviceId) && host.Store.IsUsbBound(dj.DeviceId);
+            bool online = usbAttached || (host.Activity.TryGetValue(dj.DeviceId, out var devLive)
+                && DateTime.UtcNow - devLive.Seen < TimeSpan.FromSeconds(12));
+            PhoneHost.DownloadLive dlLive = default;
+            bool hasLive = online && host.DownloadActivity.TryGetValue(dj.DeviceId, out dlLive)
+                && DateTime.UtcNow - dlLive.Seen < TimeSpan.FromSeconds(10)
+                && dlLive.Report.JobId == dj.Id;
+            var rpt = hasLive ? dlLive.Report : null;
+            bool receiveAllowed = !host.Capabilities.TryGetValue(dj.DeviceId, out var cap) ? usbAttached : cap.ReceiveAllowed;
+
+            bool isPaused = dj.Status == "paused";
+            bool isActive = dj.Status is "queued" or "running";
+            bool usbDlRunning = host.UsbDownloadRunning(dj.DeviceId);
+            bool busy = isActive && (usbDlRunning || (online && receiveAllowed));
+            bool waiting = isActive && !busy;
+            int done = dj.CompletedItems + dj.SkippedItems;
+            int total = Math.Max(1, dj.TotalItems);
+            long receivedBytes = rpt != null ? Math.Max(dj.CompletedBytes, rpt.Received) : dj.CompletedBytes;
+            double speed = busy && rpt != null ? rpt.Speed : 0;
+            double percent = dj.TotalBytes > 0
+                ? Math.Clamp(100d * receivedBytes / dj.TotalBytes, 0, 100)
+                : Math.Clamp(100d * done / total, 0, 100);
+
+            string status = dj.Status switch
+            {
+                "paused" => Strings.T("Đã tạm dừng tải về điện thoại", "Download paused"),
+                "completed" => dj.SkippedItems > 0
+                    ? Strings.T($"Hoàn tất · {dj.CompletedItems:N0} tệp mới ({dj.SkippedItems:N0} đã có) · Album LocalVault",
+                                $"Completed · {dj.CompletedItems:N0} new ({dj.SkippedItems:N0} existing) · LocalVault album")
+                    : Strings.T($"Hoàn tất · {dj.CompletedItems:N0} tệp · Album LocalVault",
+                                $"Completed · {dj.CompletedItems:N0} files · LocalVault album"),
+                "completed_with_errors" => Strings.T(
+                    $"Hoàn tất với {dj.FailedItems:N0} lỗi · {dj.CompletedItems:N0} thành công" + (string.IsNullOrEmpty(dj.LastError) ? "" : $" · {dj.LastError}"),
+                    $"Completed with {dj.FailedItems:N0} errors · {dj.CompletedItems:N0} succeeded"),
+                "cancelled" => Strings.T("Đã hủy tải về điện thoại", "Download cancelled"),
+                "revoked" => Strings.T("Đã dừng do thu hồi quyền thiết bị", "Stopped: device revoked"),
+                _ when !online => Strings.T("Chờ điện thoại kết nối lại để tiếp tục tải", "Waiting for phone to reconnect"),
+                _ when !receiveAllowed => Strings.T("Chờ điện thoại bật quyền nhận tệp từ PC này", "Waiting for receive permission on phone"),
+                _ => string.IsNullOrEmpty(rpt?.CurrentName)
+                    ? Strings.T("Đang tải về điện thoại · Album LocalVault", "Downloading to phone · LocalVault album")
+                    : Strings.T($"Đang tải: {rpt.CurrentName}", $"Downloading: {rpt.CurrentName}")
+            };
+
+            string detail = Strings.T(
+                $"{done:N0} / {dj.TotalItems:N0} tệp   ·   Còn {dj.PendingItems:N0} mục   ·   {receivedBytes / 1048576d:N1} / {dj.TotalBytes / 1048576d:N1} MB"
+                + (speed > 1024 ? $"   ·   {speed / 1048576d:N1} MB/s" : ""),
+                $"{done:N0} / {dj.TotalItems:N0} files   ·   {dj.PendingItems:N0} left   ·   {receivedBytes / 1048576d:N1} / {dj.TotalBytes / 1048576d:N1} MB"
+                + (speed > 1024 ? $"   ·   {speed / 1048576d:N1} MB/s" : ""));
+
+            string title = Strings.T(
+                $"Tải về điện thoại (PC → Điện thoại) · {dj.DeviceName}  ({dj.DeviceCode})",
+                $"Download to phone (PC → Phone) · {dj.DeviceName}  ({dj.DeviceCode})");
+            string action = isPaused ? Strings.T("Tiếp tục", "Resume") : Strings.T("Tạm dừng", "Pause");
+            bool terminal = dj.Status is "completed" or "completed_with_errors" or "cancelled" or "revoked";
+            var syntheticProgress = busy ? new PhoneHost.Transfer(done, dj.TotalItems, receivedBytes, dj.TotalBytes, speed) : null;
+
+            return new BackupRow(
+                "dl:" + dj.Id, title, status, action, busy, waiting, percent, speed,
+                busy && dj.TotalBytes == 0,
+                busy || isPaused ? Visibility.Visible : Visibility.Collapsed,
+                isPaused, dj.DeviceName, syntheticProgress,
+                IsDownload: true,
+                CanCancel: isActive || isPaused,
+                CanRetry: dj.Status == "completed_with_errors" && dj.FailedItems > 0,
+                CanDismiss: terminal,
+                CustomDetail: detail);
+        });
+
+        var rows = downloadRows.Concat(backupRows).ToArray();
         if (_backups.SequenceEqual(rows)) return;
         _backups = rows;
         PhoneQueueList.ItemsSource = rows;
@@ -139,6 +265,26 @@ public partial class MainWindow
         if (sender is not Button { Tag: string id } || _phoneHost == null) return;
         try
         {
+            if (id.StartsWith("dl:", StringComparison.Ordinal))
+            {
+                var jobId = id[3..];
+                var job = _phoneHost.Store.GetDownloadJob(jobId);
+                if (job == null) return;
+                if (job.Status == "paused")
+                {
+                    _phoneHost.Store.ResumeDownloadJob(jobId);
+                    _phoneHost.RequestUsbDownload(job.DeviceId);
+                }
+                else if (job.Status is "queued" or "running")
+                {
+                    _phoneHost.Store.PauseDownloadJob(jobId);
+                    _phoneHost.CancelDownloadStream(jobId);
+                    _phoneHost.CancelUsbDownload(job.DeviceId);
+                }
+                _jobsChanged = true;
+                RefreshPhoneQueue();
+                return;
+            }
             var store = _phoneHost.Store;
             var p = store.Get(id);
             if (p.Revoked) return;
@@ -146,6 +292,47 @@ public partial class MainWindow
             RefreshPhoneQueue();
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "Đồng bộ điện thoại"); }
+    }
+
+    void CancelPhoneDownloadJob(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string id } || _phoneHost == null || !id.StartsWith("dl:", StringComparison.Ordinal)) return;
+        try
+        {
+            var jobId = id[3..];
+            var job = _phoneHost.Store.CancelDownloadJob(jobId);
+            _phoneHost.CancelDownloadStream(jobId);
+            if (job != null) _phoneHost.CancelUsbDownload(job.DeviceId);
+            _jobsChanged = true;
+            RefreshPhoneQueue();
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Tải về điện thoại"); }
+    }
+
+    void RetryPhoneDownloadJob(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string id } || _phoneHost == null || !id.StartsWith("dl:", StringComparison.Ordinal)) return;
+        try
+        {
+            var jobId = id[3..];
+            var retried = _phoneHost.Store.RetryFailedDownloadItems(jobId);
+            if (retried != null) _phoneHost.RequestUsbDownload(retried.DeviceId);
+            _jobsChanged = true;
+            RefreshPhoneQueue();
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Tải về điện thoại"); }
+    }
+
+    void DismissPhoneDownloadJob(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string id } || _phoneHost == null || !id.StartsWith("dl:", StringComparison.Ordinal)) return;
+        try
+        {
+            _phoneHost.Store.DismissDownloadJob(id[3..]);
+            _jobsChanged = true;
+            RefreshPhoneQueue();
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Tải về điện thoại"); }
     }
 
     void WatchUsb(PhoneHost host)
@@ -189,6 +376,7 @@ public partial class MainWindow
         control.Tick += async (_,_) => {
             if (host.Ports.Values.Any(r => r.Link is { Connected: false })) await host.DiscoverUsb();
             await host.CheckUsbConfig();
+            host.CheckUsbDownloads();
         };
         control.Start();
         Closed += (_,_) => control.Stop();

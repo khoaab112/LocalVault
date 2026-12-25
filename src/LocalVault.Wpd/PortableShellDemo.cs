@@ -205,6 +205,16 @@ public sealed partial class PortableShellDemo : IDisposable
         return Task.FromResult(bytes.ToArray());
     }
 
+    public Task<byte[]> ReadUsbAckBytesAsync(object sourceItem,long expectedSize,CancellationToken cancellationToken=default)
+    {
+        var name = GetName(sourceItem);
+        if(expectedSize is <=0 or >65536 || !System.Text.RegularExpressions.Regex.IsMatch(name,@"^lv-dl-ack-[0-9a-f]{32}-[0-9]+\.json$"))
+            throw new InvalidDataException("Tệp xác nhận USB không hợp lệ.");
+        using var bytes=new MemoryStream();
+        ReadStream(sourceItem,bytes,65536,false,cancellationToken);
+        return Task.FromResult(bytes.ToArray());
+    }
+
     public static object? FindDescriptorFile(object shellFolder, CancellationToken cancellationToken = default, Func<byte[],long>? verifyTimestamp = null)
     {
         var matches = new List<object>();

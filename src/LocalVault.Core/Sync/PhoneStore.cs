@@ -29,7 +29,7 @@ public record Plan(string State, long Offset = 0)
 public record PhoneJob(Phone Device, bool Pending);
 
 /// Calls are serialized by the host. Remote names are metadata only.
-public sealed class PhoneStore
+public sealed partial class PhoneStore
 {
     readonly VaultSession vault;
     readonly string staging;
@@ -123,6 +123,7 @@ public sealed class PhoneStore
             if (File.Exists(path) && Sha256Hasher.ComputeFileHashAsync(path).GetAwaiter().GetResult() == row[0])
                 FinishMove(item);
         }
+        InitDownloadSchema();
     }
 
     static SqliteCommand Command(SqliteConnection db, string sql, params object?[] args)
