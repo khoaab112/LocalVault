@@ -32,6 +32,7 @@ Xây dựng ứng dụng Windows quản lý ảnh, video và dữ liệu cá nh�
   - Album là **album ảo** quản lý trong database, không tạo bản sao vật lý.
   - Mọi chỉnh sửa thông tin (đổi ngày chụp, mô tả, tag, xoay hiển thị, gán tên người) là **non-destructive** (lưu trong SQLite, không ghi đè tệp media gốc trong kho).
   - **Kiểm tra dung lượng trước khi nhập:** Trước mọi phiên import, bắt buộc ước lượng dung lượng cần thiết và kiểm tra dung lượng trống trên HDD (chừa biên độ an toàn tối thiểu) để ngăn làm đầy cứng ổ đĩa.
+  - **Ẩn thư mục nội bộ khỏi Thư viện ảnh Android (`.nomedia`):** Khi cắm ổ cứng di động trực tiếp vào điện thoại Android, mọi thư mục nội bộ không chứa media gốc của người dùng (`app/`, `cache/`, `thumbnails/`, `data/`, `staging/`, `backups/`, `models/`, `logs/`, `takeout_inbox/` và mọi thư mục cache/icon/bản đồ/tài nguyên mới phát sinh về sau) **bắt buộc** phải có tệp rỗng `.nomedia` để Android `MediaScanner` không quét nhầm icon ứng dụng (VLC), mảnh bản đồ (`cache/map_tiles/`) hay ảnh thu nhỏ thành album ảnh thiết bị. **Tuyệt đối không** đặt `.nomedia` tại thư mục gốc kho (`<VaultRoot>`) hoặc trong `media/`.
 - **Không phụ thuộc hạ tầng ngoài:** Không máy chủ, không Docker, không tài khoản trực tuyến, không gọi API AI hay dịch vụ bản đồ bên ngoài.
 - **Phát triển & kiểm thử:** Phát triển trên SSD máy tính, nhưng bắt buộc thiết kế và kiểm thử định kỳ trên HDD cơ thực tế.
 

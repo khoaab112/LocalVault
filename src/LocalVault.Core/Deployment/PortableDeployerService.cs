@@ -294,6 +294,7 @@ public sealed class PortableDeployerService
 
             Directory.Move(stagingAppDir, targetPaths.AppDirectory);
             swappedApp = true;
+            targetPaths.EnsureNoMediaMarkers();
 
             // 4. Đồng bộ mô hình AI Local & cơ sở dữ liệu địa danh offline (payload/models -> <VaultRoot>/models)
             // Không bao giờ xóa model tùy chỉnh người dùng tự thêm vào.
