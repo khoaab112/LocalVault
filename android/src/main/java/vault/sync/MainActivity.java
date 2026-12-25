@@ -232,8 +232,9 @@ public class MainActivity extends Activity {
         input.requestFocus();
     }
     final int blue=0xff106ec8,ink=0xff172535,muted=0xff637389;
-    LinearLayout[] pages=new LinearLayout[3];
-    Button[] nav=new Button[3],filters=new Button[4];
+    LinearLayout[] pages=new LinearLayout[4];
+    Button[] nav=new Button[4],filters=new Button[4];
+    LibraryTabView libraryTab;
     LinearLayout footer,events,preview;
     TextView choice,folderInfo,speed,stats,live;
     ImageView thumb;
@@ -301,7 +302,8 @@ public class MainActivity extends Activity {
     Button date;
     int tab,filter;
     String day="",lastEvents="";
-    ScrollView[] scrolls=new ScrollView[3];
+    ScrollView[] scrolls=new ScrollView[4];
+    FrameLayout storageHost;
 
     LinearLayout row(LinearLayout parent){
         LinearLayout l=new LinearLayout(this);l.setGravity(Gravity.CENTER_VERTICAL);parent.addView(l);return l;
@@ -325,23 +327,26 @@ public class MainActivity extends Activity {
         b.setBackground(round(Color.WHITE,0xffdfe5ec,1,10));return b;
     }
     void go(int index){
-        if(tab==1&&index!=1)draft.clear();
+        if(tab==2&&index!=2)draft.clear();
         tab=index;
-        for(int i=0;i<3;i++){
-            scrolls[i].setVisibility(i==index?View.VISIBLE:View.GONE);
+        int[] icons={R.drawable.lv_cloud,R.drawable.lv_library,R.drawable.lv_folder,R.drawable.lv_past};
+        for(int i=0;i<4;i++){
+            View pane = i == 1 ? storageHost : scrolls[i];
+            pane.setVisibility(i==index?View.VISIBLE:View.GONE);
             nav[i].setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(i==index?blue:muted));nav[i].setTextColor(i==index?blue:muted);
             nav[i].setBackgroundColor(Color.WHITE);
-            var symbol=getDrawable(new int[]{R.drawable.lv_cloud,R.drawable.lv_folder,R.drawable.lv_past}[i]).mutate();
+            var symbol=getDrawable(icons[i]).mutate();
             symbol.setTint(i==index?blue:muted);
             android.graphics.drawable.LayerDrawable pill=new android.graphics.drawable.LayerDrawable(
                 new android.graphics.drawable.Drawable[]{round(i==index?0xffe8f4ff:Color.WHITE,0,0,18),symbol});
-            pill.setLayerInset(1,dp(18),dp(3),dp(18),dp(3));
-            pill.setBounds(0,0,dp(60),dp(29));
+            pill.setLayerInset(1,dp(14),dp(3),dp(14),dp(3));
+            pill.setBounds(0,0,dp(52),dp(29));
             nav[i].setCompoundDrawableTintList(null);
             nav[i].setCompoundDrawables(null,pill,null,null);
             nav[i].setSelected(i==index);
         }
-        footer.setVisibility(index==1?View.VISIBLE:View.GONE);
+        footer.setVisibility(index==2?View.VISIBLE:View.GONE);
+        if(index==1 && libraryTab!=null)libraryTab.onTabShown();
         rendered=null;render();
     }
     @Override public void onBackPressed(){if(tab!=0)go(0);else super.onBackPressed();}
@@ -605,10 +610,18 @@ public class MainActivity extends Activity {
         shell.setOnApplyWindowInsetsListener((v,in)->{
             v.setPadding(in.getSystemWindowInsetLeft(),in.getSystemWindowInsetTop(),in.getSystemWindowInsetRight(),in.getSystemWindowInsetBottom());return in;
         });
-        for(int i=0;i<3;i++){
-            pages[i]=column();pages[i].setPadding(dp(12),dp(9),dp(12),dp(12));
-            scrolls[i]=new ScrollView(this);scrolls[i].addView(pages[i]);shell.addView(scrolls[i],new LinearLayout.LayoutParams(-1,0,1));
+        for(int i=0;i<4;i++){
+            pages[i]=column();pages[i].setPadding(dp(12),dp(9),dp(12),i==1?dp(84):dp(12));
+            scrolls[i]=new ScrollView(this);scrolls[i].addView(pages[i]);
+            if(i==1){
+                storageHost=new FrameLayout(this);
+                storageHost.addView(scrolls[1],new FrameLayout.LayoutParams(-1,-1));
+                shell.addView(storageHost,new LinearLayout.LayoutParams(-1,0,1));
+            }else{
+                shell.addView(scrolls[i],new LinearLayout.LayoutParams(-1,0,1));
+            }
         }
+        libraryTab=new LibraryTabView(this,prefs,storageHost,scrolls[1],pages[1]);
         LinearLayout root=pages[0],top=row(root);
         ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.localvault);top.addView(logo,dp(25),dp(25));
         TextView brand=title(top,"LocalVault Sync",21);brand.setPadding(dp(6),0,dp(6),0);expand(brand);
@@ -724,7 +737,7 @@ public class MainActivity extends Activity {
         LinearLayout folders=card(root),fl=row(folders);
         folderInfo=label(fl,"Thư mục sao lưu",14);expand(folderInfo);icon(folderInfo,R.drawable.lv_folder);
         preview=row(fl);title(fl,"  ›",21).setTextColor(muted);
-        folders.setOnClickListener(v->go(1));
+        folders.setOnClickListener(v->go(2));
         LinearLayout settings=card(root);
         receiveToggle=new Switch(this);
         receiveToggle.setText("Cho phép nhận tệp từ PC này");
@@ -757,10 +770,10 @@ public class MainActivity extends Activity {
         badgeLayout.gravity=Gravity.START;
         badgeLayout.setMargins(0,dp(10),0,dp(16));
         versionBadge.setLayoutParams(badgeLayout);
-        LinearLayout head=row(pages[1]);
+        LinearLayout head=row(pages[2]);
         TextView back=title(head,"Thư mục sao lưu",19);icon(back,R.drawable.lv_arrow);expand(back);back.setOnClickListener(v->go(0));
         all=small(head,"Chọn tất cả",this::selectAll);all.setBackgroundColor(Color.TRANSPARENT);
-        LinearLayout overview=card(pages[1]),totalsRow=row(overview);
+        LinearLayout overview=card(pages[2]),totalsRow=row(overview);
         summary=label(totalsRow,"",13);summary.setTextColor(blue);summary.setTextSize(14);summary.setTypeface(Typeface.DEFAULT_BOLD);
         summary.setPadding(dp(9),dp(5),dp(9),dp(5));summary.setBackground(round(0xffdfedfc,0,0,12));
         summary.setLayoutParams(new LinearLayout.LayoutParams(-2,-2));
@@ -769,21 +782,21 @@ public class MainActivity extends Activity {
         selection.setProgressTintList(android.content.res.ColorStateList.valueOf(0xff91c5ee));
         overview.addView(selection,-1,dp(16));
         hint=label(overview,"ⓘ  Nhấn giữ thư mục để xem đường dẫn",13);hint.setTextColor(muted);
-        albums=column();pages[1].addView(albums);pcInfo=label(card(pages[1]),"",13);icon(pcInfo,R.drawable.lv_pc);
+        albums=column();pages[2].addView(albums);pcInfo=label(card(pages[2]),"",13);icon(pcInfo,R.drawable.lv_pc);
         footer=row(shell);footer.setBackground(round(Color.WHITE,0xffdde5ed,1,16));footer.setElevation(dp(4));footer.setPadding(dp(15),0,dp(14),0);
         choice=label(footer,"",13);expand(choice);
         save=small(footer,"Lưu và sao lưu",this::saveFolders);save.setTextColor(Color.WHITE);save.setBackground(round(blue,0,0,24));save.setPadding(dp(23),0,dp(23),0);
-        head=row(pages[2]);expand(title(head,"Lịch sử",22));date=small(head,"Lọc ngày",this::pickDate);icon(date,R.drawable.lv_calendar);
+        head=row(pages[3]);expand(title(head,"Lịch sử",22));date=small(head,"Lọc ngày",this::pickDate);icon(date,R.drawable.lv_calendar);
         Button clear=small(head,"Xóa",()->deleteLog(displayed));icon(clear,R.drawable.lv_delete);
         clear.setBackground(round(0xffffe9e8,0xffefb1ad,1,10));clear.setTextColor(0xffb52c28);
         ((LinearLayout.LayoutParams)clear.getLayoutParams()).leftMargin=dp(6);
-        LinearLayout filterBar=row(pages[2]);
+        LinearLayout filterBar=row(pages[3]);
         for(int i=0;i<filters.length;i++){
             int k=i;
             filters[i]=button(filterBar,new String[]{"Tất cả","Hoàn tất","Tạm dừng","Lỗi"}[i],()->{filter=k;render();});
             filters[i].setTextSize(12);filters[i].setPadding(0,0,0,0);
         }
-        LinearLayout totals=row(card(pages[2]));
+        LinearLayout totals=row(card(pages[3]));
         for(int j=0;j<3;j++){
             if(j>0){View sep=new View(this);sep.setBackgroundColor(0xffe3e8ef);totals.addView(sep,dp(1),dp(34));}
             LinearLayout col=column();totals.addView(col);expand(col);
@@ -792,17 +805,19 @@ public class MainActivity extends Activity {
             TextView sub=label(col,new String[]{"Đã sao lưu","Dung lượng","Lỗi"}[j],13);
             sub.setGravity(Gravity.CENTER);sub.setPadding(0,0,0,0);sub.setTextColor(muted);
         }
-        liveCard=card(pages[2]);liveCard.setBackground(round(Color.WHITE,0xffacd3f5,1,13));
+        liveCard=card(pages[3]);liveCard.setBackground(round(Color.WHITE,0xffacd3f5,1,13));
         live=label(liveCard,"",14);icon(live,R.drawable.lv_cloud);
         liveMeter=new Stripes();
         liveCard.addView(liveMeter,-1,dp(8));
-        events=column();pages[2].addView(events);
+        events=column();pages[3].addView(events);
         divider(shell);LinearLayout bottom=row(shell);bottom.setBackgroundColor(Color.WHITE);
-        for(int i=0;i<3;i++){
-            int k=i;nav[i]=button(bottom,new String[]{"Sao lưu","Thư mục","Lịch sử"}[i],()->go(k));
-            nav[i].setCompoundDrawablesWithIntrinsicBounds(0,new int[]{R.drawable.lv_cloud,R.drawable.lv_folder,R.drawable.lv_past}[i],0,0);
+        String[] navTitles={"Sao lưu","Lưu trữ","Thư mục","Lịch sử"};
+        int[] navIcons={R.drawable.lv_cloud,R.drawable.lv_library,R.drawable.lv_folder,R.drawable.lv_past};
+        for(int i=0;i<4;i++){
+            int k=i;nav[i]=button(bottom,navTitles[i],()->go(k));
+            nav[i].setCompoundDrawablesWithIntrinsicBounds(0,navIcons[i],0,0);
             nav[i].setPadding(0,dp(5),0,dp(5));
-            nav[i].setTextSize(13);
+            nav[i].setTextSize(12);
             nav[i].setMinHeight(dp(62));nav[i].setMinimumHeight(dp(62));
         }
         setContentView(shell);go(0);
@@ -862,6 +877,7 @@ public class MainActivity extends Activity {
         super.onStart();showDevice();SyncService.visible=true;SyncService.dirty=true;start();update.run();
     }
     protected void onStop(){SyncService.visible=false;handler.removeCallbacks(update);super.onStop();}
+    @Override protected void onDestroy(){if(libraryTab!=null)libraryTab.destroy();super.onDestroy();}
     void render(){
         showRequest();
 
@@ -1013,7 +1029,8 @@ public class MainActivity extends Activity {
                 "Bắt đầu "+fmt(transfer.start(),"HH:mm")+"  ·  "+speedText);
             liveMeter.setProgress(transfer.percent());
         }
-        if(tab==2)logPage();
+        if(tab==1 && libraryTab!=null)libraryTab.onTick();
+        if(tab==3)logPage();
         grant.setVisibility(SyncService.allowed(this)?View.GONE:View.VISIBLE);
         if(!showing&&(usb||prefs.contains("token"))&&!SyncService.allowed(this)&&!prefs.getBoolean("asked",false)){
             prefs.edit().putBoolean("asked",true).apply();permissions();

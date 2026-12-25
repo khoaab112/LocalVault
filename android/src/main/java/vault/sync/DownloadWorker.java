@@ -11,6 +11,9 @@ import javax.net.ssl.HttpsURLConnection;
 import java.io.*;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import android.content.pm.PackageManager;
+import static android.Manifest.permission.*;
 
 import static android.provider.MediaStore.MediaColumns.*;
 
@@ -33,6 +36,71 @@ final class DownloadWorker {
 
     static volatile LiveState live;
     static volatile JSONObject currentJob;
+    static final Set<String> activeDownloadHashes = ConcurrentHashMap.newKeySet();
+    static final Set<String> failedDownloadHashes = ConcurrentHashMap.newKeySet();
+    static final Set<String> completedDownloadHashes = ConcurrentHashMap.newKeySet();
+    static volatile long lastDownloadCompletedAt;
+    static volatile int lastDownloadCompletedCount;
+
+    static boolean hasFullMediaReadPermission(Context c) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return c.checkSelfPermission(READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+                && c.checkSelfPermission(READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED;
+        }
+        return c.checkSelfPermission(READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static Set<String> findExistingHashesOnDevice(Context ctx, Map<String, Long> shaToSize) {
+        Set<String> matched = new HashSet<>();
+        if (shaToSize == null || shaToSize.isEmpty() || !hasFullMediaReadPermission(ctx)) return matched;
+        Set<Long> wantedSizes = new HashSet<>(shaToSize.values());
+        Set<String> wantedHashes = new HashSet<>();
+        for (String h : shaToSize.keySet()) wantedHashes.add(h.toLowerCase(Locale.ROOT));
+        ContentResolver resolver = ctx.getContentResolver();
+        byte[] buf = new byte[64 * 1024];
+        String[] cols = {_ID, SIZE, VOLUME_NAME, MediaStore.Files.FileColumns.MEDIA_TYPE};
+        try (Cursor c = resolver.query(
+                MediaStore.Files.getContentUri("external"),
+                cols,
+                "media_type IN (1,3) AND is_pending=0 AND _size>0",
+                null,
+                null)) {
+            if (c == null) return matched;
+            while (c.moveToNext()) {
+                long sz = c.getLong(1);
+                if (!wantedSizes.contains(sz)) continue;
+                long id = c.getLong(0);
+                String vol = c.getString(2);
+                int mt = c.getInt(3);
+                Uri base = mt == 1
+                    ? MediaStore.Images.Media.getContentUri(vol)
+                    : MediaStore.Video.Media.getContentUri(vol);
+                Uri uri = ContentUris.withAppendedId(base, id);
+                if (ctx.checkSelfPermission(ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                    uri = MediaStore.setRequireOriginal(uri);
+                }
+                try (InputStream in = resolver.openInputStream(uri)) {
+                    if (in == null) continue;
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    long total = 0;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        md.update(buf, 0, n);
+                        total += n;
+                        if (total > sz) break;
+                    }
+                    if (total == sz) {
+                        String hash = Lan.hex(md.digest());
+                        if (wantedHashes.contains(hash)) {
+                            matched.add(hash);
+                            if (matched.size() == wantedHashes.size()) break;
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {}
+        return matched;
+    }
 
     private final SyncService service;
     private final SharedPreferences prefs;
@@ -274,12 +342,15 @@ final class DownloadWorker {
         if (!resp.optBoolean("hasJob")) {
             currentJob = null;
             live = null;
+            activeDownloadHashes.clear();
             return;
         }
         JSONObject job = resp.getJSONObject("job");
         currentJob = job;
         String jobId = job.getString("id");
         String status = job.getString("status");
+        String source = job.optString("source", "pc");
+        boolean phoneInitiated = "browse".equals(source) || "shared".equals(source);
         int totalItems = job.getInt("totalItems");
         long totalBytes = job.getLong("totalBytes");
         int completedItems = job.getInt("completedItems");
@@ -291,10 +362,11 @@ final class DownloadWorker {
         if (!"queued".equals(status) && !"running".equals(status)) {
             live = new LiveState(jobId, status, completedItems + skippedItems, totalItems, failedItems,
                 completedBytes, totalBytes, 0, "", job.optString("lastError", ""));
+            activeDownloadHashes.clear();
             return;
         }
 
-        if (!isReceiveAllowed(prefs)) {
+        if (!phoneInitiated && !isReceiveAllowed(prefs)) {
             live = new LiveState(jobId, "awaiting_permission", completedItems + skippedItems, totalItems, failedItems,
                 completedBytes, totalBytes, 0, "", "Chưa bật quyền nhận tệp từ PC này");
             return;
@@ -304,7 +376,17 @@ final class DownloadWorker {
         if (items == null || items.length() == 0) {
             live = new LiveState(jobId, status, completedItems + skippedItems, totalItems, failedItems,
                 completedBytes, totalBytes, 0, "", job.optString("lastError", ""));
+            activeDownloadHashes.clear();
             return;
+        }
+
+        activeDownloadHashes.clear();
+        for (int k = 0; k < items.length(); k++) {
+            String h = items.getJSONObject(k).optString("sha256", "").toLowerCase(Locale.ROOT);
+            if (!h.isEmpty()) {
+                activeDownloadHashes.add(h);
+                failedDownloadHashes.remove(h);
+            }
         }
 
         service.promote("Đang tải về điện thoại");
@@ -320,7 +402,7 @@ final class DownloadWorker {
                 processPendingControl(lan);
                 return;
             }
-            if (!isReceiveAllowed(prefs) || Thread.currentThread().isInterrupted()) {
+            if ((!phoneInitiated && !isReceiveAllowed(prefs)) || Thread.currentThread().isInterrupted()) {
                 return;
             }
 
@@ -344,6 +426,8 @@ final class DownloadWorker {
                     .put("jobId", jobId).put("seq", seq).put("state", "skipped_existing");
                 enqueueAck(ack);
                 flushPendingAcks(lan);
+                activeDownloadHashes.remove(sha256);
+                completedDownloadHashes.add(sha256);
                 skippedItems++;
                 completedBytes += size;
                 continue;
@@ -399,7 +483,7 @@ final class DownloadWorker {
                     if (out == null) throw new IOException("Không mở được luồng ghi MediaStore");
                     int n;
                     while ((n = in.read(ioBuffer)) > 0) {
-                        if (hasPendingControl() || !isReceiveAllowed(prefs) || Thread.currentThread().isInterrupted()) {
+                        if (hasPendingControl() || (!phoneInitiated && !isReceiveAllowed(prefs)) || Thread.currentThread().isInterrupted()) {
                             throw new InterruptedIOException("Đã dừng tải xuống");
                         }
                         out.write(ioBuffer, 0, n);
@@ -470,17 +554,22 @@ final class DownloadWorker {
                 completedItems++;
                 completedBytes += size;
                 sessionDownloaded++;
+                activeDownloadHashes.remove(sha256);
+                completedDownloadHashes.add(sha256);
             } catch (InterruptedIOException | IllegalStateException stopped) {
                 cleanupPending(resolver, pendingUri, published);
                 if (hasPendingControl()) processPendingControl(lan);
                 return;
             } catch (SecurityException revoked) {
                 cleanupPending(resolver, pendingUri, published);
+                activeDownloadHashes.clear();
                 live = null;
                 currentJob = null;
                 throw revoked;
             } catch (FileNotFoundException missing) {
                 cleanupPending(resolver, pendingUri, published);
+                activeDownloadHashes.remove(sha256);
+                failedDownloadHashes.add(sha256);
                 failedItems++;
                 sessionErrors++;
                 // PC already marked or will mark failed; send ack just in case
@@ -494,6 +583,8 @@ final class DownloadWorker {
                 if (ioEx instanceof java.net.SocketException || ioEx instanceof java.net.SocketTimeoutException || ioEx instanceof EOFException) {
                     throw ioEx;
                 }
+                activeDownloadHashes.remove(sha256);
+                failedDownloadHashes.add(sha256);
                 failedItems++;
                 sessionErrors++;
                 String errMsg = ioEx.getMessage() != null ? ioEx.getMessage() : "Lỗi lưu tệp";
@@ -511,6 +602,11 @@ final class DownloadWorker {
         if (!finalResp.optBoolean("hasJob")) {
             currentJob = null;
             live = null;
+            activeDownloadHashes.clear();
+            if (sessionDownloaded > 0) {
+                lastDownloadCompletedAt = SystemClock.elapsedRealtime();
+                lastDownloadCompletedCount = sessionDownloaded;
+            }
             if (sessionDownloaded > 0 || sessionErrors > 0) {
                 service.event(
                     "Tải về điện thoại (Album LocalVault)",

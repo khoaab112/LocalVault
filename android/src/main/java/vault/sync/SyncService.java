@@ -19,6 +19,8 @@ public class SyncService extends Service {
     record Transfer(int done,int count,long sent,int remaining,int percent,double speed,String album,long start){}
     static volatile Transfer transfer;
     static volatile long contact;
+    static volatile Lan activeLan;
+    static volatile JSONObject browsePermission;
     private String currentAlbum="";
     private int uploaded;
     static volatile String status="Chờ kết nối";
@@ -280,7 +282,7 @@ public class SyncService extends Service {
                 if(lan==null){
                     if(!status.startsWith("Kiểm tra"))status="Đang tìm PC";
                     Lan pc=new Lan(prefs,prefs.getString("pin",""));
-                    pc.find(null);lan=pc;dirty=true;
+                    pc.find(null);lan=pc;activeLan=pc;dirty=true;
                 }
                 sync();
                 retryUntil=0;
@@ -289,7 +291,7 @@ public class SyncService extends Service {
                 if(transfer!=null)perf("interrupted");
                 dirty=true;
                 if(retryUntil==0)retryUntil=SystemClock.elapsedRealtime()+RETRY_WINDOW;
-                if(e instanceof java.net.SocketTimeoutException){contact=0;lan=null;status="Chờ kết nối";}
+                if(e instanceof java.net.SocketTimeoutException){contact=0;lan=null;activeLan=null;status="Chờ kết nối";}
             }catch(Exception e){
                 dirty=true;
                 if(transfer!=null)perf(e.getClass().getSimpleName());
@@ -298,7 +300,7 @@ public class SyncService extends Service {
                     e instanceof IOException&&e.getMessage()!=null&&e.getMessage().startsWith("Kiểm tra")?e.getMessage():"Đang tìm PC";
                 if(!msg.equals(status)||!prefs.contains("token"))history(msg);
                 if(transfer!=null)event("Gián đoạn khi sao lưu","pause",uploaded,sent,0);
-                status=msg;contact=0;lan=null;
+                status=msg;contact=0;lan=null;activeLan=null;
             }finally{
                 transfer=null;
                 count=0;done=0;
@@ -340,6 +342,21 @@ public class SyncService extends Service {
         long freeBytes=DownloadWorker.freeStorageBytes();
         if(freeBytes>=0)q.put("freeBytes",freeBytes);
         config=lan.post("config",q);contact=SystemClock.elapsedRealtime();
+        activeLan=lan;
+        JSONObject bp=config.optJSONObject("browsePermission");
+        browsePermission=bp;
+        if(bp!=null){
+            int ver=bp.optInt("version",0);
+            boolean enabled=bp.optBoolean("enabled",false);
+            if(!enabled){
+                LibraryCache.clear(this);
+            }
+            LibraryCache.ensureVersion(this,ver);
+        }
+        String pcName=config.optString("vaultName","");
+        if(!pcName.isEmpty() && !pcName.equals(prefs.getString("vault",""))){
+            prefs.edit().putString("vault",pcName).apply();
+        }
         // Progress changes do not invalidate the folder grid or its draft.
         JSONObject stored=new JSONObject(config.toString());
         stored.remove("usbProgress");
@@ -365,7 +382,9 @@ public class SyncService extends Service {
             String dlStatus=dlJob.optString("status","");
             boolean usbPreferred=config.optBoolean("usbPreferred");
             if(("queued".equals(dlStatus)||"running".equals(dlStatus)) && !usbPreferred){
-                if(DownloadWorker.isReceiveAllowed(prefs)){
+                String dlSource=dlJob.optString("source","pc");
+                boolean phoneInit="browse".equals(dlSource)||"shared".equals(dlSource);
+                if(phoneInit || DownloadWorker.isReceiveAllowed(prefs)){
                     if(visible)promote("Đang tải về điện thoại");
                     if(foreground)wake.acquire(6*3600000L);
                 }

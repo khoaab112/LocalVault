@@ -45,7 +45,8 @@ public record DownloadJobSummary(
     int PendingItems,
     long CompletedBytes,
     string? LastError,
-    bool ForceRedownload = false);
+    bool ForceRedownload = false,
+    string Source = "pc");
 
 public record DownloadLink(
     string DeviceId,
@@ -126,6 +127,8 @@ public sealed partial class PhoneStore
             """);
         try { Write("ALTER TABLE phone_download_jobs ADD COLUMN force_redownload INTEGER NOT NULL DEFAULT 0;"); }
         catch { /* Column already exists */ }
+        try { Write("ALTER TABLE phone_download_jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'pc';"); }
+        catch { /* Column already exists */ }
     }
 
     bool IsInsideVault(string fullPath)
@@ -205,6 +208,14 @@ public sealed partial class PhoneStore
         IReadOnlyList<long> mediaIds,
         IReadOnlySet<string>? alreadyOnPhoneHashes = null,
         bool forceRedownload = false)
+        => CreateOrMergeDownloadJobInternal(deviceId, mediaIds, alreadyOnPhoneHashes, forceRedownload, "pc");
+
+    internal DownloadJobSummary CreateOrMergeDownloadJobInternal(
+        string deviceId,
+        IReadOnlyList<long> mediaIds,
+        IReadOnlySet<string>? alreadyOnPhoneHashes,
+        bool forceRedownload,
+        string source)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
         var phone = FindById(deviceId) ?? throw new UnauthorizedAccessException("Thiết bị không tồn tại.");
@@ -214,6 +225,83 @@ public sealed partial class PhoneStore
         var candidates = BuildDownloadCandidates(mediaIds);
         if (candidates.Count == 0)
             throw new InvalidOperationException("Không có tệp hợp lệ để tải về điện thoại (tệp khóa, thùng rác hoặc bị thiếu đã bị loại).");
+
+        // Shared queue deduplication (v2.1 + v2.2): if an active job exists for this device,
+        // reuse/merge into it so PC and Android requesting the same file share the same task.
+        var existingActive = GetActiveDownloadJobForDevice(deviceId);
+        if (existingActive != null && !forceRedownload && !existingActive.ForceRedownload)
+        {
+            var existingItems = GetDownloadJobItems(existingActive.Id, limit: 100000);
+            var activeHashes = existingItems
+                .Where(i => i.State is "pending" or "completed" or "skipped_existing")
+                .Select(i => i.Sha256)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            int nextSeq = existingItems.Length == 0 ? 0 : existingItems.Max(i => i.Seq);
+            var toAppend = new List<(int Seq, long MediaId, string Sha256, string Name, string RelPath, long Size, int MediaType, long TakenMs, long? CompanionOf, string State)>();
+            int appendedPending = 0;
+            long appendedBytes = 0;
+
+            foreach (var c in candidates)
+            {
+                if (activeHashes.Contains(c.Sha256)) continue;
+                var media = vault.Repository.GetMediaById(c.MediaId);
+                if (media == null || media.IsLocked || media.TrashedAtUtc != null) continue;
+                string relPath = c.IsCompanion ? media.LiveVideoRelativePath! : media.RelativePath;
+                bool exists = alreadyOnPhoneHashes != null && alreadyOnPhoneHashes.Contains(c.Sha256);
+                string state = exists ? "skipped_existing" : "pending";
+                if (!exists) appendedPending++;
+                appendedBytes += c.FileSize;
+                activeHashes.Add(c.Sha256);
+                toAppend.Add((++nextSeq, c.MediaId, c.Sha256, c.FileName, relPath, c.FileSize,
+                    (int)c.MediaType, c.DateTakenMs, c.IsCompanion ? c.MediaId : null, state));
+            }
+
+            string nowMerge = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            if (toAppend.Count > 0)
+            {
+                vault.ConnectionFactory.ExecuteWriteTransaction((db, tx) =>
+                {
+                    foreach (var it in toAppend)
+                    {
+                        using var icmd = Command(db, """
+                            INSERT INTO phone_download_items(
+                                job_id,seq,media_id,sha256,name,relative_path,size,media_type,date_taken_ms,
+                                companion_of_media_id,state,error,android_uri,updated_utc)
+                            VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,NULL,$11)
+                            """, existingActive.Id, it.Seq, it.MediaId, it.Sha256, it.Name, it.RelPath, it.Size,
+                            it.MediaType, it.TakenMs, it.CompanionOf, it.State, nowMerge);
+                        icmd.Transaction = tx;
+                        icmd.ExecuteNonQuery();
+                    }
+
+                    // If either side initiated from PC or browse, keep 'browse' if Android also approved,
+                    // or 'shared' when both contributed.
+                    string nextSource = existingActive.Source == source ? existingActive.Source : "shared";
+                    using var ucmd = Command(db, """
+                        UPDATE phone_download_jobs
+                        SET total_items = total_items + $1,
+                            total_bytes = total_bytes + $2,
+                            source = $3,
+                            updated_utc = $4
+                        WHERE id = $0
+                        """, existingActive.Id, toAppend.Count, appendedBytes, nextSource, nowMerge);
+                    ucmd.Transaction = tx;
+                    ucmd.ExecuteNonQuery();
+                });
+
+                if (appendedPending > 0)
+                    Log(deviceId, $"Gộp thêm {appendedPending} tệp vào tác vụ tải đang chờ");
+                QueueChanged?.Invoke();
+            }
+            else if (existingActive.Source != source && source == "browse")
+            {
+                Write("UPDATE phone_download_jobs SET source='shared', updated_utc=$1 WHERE id=$0", existingActive.Id, nowMerge);
+                QueueChanged?.Invoke();
+            }
+
+            return GetDownloadJob(existingActive.Id)!;
+        }
 
         var itemsToInsert = new List<(int Seq, long MediaId, string Sha256, string Name, string RelPath, long Size, int MediaType, long TakenMs, long? CompanionOf, string State)>();
         int seq = 0;
@@ -241,9 +329,9 @@ public sealed partial class PhoneStore
         vault.ConnectionFactory.ExecuteWriteTransaction((db, tx) =>
         {
             using (var jcmd = Command(db, """
-                INSERT INTO phone_download_jobs(id,device,status,created_utc,updated_utc,total_items,total_bytes,error,dismissed,force_redownload)
-                VALUES($0,$1,'queued',$2,$2,$3,$4,NULL,0,$5)
-                """, jobId, deviceId, now, itemsToInsert.Count, totalBytes, forceRedownload ? 1 : 0))
+                INSERT INTO phone_download_jobs(id,device,status,created_utc,updated_utc,total_items,total_bytes,error,dismissed,force_redownload,source)
+                VALUES($0,$1,'queued',$2,$2,$3,$4,NULL,0,$5,$6)
+                """, jobId, deviceId, now, itemsToInsert.Count, totalBytes, forceRedownload ? 1 : 0, source))
             {
                 jcmd.Transaction = tx;
                 jcmd.ExecuteNonQuery();
@@ -263,9 +351,10 @@ public sealed partial class PhoneStore
         });
 
         int skippedCount = itemsToInsert.Count - pendingCount;
+        string origin = source == "browse" ? "Tạo tác vụ tải từ điện thoại" : "Tạo tác vụ tải về điện thoại";
         Log(deviceId, skippedCount > 0
-            ? $"Tạo tác vụ tải về điện thoại · {pendingCount} tệp cần tải ({skippedCount} đã có)"
-            : $"Tạo tác vụ tải về điện thoại · {pendingCount} tệp");
+            ? $"{origin} · {pendingCount} tệp cần tải ({skippedCount} đã có)"
+            : $"{origin} · {pendingCount} tệp");
         QueueChanged?.Invoke();
         return GetDownloadJob(jobId)!;
     }
@@ -298,7 +387,8 @@ public sealed partial class PhoneStore
                    coalesce((SELECT count(*) FROM phone_download_items i WHERE i.job_id=j.id AND i.state='pending'),0),
                    coalesce((SELECT sum(i.size) FROM phone_download_items i WHERE i.job_id=j.id AND i.state IN ('completed','skipped_existing')),0),
                    coalesce(j.error, (SELECT i.error FROM phone_download_items i WHERE i.job_id=j.id AND i.state='failed' AND i.error IS NOT NULL ORDER BY i.seq DESC LIMIT 1), ''),
-                   coalesce(j.force_redownload, 0)
+                   coalesce(j.force_redownload, 0),
+                   coalesce(j.source, 'pc')
             FROM phone_download_jobs j
             LEFT JOIN phones p ON p.id=j.device
             {whereAndOrder}
@@ -307,7 +397,7 @@ public sealed partial class PhoneStore
             r[0], r[1], r[2], PhoneIdentity.Code(r[3]), r[4], r[5], r[6],
             int.Parse(r[7]), long.Parse(r[8]),
             int.Parse(r[9]), int.Parse(r[10]), int.Parse(r[11]), int.Parse(r[12]),
-            long.Parse(r[13]), string.IsNullOrEmpty(r[14]) ? null : r[14], r[15] == "1")).ToList();
+            long.Parse(r[13]), string.IsNullOrEmpty(r[14]) ? null : r[14], r[15] == "1", r[16])).ToList();
     }
 
     public DownloadJobItem[] GetDownloadJobItems(string jobId, string? stateFilter = null, int limit = 200)
@@ -335,7 +425,7 @@ public sealed partial class PhoneStore
     public AuthorizedDownload AuthorizeDownloadFile(Phone phone, string jobId, int seq)
     {
         if (phone.Revoked) throw new UnauthorizedAccessException("Thiết bị đã bị thu hồi quyền.");
-        var jobRow = Query("SELECT device,status FROM phone_download_jobs WHERE id=$0", jobId).FirstOrDefault()
+        var jobRow = Query("SELECT device,status,coalesce(source,'pc') FROM phone_download_jobs WHERE id=$0", jobId).FirstOrDefault()
             ?? throw new UnauthorizedAccessException("Không tìm thấy tác vụ tải xuống.");
         if (jobRow[0] != phone.Id)
             throw new UnauthorizedAccessException("Tác vụ không thuộc thiết bị này.");
@@ -346,6 +436,12 @@ public sealed partial class PhoneStore
             ?? throw new FileNotFoundException("Không tìm thấy mục cần tải.");
         if (item.State is "cancelled" or "completed" or "skipped_existing")
             throw new InvalidOperationException($"Mục đang ở trạng thái {item.State}.");
+
+        if (jobRow[2] == "browse" && !IsMediaAuthorizedForBrowse(phone, item.MediaId))
+        {
+            MarkDownloadItemFailed(phone, jobId, seq, "Quyền xem thư viện đã thay đổi");
+            throw new UnauthorizedAccessException("Mục này không còn nằm trong quyền xem thư viện.");
+        }
 
         var media = vault.Repository.GetMediaById(item.MediaId);
         if (media == null)

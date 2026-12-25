@@ -193,7 +193,8 @@ public partial class MainWindow
                 && DateTime.UtcNow - dlLive.Seen < TimeSpan.FromSeconds(10)
                 && dlLive.Report.JobId == dj.Id;
             var rpt = hasLive ? dlLive.Report : null;
-            bool receiveAllowed = !host.Capabilities.TryGetValue(dj.DeviceId, out var cap) ? usbAttached : cap.ReceiveAllowed;
+            bool receiveAllowed = dj.Source is "browse" or "shared"
+                || (!host.Capabilities.TryGetValue(dj.DeviceId, out var cap) ? usbAttached : cap.ReceiveAllowed);
 
             bool isPaused = dj.Status == "paused";
             bool isActive = dj.Status is "queued" or "running";
@@ -234,9 +235,18 @@ public partial class MainWindow
                 $"{done:N0} / {dj.TotalItems:N0} files   ·   {dj.PendingItems:N0} left   ·   {receivedBytes / 1048576d:N1} / {dj.TotalBytes / 1048576d:N1} MB"
                 + (speed > 1024 ? $"   ·   {speed / 1048576d:N1} MB/s" : ""));
 
-            string title = Strings.T(
-                $"Tải về điện thoại (PC → Điện thoại) · {dj.DeviceName}  ({dj.DeviceCode})",
-                $"Download to phone (PC → Phone) · {dj.DeviceName}  ({dj.DeviceCode})");
+            string title = dj.Source switch
+            {
+                "browse" => Strings.T(
+                    $"Tải về điện thoại (Thư viện PC → Điện thoại) · {dj.DeviceName}  ({dj.DeviceCode})",
+                    $"Download to phone (PC Library → Phone) · {dj.DeviceName}  ({dj.DeviceCode})"),
+                "shared" => Strings.T(
+                    $"Tải về điện thoại (PC & Điện thoại) · {dj.DeviceName}  ({dj.DeviceCode})",
+                    $"Download to phone (PC & Phone) · {dj.DeviceName}  ({dj.DeviceCode})"),
+                _ => Strings.T(
+                    $"Tải về điện thoại (PC → Điện thoại) · {dj.DeviceName}  ({dj.DeviceCode})",
+                    $"Download to phone (PC → Phone) · {dj.DeviceName}  ({dj.DeviceCode})")
+            };
             string action = isPaused ? Strings.T("Tiếp tục", "Resume") : Strings.T("Tạm dừng", "Pause");
             bool terminal = dj.Status is "completed" or "completed_with_errors" or "cancelled" or "revoked";
             var syntheticProgress = busy ? new PhoneHost.Transfer(done, dj.TotalItems, receivedBytes, dj.TotalBytes, speed) : null;
@@ -450,6 +460,8 @@ internal sealed class PhonesWindow : Window
     string signature = "";
     readonly Dictionary<string,string> folderFilters=new();
     readonly Dictionary<(string Device,string Album),bool> draft = new();
+    readonly Dictionary<string,string> browseModeDraft = new();
+    readonly Dictionary<string,HashSet<long>> browseAlbumsDraft = new();
 
     static TextBlock Label(string text, double size = 14, bool bold = false) => new()
     {
@@ -1154,7 +1166,8 @@ internal sealed class PhonesWindow : Window
         requestedCovers.RemoveWhere(id => !host.AttachedUsb.Contains(id));
         string key = usbView + "|" + host.PreviewVersion + "|" + string.Join("|", devices.Select(d => {
             var pr = host.Current(d.Phone.Id).Progress;
-            return $"{d.Phone.Id}:{d.Phone.Revision}:{d.Count}:{d.Last}:{d.Error}:{Wifi(d.Phone.Id)}:{Mode(d.Phone)}:{Status(d.Phone)}:{Calculating(d.Phone)}:{pr?.Done}:{pr?.Sent}";
+            var bp = host.Store.GetBrowsePermission(d.Phone.Id);
+            return $"{d.Phone.Id}:{d.Phone.Revision}:{bp.Version}:{bp.Mode}:{bp.AlbumIds.Length}:{d.Count}:{d.Last}:{d.Error}:{Wifi(d.Phone.Id)}:{Mode(d.Phone)}:{Status(d.Phone)}:{Calculating(d.Phone)}:{pr?.Done}:{pr?.Sent}";
         }));
         key = $"{host.Store.FolderVersion}:{revokedTab}:{history.Length}:{history.FirstOrDefault()?.Id}:" + key;
         foreach(var log in logs.Values)if(log.IsVisible)log.Reload();
@@ -1183,6 +1196,22 @@ internal sealed class PhonesWindow : Window
             bool calculating=Calculating(p);
             var header=new DockPanel {Margin=new Thickness(0,0,0,9)};
             var badges=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+            string? active = expanded.GetValueOrDefault(p.Id);
+            var settingsBtn = ActionButton("", () =>
+            {
+                if (active == "folders") foreach (var album in p.Albums) draft.Remove((p.Id, album.Id));
+                if (active == "browse") expanded.Remove(p.Id);
+                else expanded[p.Id] = "browse";
+                signature = "";
+            }, active == "browse" ? ControlAppearance.Primary : ControlAppearance.Secondary);
+            settingsBtn.Icon = new SymbolIcon(SymbolRegular.Settings20) { FontSize = 18 };
+            settingsBtn.Padding = new Thickness(9, 5, 9, 5);
+            settingsBtn.Margin = new Thickness(0, 0, 6, 0);
+            settingsBtn.Height = 32;
+            settingsBtn.CornerRadius = new CornerRadius(11);
+            settingsBtn.ToolTip = "Cài đặt thiết bị · Quyền xem thư viện";
+            System.Windows.Automation.AutomationProperties.SetName(settingsBtn, "Cài đặt quyền xem thư viện");
+            badges.Children.Add(settingsBtn);
             badges.Children.Add(TransportBadge("Wi-Fi",SymbolRegular.Globe24,Wifi(p.Id)));
             badges.Children.Add(TransportBadge("USB",SymbolRegular.UsbStick20,connected));
             DockPanel.SetDock(badges,Dock.Right);
@@ -1257,10 +1286,18 @@ internal sealed class PhonesWindow : Window
             Meta(SymbolRegular.HardDrive20, $"{d.Bytes / 1048576d:N1} MB");
             Dot();
             Meta(SymbolRegular.Clock20, last);
+            Dot();
+            var browsePerm = host.Store.GetBrowsePermission(p.Id);
+            string browseLabel = browsePerm.Mode switch
+            {
+                "all" => "Xem thư viện: Toàn bộ thường",
+                "albums" => $"Xem thư viện: {browsePerm.AlbumIds.Length} album",
+                _ => "Xem thư viện: Tắt"
+            };
+            Meta(SymbolRegular.Image20, browseLabel);
             card.Children.Add(saved);
             var buttons = new WrapPanel();
             card.Children.Add(buttons);
-            string? active = expanded.GetValueOrDefault(p.Id);
             void Edit(Func<Phone, Phone> change) => host.Store.Save(change(host.Store.Get(p.Id)));
             void Tool(string id, string caption, Action? click = null)
             {
@@ -1297,6 +1334,7 @@ internal sealed class PhonesWindow : Window
                 tool.Icon=new SymbolIcon(id switch {
                     "pause"=>p.Paused?SymbolRegular.Play16:SymbolRegular.Pause16,
                     "scan"=>SymbolRegular.ArrowClockwise16,"folders"=>SymbolRegular.Folder20,
+                    "browse"=>SymbolRegular.Image20,
                     "history"=>SymbolRegular.History20,_=>SymbolRegular.Prohibited16 });
                 tool.Height=36;
                 tool.FontSize=14;
@@ -1308,6 +1346,7 @@ internal sealed class PhonesWindow : Window
                         : (Color.FromRgb(245,158,11), Color.FromRgb(217,119,6)),
                     "scan" => (Color.FromRgb(37,99,235), Color.FromRgb(29,78,216)),
                     "folders" => (Color.FromRgb(180,108,10), Color.FromRgb(146,84,8)),
+                    "browse" => (Color.FromRgb(13,148,136), Color.FromRgb(15,118,110)),
                     "history" => (Color.FromRgb(67,70,168), Color.FromRgb(55,58,145)),
                     "unlink" => (Color.FromRgb(239,68,68), Color.FromRgb(220,38,38)),
                     _ => (Color.FromRgb(185,28,28), Color.FromRgb(153,27,27))
@@ -1363,6 +1402,11 @@ internal sealed class PhonesWindow : Window
             if (active == "history")
             {
                 card.Children.Add(ActivityPanel(p.Id));
+                continue;
+            }
+            if (active == "browse")
+            {
+                card.Children.Add(BuildBrowsePermissionPanel(p, browsePerm));
                 continue;
             }
             if (active == "scan")
@@ -1560,6 +1604,170 @@ internal sealed class PhonesWindow : Window
         text.VerticalAlignment = VerticalAlignment.Center;
         row.Children.Add(text);
         return row;
+    }
+
+    UIElement BuildBrowsePermissionPanel(Phone p, BrowsePermission saved)
+    {
+        var panel = new StackPanel();
+        var titleRow = WithIcon(SymbolRegular.Settings20, Label("Cài đặt thiết bị · Quyền xem thư viện PC", 15, true));
+        panel.Children.Add(titleRow);
+
+        var desc = Label(
+            "Mặc định bật xem toàn bộ thư viện thường. Cho phép thiết bị này tìm, xem trước và tải bản gốc về album LocalVault. " +
+            "Bao gồm dữ liệu Google Takeout trong phạm vi được cấp. Luôn ẩn Thư mục khóa và Thùng rác. " +
+            "Quyền này độc lập với quyền sao lưu lên PC và gửi tệp từ PC.", 12);
+        desc.Foreground = Muted;
+        desc.Margin = new Thickness(0, 2, 0, 10);
+        panel.Children.Add(desc);
+
+        string currentMode = browseModeDraft.TryGetValue(p.Id, out var dm) ? dm : saved.Mode;
+        if (!browseAlbumsDraft.TryGetValue(p.Id, out var draftSet))
+        {
+            draftSet = new HashSet<long>(saved.AlbumIds);
+        }
+
+        var modeGroup = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+        RadioButton MakeModeRadio(string value, string caption, string sub)
+        {
+            var rb = new RadioButton
+            {
+                GroupName = "browse_mode_" + p.Id,
+                IsChecked = currentMode == value,
+                Margin = new Thickness(0, 4, 0, 4),
+                Content = new StackPanel
+                {
+                    Children =
+                    {
+                        new TextBlock { Text = caption, FontSize = 14, FontWeight = FontWeights.SemiBold },
+                        new TextBlock { Text = sub, FontSize = 12, Foreground = Muted, TextWrapping = TextWrapping.Wrap }
+                    }
+                }
+            };
+            rb.Checked += (_, _) =>
+            {
+                if (browseModeDraft.GetValueOrDefault(p.Id, saved.Mode) == value) return;
+                browseModeDraft[p.Id] = value;
+                if (!browseAlbumsDraft.ContainsKey(p.Id))
+                    browseAlbumsDraft[p.Id] = new HashSet<long>(saved.AlbumIds);
+                signature = "";
+                Update();
+            };
+            return rb;
+        }
+
+        modeGroup.Children.Add(MakeModeRadio("all", "Toàn bộ thư viện thông thường (mặc định)", "Tất cả ảnh và video thường (gồm Google Takeout), không gồm Thư mục khóa và Thùng rác."));
+        modeGroup.Children.Add(MakeModeRadio("albums", "Chỉ các album cụ thể", "Chỉ hiển thị và cho phép tải ảnh/video thuộc các album thường được chọn bên dưới."));
+        modeGroup.Children.Add(MakeModeRadio("none", "Tắt", "Không cho phép thiết bị xem thư viện trên PC."));
+        panel.Children.Add(modeGroup);
+
+        var selectableAlbums = host.Store.ListSelectableVaultAlbums();
+        if (currentMode == "albums")
+        {
+            var albumBox = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 10, 12, 10),
+                Margin = new Thickness(0, 4, 0, 10)
+            };
+            albumBox.SetResourceReference(Border.BorderBrushProperty, "ControlElevationBorderBrush");
+            albumBox.SetResourceReference(Border.BackgroundProperty, "ControlFillColorTertiaryBrush");
+
+            var albumContent = new StackPanel();
+            if (selectableAlbums.Length == 0)
+            {
+                var emptyAlb = Label("Kho hiện chưa có album thường nào. Hãy tạo album hoặc chọn Toàn bộ thư viện thông thường.", 12);
+                emptyAlb.Foreground = Muted;
+                albumContent.Children.Add(emptyAlb);
+            }
+            else
+            {
+                albumContent.Children.Add(Label($"Chọn album được phép xem ({draftSet.Count} / {selectableAlbums.Length}):", 13, true));
+                var wrap = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+                foreach (var alb in selectableAlbums)
+                {
+                    var cb = new CheckBox
+                    {
+                        Content = $"{alb.Name} ({alb.ItemCount:N0})",
+                        IsChecked = draftSet.Contains(alb.Id),
+                        Margin = new Thickness(0, 4, 16, 4),
+                        MinWidth = 180
+                    };
+                    cb.Checked += (_, _) =>
+                    {
+                        if (!browseAlbumsDraft.TryGetValue(p.Id, out var set))
+                            browseAlbumsDraft[p.Id] = set = new HashSet<long>(saved.AlbumIds);
+                        set.Add(alb.Id);
+                        browseModeDraft[p.Id] = "albums";
+                        signature = "";
+                        Update();
+                    };
+                    cb.Unchecked += (_, _) =>
+                    {
+                        if (!browseAlbumsDraft.TryGetValue(p.Id, out var set))
+                            browseAlbumsDraft[p.Id] = set = new HashSet<long>(saved.AlbumIds);
+                        set.Remove(alb.Id);
+                        browseModeDraft[p.Id] = "albums";
+                        signature = "";
+                        Update();
+                    };
+                    wrap.Children.Add(cb);
+                }
+                albumContent.Children.Add(wrap);
+            }
+            albumBox.Child = albumContent;
+            panel.Children.Add(albumBox);
+        }
+
+        bool dirty = currentMode != saved.Mode
+            || (currentMode == "albums" && !draftSet.SetEquals(saved.AlbumIds));
+
+        var actions = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+        var saveBtn = ActionButton("Lưu quyền xem thư viện", () =>
+        {
+            string modeToSave = currentMode;
+            long[] albumsToSave = modeToSave == "albums" ? draftSet.ToArray() : [];
+            if (modeToSave == "albums" && albumsToSave.Length == 0)
+            {
+                MessageBox.Show(this, "Hãy chọn ít nhất 1 album hoặc chuyển sang chế độ Tắt / Toàn bộ thư viện thông thường.", "Quyền xem thư viện");
+                return;
+            }
+            var res = host.Store.SetBrowsePermission(p.Id, modeToSave, albumsToSave);
+            host.NotifyBrowsePermissionChanged(p.Id, res.AffectedDownloadJobIds);
+            browseModeDraft.Remove(p.Id);
+            browseAlbumsDraft.Remove(p.Id);
+            signature = "";
+        }, ControlAppearance.Primary);
+        saveBtn.Icon = new SymbolIcon(SymbolRegular.Save20);
+        saveBtn.IsEnabled = dirty;
+        actions.Children.Add(saveBtn);
+
+        if (dirty)
+        {
+            var resetBtn = ActionButton("Hủy thay đổi", () =>
+            {
+                browseModeDraft.Remove(p.Id);
+                browseAlbumsDraft.Remove(p.Id);
+                signature = "";
+            });
+            actions.Children.Add(resetBtn);
+        }
+
+        if (saved.Enabled)
+        {
+            var disableBtn = ActionButton("Tắt quyền xem ngay", () =>
+            {
+                var res = host.Store.SetBrowsePermission(p.Id, "none", []);
+                host.NotifyBrowsePermissionChanged(p.Id, res.AffectedDownloadJobIds);
+                browseModeDraft.Remove(p.Id);
+                browseAlbumsDraft.Remove(p.Id);
+                signature = "";
+            }, ControlAppearance.Danger);
+            actions.Children.Add(disableBtn);
+        }
+
+        panel.Children.Add(actions);
+        return panel;
     }
 
     readonly Dictionary<string,Controls.PhoneHistory> logs = new();

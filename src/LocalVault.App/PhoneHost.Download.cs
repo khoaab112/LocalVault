@@ -141,6 +141,7 @@ internal sealed partial class PhoneHost
         {
             id = job.Id,
             status = job.Status,
+            source = job.Source,
             totalItems = job.TotalItems,
             totalBytes = job.TotalBytes,
             completedItems = job.CompletedItems,
@@ -211,6 +212,7 @@ internal sealed partial class PhoneHost
                     {
                         id = job.Id,
                         status = job.Status,
+                        source = job.Source,
                         totalItems = job.TotalItems,
                         totalBytes = job.TotalBytes,
                         completedItems = job.CompletedItems,

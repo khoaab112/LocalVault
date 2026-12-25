@@ -226,6 +226,7 @@ internal sealed partial class PhoneHost : IDisposable
         foreach (var k in previews.Keys.Where(k => k.Device == id)) previews.TryRemove(k, out _);
         if (sessions.TryRemove(id, out var s)) s.Cancel();
         Activity.TryRemove(id, out _);
+        NotifyBrowsePermissionChanged(id);
         DisconnectDownloads(id);
     }
 
@@ -331,6 +332,21 @@ internal sealed partial class PhoneHost : IDisposable
                 await StreamDownloadFileAsync(context, p, body!, ct);
                 return;
             }
+            if (req.Path == "/browse/thumb")
+            {
+                await StreamBrowseThumbnailAsync(context, p, body!, ct);
+                return;
+            }
+            if (req.Path == "/browse/preview")
+            {
+                await StreamBrowsePreviewAsync(context, p, body!, ct);
+                return;
+            }
+            if (req.Path == "/browse/stream")
+            {
+                await StreamBrowseVideoRangeAsync(context, p, body!, ct);
+                return;
+            }
             await gate.WaitAsync(ct);
             object response;
             try
@@ -371,8 +387,15 @@ internal sealed partial class PhoneHost : IDisposable
                         }
                         response=new {backupState=BackupMode(updated,false).ToString(),usbActive,usbSession,usbPreferred=PreferUsb(id),usbProgress=usb.Progress,updated.Id,updated.Name,updated.Revision,updated.Paused,updated.Scan,
                             updated.Albums,updated.Revoked,updated.DeviceKey,updated.Model,remaining=cached.Counts,
-                            preflightId=PendingPreflightId(id),downloadJob=BuildDownloadConfigSummary(id)};
+                            preflightId=PendingPreflightId(id),downloadJob=BuildDownloadConfigSummary(id),
+                            browsePermission=BuildBrowseConfigSummary(id),vaultName=Environment.MachineName};
 
+                        break;
+                    case "/browse/albums":
+                    case "/browse/explore":
+                    case "/browse/items":
+                    case "/browse/download":
+                        response = HandleBrowseJsonEndpoint(p, req.Path.Value!, body!);
                         break;
                     case "/download/preflight/poll":
                     case "/download/preflight/result":

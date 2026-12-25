@@ -1,9 +1,9 @@
-# LocalVault 2.1.0 và LocalVault Sync
+# LocalVault 2.2.0 và LocalVault Sync
 
 ## Cài và ghép nối
 
-1. Trên Windows 10/11 x64, chạy `publish/release/LocalVault-Setup-v2.1.0/LocalVault.Setup.exe` cùng thư mục `payload`. Dùng kho thử riêng trước khi áp dụng cho kho chính. Đóng bản cũ trước khi nâng cấp và giữ bản sao dự phòng độc lập.
-2. Cài `publish/release/LocalVault-Sync-v2.1.0-debug.apk` trên Android 10 trở lên. Đây là bản thử ký bằng khóa debug của máy build. Khi phát hành cần ký APK bằng khóa phát hành riêng và giữ khóa cho các lần cập nhật.
+1. Trên Windows 10/11 x64, chạy `publish/release/LocalVault-Setup-v2.2.0/LocalVault.Setup.exe` cùng thư mục `payload`. Dùng kho thử riêng trước khi áp dụng cho kho chính. Đóng bản cũ trước khi nâng cấp và giữ bản sao dự phòng độc lập.
+2. Cài `publish/release/LocalVault-Sync-v2.2.0-debug.apk` trên Android 10 trở lên. Đây là bản thử ký bằng khóa debug của máy build. Khi phát hành cần ký APK bằng khóa phát hành riêng và giữ khóa cho các lần cập nhật.
 3. Đặt PC và Android trên cùng mạng nội bộ tin cậy. PC có thể nối dây. Cho phép LocalVault qua tường lửa Windows trên mạng riêng nếu được hỏi. Cần TCP và UDP 48672. Không chuyển tiếp cổng ra Internet.
 4. Trên PC, chọn **Đồng bộ điện thoại → Thêm thiết bị**. Trên Android chọn **Quét QR ghép nối** và cấp quyền camera. Mã hết hạn sau 3 phút và chỉ nhận một yêu cầu.
 5. Kiểm tra tên máy trên PC. Chọn thiết bị mới hoặc khôi phục một thiết bị đã lưu rồi chọn **Cho phép**. Khôi phục vô hiệu hóa thông tin kết nối cũ. Nếu đã đổi tài khoản Windows hoặc máy PC, dùng QR mới và khôi phục để giữ lịch sử.
@@ -93,3 +93,27 @@ Khi mở quản lý thiết bị, PC đã ghép nối có thể xem ảnh đại
 - Kiểm thử tự động .NET: 123/123 đạt (bao gồm 7 bài mới trong `PhoneDownloadTests`: chặn Locked/Thùng rác/đường dẫn ngoài kho, chặn khi khóa/xóa sau khi tạo tác vụ, thu hồi giữa chừng vô hiệu hóa tác vụ, ghi liên kết URI và chống sao lưu vòng lặp, bỏ qua bản trùng nội dung và cho tải lại sau khi xóa, tạm dừng/tiếp tục/khôi phục sau khởi động lại/thử lại lỗi/idempotent ACK, tách biệt nhiều thiết bị).
 - Build thành công PC (`LocalVault.slnx` + bộ cài `LocalVault-Setup-v2.1.0`) và Android APK (`LocalVault-Sync-v2.1.0-debug.apk`, `versionName = 2.1.0`, `versionCode = 20100`).
 - Chưa kiểm chứng thực tế trên thiết bị Xiaomi/Android vật lý cho: nhóm ảnh & video chung album `LocalVault` trong ứng dụng Thư viện Xiaomi, khóa màn hình lâu / ngắt Wi-Fi vật lý giữa video lớn và thao tác UI trực tiếp trên màn hình cảm ứng. Cần kiểm chứng các mục này trên máy thật trước khi phát hành rộng.
+
+## Duyệt kho PC và tải từ điện thoại (v2.2.0)
+
+### Quyền xem thư viện trên PC
+
+- Trong **Đồng bộ điện thoại → Kết nối**, mỗi thiết bị có mục **Quyền xem thư viện** riêng, mặc định **Tắt** (kể cả thiết bị đã ghép nối từ các phiên bản trước).
+- Hỗ trợ 3 chế độ: **Tắt**, **Toàn bộ thư viện thông thường** (bao gồm dữ liệu Google Takeout đã nhập, không gồm Thư mục khóa và Thùng rác) hoặc **Chỉ các album cụ thể** (chỉ liệt kê album thường).
+- Quyền xem thư viện hoạt động độc lập với quyền sao lưu lên PC và tính năng PC chủ động gửi tệp về điện thoại (v2.1).
+- Mọi API duyệt kho (`/browse/albums`, `/browse/items`, `/browse/thumb`, `/browse/preview`, `/browse/stream`, `/browse/download`) đều lọc theo quyền thiết bị trước khi phân trang, không bao giờ trả về tệp khóa, thùng rác, đường dẫn nội bộ hay dữ liệu ngoài phạm vi cấp phép.
+- Khi thu hẹp hoặc tắt quyền, PC tăng số phiên bản quyền (`browsePermission.version`), hủy các luồng xem/phát đang mở, dừng các mục tải đang chờ thuộc tác vụ duyệt bị mất quyền; Android lập tức xóa bộ nhớ đệm ảnh thu nhỏ liên quan trong khi giữ nguyên các bản gốc đã lưu vào album `LocalVault`.
+
+### Trải nghiệm Android và hàng đợi tải dùng chung
+
+- Thanh điều hướng dưới gồm 4 mục: **Sao lưu · Thư viện · Thư mục · Lịch sử**. Mục **Thư viện** hiển thị tên PC, trạng thái kết nối và hướng dẫn theo ngữ cảnh khi chưa ghép nối, PC ngoại tuyến hoặc chưa bật quyền xem thư viện.
+- Lưới ảnh/video sắp xếp theo ngày chụp (mới nhất trước), hỗ trợ bộ lọc **Tất cả · Album · Video · Yêu thích**, tìm theo tên tệp hoặc tên album, phân trang keyset, tải ảnh thu nhỏ theo vùng đang xem với bộ nhớ đệm RAM/đĩa giới hạn dung lượng và giữ vị trí cuộn khi quay lại.
+- Chạm để mở trình xem toàn màn hình (`LibraryViewerActivity`): phóng to chụm/chạm đúp, vuốt chuyển ảnh, phát video qua LAN có thanh tua bằng `MediaDataSource` qua HTTPS đã ghim chứng chỉ. Xem trước không lưu bản gốc vào Thư viện Android.
+- Nhấn giữ để chọn nhiều mục hoặc tải trực tiếp từ màn xem chi tiết. Phân biệt rõ trạng thái: **Chỉ có trên PC**, **Đã có trên điện thoại**, **Đang tải**, **Lỗi** và **Chưa kiểm tra** (khi quyền đọc ảnh hạn chế).
+- Nhấn **Tải về điện thoại** hiển thị số mục cần tải, số đã có, dung lượng và đích **Album LocalVault** (`Pictures/LocalVault/`), xác nhận một lần cho cả lô. Dùng chung hoàn toàn hàng đợi tải xuống, đối chiếu SHA-256, MediaStore và lịch sử của v2.1; nếu PC và Android cùng yêu cầu một tệp cho cùng thiết bị, hệ thống gộp vào cùng một tác vụ mà không tạo bản trùng. Sau khi tải xong, hiển thị nút **Mở album LocalVault** và cập nhật trạng thái ngay.
+
+### Kiểm thử 2.2.0
+
+- Kiểm thử tự động .NET: **127/127** đạt (bao gồm 4 bài kiểm thử mới trong `PhoneBrowseTests`: mặc định tắt và chặn truy cập, kho thử lớn 240+ mục gồm Takeout/video/yêu thích/nhiều album + ẩn Locked/Thùng rác + phân trang keyset/tìm kiếm, tách biệt quyền giữa 2 thiết bị và thu hẹp quyền giữa chừng chặn mã mục cũ/hủy mục tải mất quyền, gộp hàng đợi tải PC + Android không trùng và chống sao lưu vòng lặp).
+- Build thành công PC (`LocalVault.slnx` Release, `Version = 2.2.0`, `AssemblyVersion = 2.2.0.0`, `FileVersion = 2.2.0.0`) và Android APK (`android/build/outputs/apk/debug/android-debug.apk` / `publish/release/LocalVault-Sync-v2.2.0-debug.apk`, `versionName = 2.2.0`, `versionCode = 20200`).
+- Chưa kiểm chứng thực tế trên điện thoại vật lý cho: tốc độ cuộn cảm ứng thực tế, thao tác phóng to/vuốt, tua video LAN dài trên phần cứng thật và nút mở album `LocalVault` trên trình xem Thư viện của từng hãng. Cần kiểm chứng các mục này trên máy thật trước khi phát hành rộng.

@@ -19,6 +19,7 @@
             </intent-filter>
         </activity>
         <activity android:name=".ScannerActivity" android:screenOrientation="portrait" android:exported="false"/>
+        <activity android:name=".LibraryViewerActivity" android:exported="false"/>
         <service android:name=".SyncService" android:foregroundServiceType="dataSync" android:exported="false"/>
     </application>
 </manifest>

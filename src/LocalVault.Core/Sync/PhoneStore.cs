@@ -124,6 +124,7 @@ public sealed partial class PhoneStore
                 FinishMove(item);
         }
         InitDownloadSchema();
+        InitBrowseSchema();
     }
 
     static SqliteCommand Command(SqliteConnection db, string sql, params object?[] args)
