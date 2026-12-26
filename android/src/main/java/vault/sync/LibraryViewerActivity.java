@@ -866,6 +866,17 @@ public class LibraryViewerActivity extends Activity {
     }
 
     static void showDownloadSummaryDialog(Activity act, boolean alreadyOnly, int toDownloadCount, int alreadyCount, long totalBytes, Runnable onConfirm) {
+        showDownloadSummaryDialog(act, alreadyOnly, toDownloadCount, alreadyCount, totalBytes, null, onConfirm);
+    }
+
+    static void showDownloadSummaryDialog(
+            Activity act,
+            boolean alreadyOnly,
+            int toDownloadCount,
+            int alreadyCount,
+            long totalBytes,
+            DownloadWorker.LocalMediaMatch localMatch,
+            Runnable onConfirm) {
         Dialog dlg = new Dialog(act);
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
         float d = act.getResources().getDisplayMetrics().density;
@@ -931,11 +942,16 @@ public class LibraryViewerActivity extends Activity {
         infoCard.setPadding(px.applyAsInt(14), px.applyAsInt(4), px.applyAsInt(14), px.applyAsInt(4));
 
         String sizeStr = android.text.format.Formatter.formatShortFileSize(act, Math.max(0, totalBytes));
+        String locLabel = alreadyOnly && localMatch != null ? "Vị trí trên máy" : "Đích lưu";
+        String locVal = alreadyOnly && localMatch != null ? localMatch.folderLabel() : "Album LocalVault";
+        String locSub = alreadyOnly && localMatch != null
+            ? (localMatch.relativePath() + (localMatch.displayName().isEmpty() ? "" : localMatch.displayName()))
+            : "Pictures/LocalVault/";
         String[][] rows = {
             {"📥", "Số mục cần tải", toDownloadCount + " mục", null},
             {"📱", "Đã có trên điện thoại", alreadyCount + " mục", null},
             {"💾", "Dung lượng", sizeStr, null},
-            {"📁", "Đích lưu", "Album LocalVault", "Pictures/LocalVault/"}
+            {"📁", locLabel, locVal, locSub}
         };
         for (int i = 0; i < rows.length; i++) {
             if (i > 0) {
@@ -998,9 +1014,37 @@ public class LibraryViewerActivity extends Activity {
             closeBtn.setBackground(box.apply(0xFFF1F5F9, 12));
             closeBtn.setElevation(0);
             closeBtn.setStateListAnimator(null);
-            closeBtn.setPadding(px.applyAsInt(22), 0, px.applyAsInt(22), 0);
+            closeBtn.setPadding(px.applyAsInt(20), 0, px.applyAsInt(20), 0);
             closeBtn.setOnClickListener(v -> dlg.dismiss());
-            btnRow.addView(closeBtn, new LinearLayout.LayoutParams(-2, px.applyAsInt(44)));
+            if (localMatch != null) {
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, px.applyAsInt(46), 1);
+                cLp.rightMargin = px.applyAsInt(10);
+                btnRow.addView(closeBtn, cLp);
+
+                Button openBtn = new Button(act);
+                openBtn.setText(localMatch.mimeType().startsWith("video/") ? "Mở video trên máy" : "Mở ảnh trên máy");
+                openBtn.setAllCaps(false);
+                openBtn.setTextSize(14.5f);
+                openBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                openBtn.setTextColor(Color.WHITE);
+                openBtn.setBackground(box.apply(0xFF1D6FE2, 12));
+                openBtn.setElevation(0);
+                openBtn.setStateListAnimator(null);
+                openBtn.setOnClickListener(v -> {
+                    dlg.dismiss();
+                    try {
+                        Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                        viewIntent.setDataAndType(localMatch.uri(), localMatch.mimeType());
+                        viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        act.startActivity(Intent.createChooser(viewIntent, "Mở bằng ứng dụng"));
+                    } catch (Exception ex) {
+                        Toast.makeText(act, "Không tìm thấy ứng dụng phù hợp để mở tệp này", Toast.LENGTH_SHORT).show();
+                    }
+                });
+                btnRow.addView(openBtn, new LinearLayout.LayoutParams(0, px.applyAsInt(46), 1.4f));
+            } else {
+                btnRow.addView(closeBtn, new LinearLayout.LayoutParams(-2, px.applyAsInt(44)));
+            }
         } else {
             Button cancelBtn = new Button(act);
             cancelBtn.setText("Hủy");
@@ -1047,13 +1091,24 @@ public class LibraryViewerActivity extends Activity {
     private void confirmDownloadCurrent() {
         Item item = items.get(index);
         boolean already = DownloadWorker.completedDownloadHashes.contains(item.sha256) || handoffLocalHashes.contains(item.sha256);
+        if (already) {
+            io.execute(() -> {
+                DownloadWorker.LocalMediaMatch match = DownloadWorker.findLocalMediaOnDevice(this, item.size, item.sha256);
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    showDownloadSummaryDialog(this, true, 0, 1, item.size, match, null);
+                });
+            });
+            return;
+        }
         showDownloadSummaryDialog(
             this,
-            already,
-            already ? 0 : 1,
-            already ? 1 : 0,
+            false,
+            1,
+            0,
             item.size,
-            already ? null : () -> io.execute(() -> {
+            null,
+            () -> io.execute(() -> {
                 try {
                     client.requestDownload(Collections.singletonList(item.id), Collections.emptySet());
                     DownloadWorker.activeDownloadHashes.add(item.sha256);

@@ -301,6 +301,89 @@ final class DownloadWorker {
         return matched;
     }
 
+    record LocalMediaMatch(Uri uri, String displayName, String relativePath, String mimeType) {
+        String folderLabel() {
+            String p = relativePath == null ? "" : relativePath.trim();
+            while (p.endsWith("/")) p = p.substring(0, p.length() - 1);
+            int slash = p.lastIndexOf('/');
+            return slash >= 0 ? p.substring(slash + 1) : (p.isEmpty() ? "Bộ nhớ máy" : p);
+        }
+    }
+
+    static LocalMediaMatch findLocalMediaOnDevice(Context ctx, long expectedSize, String expectedSha256) {
+        if (ctx == null || expectedSize <= 0 || expectedSha256 == null || expectedSha256.isEmpty()) return null;
+        if (!SyncService.allowed(ctx)) return null;
+        String wanted = expectedSha256.toLowerCase(Locale.ROOT);
+        ContentResolver resolver = ctx.getContentResolver();
+        String[] cols = {
+            _ID, DISPLAY_NAME, RELATIVE_PATH, MIME_TYPE, DATE_MODIFIED, VOLUME_NAME,
+            MediaStore.Files.FileColumns.MEDIA_TYPE
+        };
+        HashIndexStore idxStore = null;
+        try (Cursor c = resolver.query(
+                MediaStore.Files.getContentUri("external"),
+                cols,
+                "media_type IN (1,3) AND is_pending=0 AND _size=?",
+                new String[]{Long.toString(expectedSize)},
+                DATE_MODIFIED + " DESC")) {
+            if (c == null) return null;
+            while (c.moveToNext()) {
+                long id = c.getLong(0);
+                String name = c.getString(1);
+                String relPath = c.getString(2);
+                String mime = c.getString(3);
+                long mod = c.getLong(4);
+                String vol = c.getString(5);
+                int mt = c.getInt(6);
+                String sourceId = vol + "/" + id;
+                String cacheKey = sourceId + ":" + expectedSize + ":" + mod;
+                String hash = HASH_CACHE.get(cacheKey);
+                if (hash == null) {
+                    if (idxStore == null) idxStore = new HashIndexStore(ctx);
+                    hash = idxStore.get(sourceId, expectedSize, mod);
+                }
+                Uri base = mt == 1
+                    ? MediaStore.Images.Media.getContentUri(vol)
+                    : MediaStore.Video.Media.getContentUri(vol);
+                Uri contentUri = ContentUris.withAppendedId(base, id);
+                if (hash == null) {
+                    Uri origUri = MediaStore.setRequireOriginal(contentUri);
+                    hash = computeUriSha256Static(resolver, origUri, expectedSize);
+                    if (hash != null) {
+                        cacheHash(cacheKey, hash);
+                        if (idxStore != null) idxStore.put(sourceId, expectedSize, mod, hash);
+                    }
+                }
+                if (wanted.equals(hash)) {
+                    String safeMime = (mime != null && !mime.isEmpty()) ? mime : (mt == 3 ? "video/*" : "image/*");
+                    return new LocalMediaMatch(contentUri, name == null ? "" : name, relPath == null ? "" : relPath, safeMime);
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (idxStore != null) try { idxStore.close(); } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private static String computeUriSha256Static(ContentResolver resolver, Uri uri, long expectedSize) {
+        try (InputStream in = resolver.openInputStream(uri)) {
+            if (in == null) return null;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[128 * 1024];
+            long total = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                md.update(buf, 0, n);
+                total += n;
+            }
+            if (expectedSize > 0 && total != expectedSize) return null;
+            return Lan.hex(md.digest());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     boolean existsOnDevice(long expectedSize, String expectedSha256) {
         Set<Long> sizes = Collections.singleton(expectedSize);
         Set<String> hashes = Collections.singleton(expectedSha256.toLowerCase(Locale.ROOT));
