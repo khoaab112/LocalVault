@@ -356,7 +356,11 @@ final class DownloadWorker {
                 }
                 if (wanted.equals(hash)) {
                     String safeMime = (mime != null && !mime.isEmpty()) ? mime : (mt == 3 ? "video/*" : "image/*");
-                    return new LocalMediaMatch(contentUri, name == null ? "" : name, relPath == null ? "" : relPath, safeMime);
+                    // Dùng URI chuẩn content://media/external/... cho external_primary để Thư viện Xiaomi & mọi trình phát video đều nhận
+                    Uri viewUri = "external_primary".equals(vol)
+                        ? ContentUris.withAppendedId(mt == 1 ? MediaStore.Images.Media.EXTERNAL_CONTENT_URI : MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                        : contentUri;
+                    return new LocalMediaMatch(viewUri, name == null ? "" : name, relPath == null ? "" : relPath, safeMime);
                 }
             }
         } catch (Exception ignored) {
