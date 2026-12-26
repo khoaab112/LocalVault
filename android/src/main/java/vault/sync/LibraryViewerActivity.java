@@ -154,7 +154,15 @@ public class LibraryViewerActivity extends Activity {
         });
 
         photoView = new ZoomImageView(this, () -> navigate(-1), () -> navigate(1), () -> {
-            if (chromeHidden) setChromeHidden(false);
+            if (chromeHidden) {
+                setChromeHidden(false);
+                return;
+            }
+            if (!items.isEmpty()) {
+                Item cur = items.get(index);
+                if (cur.mediaType == 2) toggleLivePhotoPlayback();
+                else if (cur.mediaType == 1) togglePlayPause();
+            }
         });
         root.addView(photoView, new FrameLayout.LayoutParams(-1, -1));
 
@@ -203,7 +211,11 @@ public class LibraryViewerActivity extends Activity {
                     setChromeHidden(false);
                     return true;
                 }
-                if (!items.isEmpty() && items.get(index).mediaType == 1) togglePlayPause();
+                if (!items.isEmpty()) {
+                    Item cur = items.get(index);
+                    if (cur.mediaType == 1) togglePlayPause();
+                    else if (cur.mediaType == 2) toggleLivePhotoPlayback();
+                }
                 return true;
             }
         });
