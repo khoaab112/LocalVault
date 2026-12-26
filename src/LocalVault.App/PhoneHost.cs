@@ -203,6 +203,10 @@ internal sealed partial class PhoneHost : IDisposable
         {
             k.Limits.MaxRequestBodySize = 8388608;
             k.Limits.MaxConcurrentConnections = 24;
+            // v2.6: Tránh ngắt keep-alive mỗi ~2 phút khi điện thoại đang băm video lớn hoặc HDD cơ ghi chậm
+            k.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(10);
+            k.Limits.MinRequestBodyDataRate = null;
+            k.Limits.MinResponseDataRate = null;
             k.Listen(IPAddress.Any, Port, l => l.UseHttps(cert));
         });
         var server = builder.Build();

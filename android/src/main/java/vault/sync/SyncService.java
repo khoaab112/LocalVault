@@ -151,8 +151,10 @@ public class SyncService extends Service {
             state,done,count,uploaded,errors,sent,SystemClock.elapsedRealtime()-started,hashMs,beginMs,chunkMs,chunks));
     }
     private int done,count,errors;
+    private volatile boolean hasPendingBackup;
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifiLock;
+    private HashIndexStore hashIndex;
 
     private void acquireLocks(){
         try{ if(wake!=null && !wake.isHeld()) wake.acquire(6*3600000L); }catch(Exception ignored){}
@@ -185,6 +187,7 @@ public class SyncService extends Service {
             new NotificationChannel("sync","Sao lưu",NotificationManager.IMPORTANCE_LOW));
         wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalVault:Sync");
         wake.setReferenceCounted(false);
+        hashIndex=new HashIndexStore(this);
         try{
             var wm=(WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if(wm!=null){
@@ -225,7 +228,7 @@ public class SyncService extends Service {
         stopSelf();
     }
     public void onDestroy(){
-        channel.close();receipts.shutdownNow();prefetchExec.shutdownNow();transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();super.onDestroy();
+        channel.close();receipts.shutdownNow();prefetchExec.shutdownNow();transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();if(hashIndex!=null)try{hashIndex.close();}catch(Exception ignored){}super.onDestroy();
     }
     synchronized void backgroundOff(){
         releaseLocks();
@@ -281,7 +284,7 @@ public class SyncService extends Service {
         boolean dlActive=DownloadWorker.currentJob!=null &&
             ("queued".equals(DownloadWorker.currentJob.optString("status")) || "running".equals(DownloadWorker.currentJob.optString("status")));
         boolean usbActive=UsbChannel.isCableAttached() || !UsbChannel.session.isEmpty() || UsbProgress.recent();
-        return queued||dlActive||usbActive||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
+        return queued||hasPendingBackup||dlActive||usbActive||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
     }
     private boolean localPreview;
     void refreshCovers(Map<String,List<Item>> source){
@@ -575,6 +578,7 @@ public class SyncService extends Service {
         }
         uploaded=0;currentAlbum="";started=SystemClock.elapsedRealtime();
         hashMs=beginMs=chunkMs=chunks=0;
+        hasPendingBackup=!pending.isEmpty();
         if(!pending.isEmpty()&&(visible||foreground)){
             if(visible)promote("Đang sao lưu");
         }
@@ -614,6 +618,7 @@ public class SyncService extends Service {
             }
         }finally{
             if(nextPrefetch!=null)nextPrefetch.cancel(true);
+            hasPendingBackup=false;
         }
         if(!allowed(this)||missing){
             if(errors==0)firstIssue="Kiểm tra quyền truy cập ảnh và video trên điện thoại";
@@ -703,8 +708,11 @@ public class SyncService extends Service {
                 if(in.read()!=-1)return null;
                 sha.update(data,0,n);
                 String hash=Lan.hex(sha.digest());
-                String cacheKey=item.meta.optString("id")+":"+size+":"+item.meta.optLong("modified");
+                String sourceId=item.meta.optString("id");
+                long modified=item.meta.optLong("modified");
+                String cacheKey=sourceId+":"+size+":"+modified;
                 DownloadWorker.cacheHash(cacheKey,hash);
+                if(hashIndex!=null)hashIndex.put(sourceId,size,modified,hash);
                 return new Prefetched(item,hash,data,n);
             }
         }catch(Exception ignored){return null;}
@@ -733,8 +741,11 @@ public class SyncService extends Service {
         }
         byte[] buf=uploadBuffer();
         long mark=SystemClock.elapsedRealtime();
-        String cacheKey=item.meta.optString("id")+":"+size+":"+item.meta.optLong("modified");
-        String hash=prefetched!=null?prefetched.hash:(size>buf.length?DownloadWorker.HASH_CACHE.get(cacheKey):null);
+        String sourceId=item.meta.optString("id");
+        long modified=item.meta.optLong("modified");
+        String cacheKey=sourceId+":"+size+":"+modified;
+        String hash=prefetched!=null?prefetched.hash:DownloadWorker.HASH_CACHE.get(cacheKey);
+        if(hash==null && hashIndex!=null)hash=hashIndex.get(sourceId,size,modified);
         boolean bufferedInMemory=false;
         byte[] smallBuf=buf;
         if(prefetched!=null && prefetched.len==size){
@@ -754,6 +765,7 @@ public class SyncService extends Service {
             }
             hash=Lan.hex(sha.digest());
             DownloadWorker.cacheHash(cacheKey,hash);
+            if(hashIndex!=null)hashIndex.put(sourceId,size,modified,hash);
             bufferedInMemory=size<=buf.length;
         }
         hashMs+=SystemClock.elapsedRealtime()-mark;

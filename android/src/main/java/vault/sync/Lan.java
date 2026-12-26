@@ -128,6 +128,17 @@ final class Lan {
     }
 
     JSONObject request(String path,byte[] bytes,int n,String hash,long offset,String metaB64)throws Exception {
+        for(int attempt=0;attempt<2;attempt++){
+            try{
+                return requestOnce(path,bytes,n,hash,offset,metaB64,attempt>0);
+            }catch(EOFException | SocketException e){
+                if(attempt==1)throw e;
+            }
+        }
+        throw new IOException("Kết nối LAN bị gián đoạn");
+    }
+
+    private JSONObject requestOnce(String path,byte[] bytes,int n,String hash,long offset,String metaB64,boolean forceFresh)throws Exception {
         HttpsURLConnection c=(HttpsURLConnection)new URL("https://"+address+":"+PORT+"/"+path).openConnection(Proxy.NO_PROXY);
         c.setSSLSocketFactory(factory);
         c.setHostnameVerifier(verifier);
@@ -136,6 +147,7 @@ final class Lan {
         c.setInstanceFollowRedirects(false);
         c.setRequestMethod("POST");
         c.setDoOutput(true);
+        if(forceFresh)c.setRequestProperty("Connection","close");
         if(!path.equals("pair"))c.setRequestProperty("Authorization","Bearer "+prefs.getString("token",""));
         c.setRequestProperty("Content-Type",(hash==null&&metaB64==null)?"application/json":"application/octet-stream");
         if(hash!=null){
