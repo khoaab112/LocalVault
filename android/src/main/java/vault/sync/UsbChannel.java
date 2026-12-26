@@ -169,8 +169,7 @@ final class UsbChannel {
         if(pending!=null || "accepted".equals(phase) || consumed.contains(id) || consumed.size()>=128)return;
         if(!session.isEmpty() && !digest.equals(active.digest()))return;
         boolean resume=kind.equals("resume");
-        boolean restore=kind.equals("restore") && !prefs.contains("usbTrusted") && !prefs.getBoolean("usbForgotten",false);
-        if(!resume && !restore && !kind.equals("pair") && !kind.equals("restore"))return;
+        if(!resume && !kind.equals("pair") && !kind.equals("restore"))return;
         if(resume && !digest.equals(prefs.getString("usbTrusted","")))return;
         var encryptionKey=KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(
             Base64.getDecoder().decode(data.getString("encryptionKey"))));
@@ -181,11 +180,12 @@ final class UsbChannel {
         albums=null;
         session="";
         connectingPc=pc;
-        lastKind=resume?"resume":restore?"restore":"pair";
+        lastKind=resume?"resume":"pair";
         connectingSince=android.os.SystemClock.elapsedRealtime();
         status="Đang kết nối tới "+pc+"…";
         changed=true;
-        boolean autoAccept=resume || restore;
+        // LV-006: Only previously trusted PC (resume with pinned key digest) may auto-accept.
+        boolean autoAccept=resume;
         phase=autoAccept?"accepted":"waiting";
         if(!autoAccept){
             pending=active;

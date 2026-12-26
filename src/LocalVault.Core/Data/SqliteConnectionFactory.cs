@@ -76,14 +76,17 @@ public sealed class SqliteConnectionFactory
             }
         }
 
-        // Tối ưu đọc/ghi đồng thời không khóa UI trên HDD di động (WAL + synchronous=NORMAL + 64 MB page cache + 256 MB mmap)
+        // LV-001 / LV-013: An toàn tuyệt đối cho ổ USB HDD rời:
+        // - synchronous = FULL chống mất commit khi mất điện / rút ổ đột ngột
+        // - mmap_size = 0 tránh crash SEH EXCEPTION_IN_PAGE_ERROR khi rút cáp USB
+        // - cache_size = 16 MB/kết nối tránh phình RAM trên connection pool
         using var pragma = connection.CreateCommand();
         pragma.CommandText = """
-            PRAGMA synchronous = NORMAL;
+            PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
             PRAGMA temp_store = MEMORY;
-            PRAGMA cache_size = -65536;
-            PRAGMA mmap_size = 268435456;
+            PRAGMA cache_size = -16384;
+            PRAGMA mmap_size = 0;
             """;
         pragma.ExecuteNonQuery();
 

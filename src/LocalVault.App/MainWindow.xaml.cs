@@ -991,6 +991,7 @@ public partial class MainWindow : FluentWindow
 
         _phoneTray?.Dispose();
         _phoneHost?.Dispose();
+        DisposeLanShareHost();
         _session.ImportQueue.QueueUpdated -= OnImportQueueUpdated;
         _session.ImportQueue.TaskProgressDelta -= OnImportTaskProgressDelta;
         _session.ImportQueue.TaskFinished -= OnImportTaskFinished;
@@ -1162,6 +1163,7 @@ public partial class MainWindow : FluentWindow
         AutoTrashCheckBox.IsChecked = _session.Config.AutoEmptyTrashAfter30Days;
         AutoScanAiCheckBox.IsChecked = _session.Config.AutoScanAiAfterImport;
         RoundThumbnailCornersSwitch.IsChecked = _session.Config.RoundThumbnailCorners;
+        LanShareWithoutPinSwitch.IsChecked = _session.Config.LanShareWithoutPin;
         ApplyThumbnailCorners();
         AutoDeleteTakeoutZipCheckBox.IsChecked = _session.Config.AutoDeleteVerifiedTakeoutZip;
         AutoCheckUpdatesCheckBox.IsChecked = _session.Config.AutoCheckUpdatesOnStartup;
@@ -1232,6 +1234,7 @@ public partial class MainWindow : FluentWindow
         TxtNavStorage.Text = Strings.T("Quản lý dung lượng", "Storage Management");
         TxtNavSettings.Text = Strings.T("Cài đặt", "Settings");
         TxtRoundThumbnailCorners.Text = Strings.T("Bo góc ảnh thu nhỏ", "Round thumbnail corners");
+        TxtLanShareWithoutPin.Text = Strings.T("Chia sẻ LAN không cần mã PIN", "LAN share without PIN");
 
         BtnTopCreate.Content = Strings.T("Tạo", "Create");
         FolderMenuText.Text = Strings.T("Nhập thư mục", "Import Folder");
@@ -1330,7 +1333,7 @@ public partial class MainWindow : FluentWindow
             BtnNavLibrary, BtnNavFavorites, BtnNavRecent,
             BtnNavPhotosOnly, BtnNavVideos, BtnNavLivePhotos,
             BtnNavAlbums, BtnNavDocuments, BtnNavScreenshots, BtnNavPeople, BtnNavPets, BtnNavPlaces, BtnNavArchive,
-            BtnNavQueue, BtnNavDuplicates, BtnNavLocked, BtnNavTrash, BtnNavStorage, BtnNavSettings
+            BtnNavQueue, BtnNavShares, BtnNavDuplicates, BtnNavLocked, BtnNavTrash, BtnNavStorage, BtnNavSettings
         };
 
         bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
@@ -2453,6 +2456,8 @@ public partial class MainWindow : FluentWindow
         StoragePanel.Visibility = Visibility.Collapsed;
         SettingsPanel.Visibility = Visibility.Collapsed;
         QueuePanel.Visibility = Visibility.Collapsed;
+        LanSharesPanel.Visibility = Visibility.Collapsed;
+        StopLanSharesRefreshTimer();
 
         // v1.0.0: Không gọi lại SQLite cho badge phụ ở mỗi lần chuyển tab (chỉ cập nhật visual từ cache)
         ApplyMemoriesButtonVisualState(_cachedTodayMemoriesCount, _cachedTodayMemoriesYears);
@@ -2495,6 +2500,7 @@ public partial class MainWindow : FluentWindow
                     : Strings.T("Quay lại danh sách Album", "Back to Albums");
         BtnAlbumSort.Visibility = Visibility.Collapsed;
         BtnAddFromLibrary.Visibility = Visibility.Collapsed;
+        BtnShareAlbumLan.Visibility = Visibility.Collapsed;
         MemoriesDatePickerHost.Visibility = _currentSection == "memories" ? Visibility.Visible : Visibility.Collapsed;
         BtnMemoriesBackToday.Visibility = (_currentSection == "memories" && (_memoriesWholeMonthMode || _selectedMemoryDate.Date != DateTime.Today))
             ? Visibility.Visible
@@ -2505,6 +2511,13 @@ public partial class MainWindow : FluentWindow
 
         switch (_currentSection)
         {
+            case "shares":
+                SectionTitle.Text = Strings.T("Chia sẻ LAN", "LAN Shares");
+                LanSharesPanel.Visibility = Visibility.Visible;
+                RefreshLanSharesPanel();
+                StartLanSharesRefreshTimer();
+                break;
+
             case "queue":
                 SectionTitle.Text = Strings.T("Hàng đợi nhập và sao lưu", "Import and backup queue");
                 QueuePanel.Visibility = Visibility.Visible;
@@ -2623,6 +2636,7 @@ public partial class MainWindow : FluentWindow
                                 ? Strings.T("Chọn ảnh/video từ Locked → Folder", "Choose media from Locked → Folder")
                                 : Strings.T("Chọn ảnh/video đang có trong Thư viện để thêm vào album", "Pick existing library media to add to this album");
                             BtnAddFromLibrary.Visibility = Visibility.Visible;
+                            UpdateLanShareButtonState();
                             MediaGridPanel.Visibility = Visibility.Visible;
                             LoadMediaGrid();
                         }
@@ -3281,6 +3295,16 @@ public partial class MainWindow : FluentWindow
             var download = AddAction(Strings.T("Tải xuống", "Download"), SymbolRegular.ArrowDownload20, Color.FromRgb(14, 128, 177));
             download.IsEnabled = capturedAlbum.MediaCount > 0;
             download.Click += async (_, _) => await DownloadAlbumAsync(capturedAlbum);
+            if (!capturedAlbum.IsLocked)
+            {
+                bool isSharing = _lanShareHost?.IsRunning == true &&
+                                 _lanShareHost.Service.GetActiveShareForAlbum(capturedAlbum.Id) != null;
+                var shareLan = AddAction(
+                    isSharing ? Strings.T("Đang chia sẻ LAN", "Sharing LAN") : Strings.T("Chia sẻ LAN", "Share LAN"),
+                    SymbolRegular.Share20,
+                    Color.FromRgb(16, 185, 129));
+                shareLan.Click += (_, _) => OpenLanShareDialogForAlbum(capturedAlbum);
+            }
             var toggleLock = AddAction(
                 capturedAlbum.IsLocked ? Strings.T("Bỏ khóa", "Unlock") : Strings.T("Khóa", "Lock"),
                 capturedAlbum.IsLocked ? SymbolRegular.LockOpen20 : SymbolRegular.LockClosed20, amber);
@@ -5646,6 +5670,7 @@ public partial class MainWindow : FluentWindow
             // Trong Thùng rác chỉ để lại đúng 3 nút: Tải xuống, Khôi phục, Xóa vĩnh viễn
             UpdateBulkSendToPhoneVisibility();
             BtnBulkAddAlbum.Content = inLocked ? LockedAlbumActionText : Strings.T("Thêm album", "Add to album");
+            BtnBulkShareLan.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkAddAlbum.Visibility = inTrash ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkFav.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkArchive.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
@@ -10751,7 +10776,7 @@ public partial class MainWindow : FluentWindow
             title: Strings.T("Xác nhận xóa vĩnh viễn — LocalVault", "Confirm permanent delete — LocalVault"),
             headline: Strings.T(
                 $"Bạn có chắc chắn muốn xóa vĩnh viễn toàn bộ {trashed.Count} mục trong Thùng rác?",
-                $"Are you sure you want to permanently delete all {trashed.Count} item(s) in Trash?"),
+                $"Are you sure you want to permanently delete all {trashed.Count} items in Trash?"),
             subtitle: Strings.T(
                 "Tệp gốc trong ổ cứng và bản ghi cơ sở dữ liệu sẽ bị xóa hoàn toàn, KHÔNG thể khôi phục.",
                 "Original files on disk and database records will be permanently deleted and CANNOT be recovered."),
@@ -10818,6 +10843,12 @@ public partial class MainWindow : FluentWindow
     {
         _session.Config.RoundThumbnailCorners = RoundThumbnailCornersSwitch.IsChecked == true;
         ApplyThumbnailCorners();
+        _session.SaveConfig();
+    }
+
+    private void LanShareWithoutPin_Click(object sender, RoutedEventArgs e)
+    {
+        _session.Config.LanShareWithoutPin = LanShareWithoutPinSwitch.IsChecked == true;
         _session.SaveConfig();
     }
 
@@ -10938,6 +10969,7 @@ public partial class MainWindow : FluentWindow
 
     private void OnUpdatePillClick(object sender, RoutedEventArgs e)
     {
+        if (_availableUpdate is null) return;
         var dlg = new AppUpdateDialog(_session, _availableUpdate)
         {
             Owner = this

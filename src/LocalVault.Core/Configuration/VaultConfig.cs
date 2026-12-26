@@ -14,6 +14,7 @@ public sealed class VaultConfig
     public bool PhoneSyncTray { get; set; }
     public string Theme { get; set; } = "Dark";
     public bool RoundThumbnailCorners { get; set; } = false;
+    public bool LanShareWithoutPin { get; set; } = false; // Chia sẻ LAN mặc định không yêu cầu mã PIN 6 số
     public bool IsExploreExpanded { get; set; } = true;
     public bool AutoEmptyTrashAfter30Days { get; set; } = false; // Không tự xóa rác; chỉ nhắc khi mở app nếu người dùng bật
     public bool ProtectOriginalMediaReadOnly { get; set; } = true; // Khóa chỉ đọc (Read-Only) cho tệp gốc trong media/

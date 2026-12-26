@@ -118,7 +118,7 @@ public sealed partial class PhoneStore
             "SELECT mode, album_ids, version, updated_utc FROM phone_browse_permissions WHERE device=$0",
             deviceId).FirstOrDefault();
         if (row == null)
-            return new BrowsePermission(deviceId, "all", [], 1, "");
+            return new BrowsePermission(deviceId, "none", [], 1, "");
 
         long[] albumIds = [];
         try
@@ -306,8 +306,8 @@ public sealed partial class PhoneStore
 
         var item = vault.Repository.GetMediaById(mediaId);
         if (item == null) return false;
-        if (perm.Mode == "all") return true;
         if (item.IsLocked || item.TrashedAtUtc != null) return false;
+        if (perm.Mode == "all") return true;
         if (perm.Mode != "albums" || perm.AlbumIds.Length == 0) return false;
 
         string idList = string.Join(",", perm.AlbumIds);

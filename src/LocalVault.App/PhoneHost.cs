@@ -472,15 +472,23 @@ internal sealed partial class PhoneHost : IDisposable
     public void Dispose()
     {
         stop.Cancel();
-        if (workers != null || app != null) Task.Run(async () =>
+        if (workers != null || app != null)
         {
-            if (app != null)
+            try
             {
-                await app.StopAsync();
-                await app.DisposeAsync();
+                Task.Run(async () =>
+                {
+                    if (app != null)
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1200));
+                        try { await app.StopAsync(cts.Token).ConfigureAwait(false); } catch { }
+                        try { await app.DisposeAsync().ConfigureAwait(false); } catch { }
+                    }
+                    try { if (workers != null) await workers.ConfigureAwait(false); } catch (OperationCanceledException) { }
+                }).Wait(TimeSpan.FromMilliseconds(1800));
             }
-            try { if (workers != null) await workers; } catch (OperationCanceledException) { }
-        }).GetAwaiter().GetResult();
+            catch { }
+        }
         ShutdownUsb();
         cert?.Dispose();
     }

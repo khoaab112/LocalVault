@@ -96,28 +96,36 @@ public sealed class PhoneBrowseTests : IDisposable
     }
 
     [Fact]
-    public void BrowsePermission_DefaultsToAll_AndDisablingBlocksAllBrowseOperations()
+    public void BrowsePermission_DefaultsToNone_AndAllModeBlocksLockedAndTrashed()
     {
         var phone = PairPhone("Xiaomi 14", new string('a', 64));
         var img = AddMedia("hello.jpg", [1, 2, 3, 4], DateTime.UtcNow);
+        var lockedImg = AddMedia("secret.jpg", [5, 6, 7, 8], DateTime.UtcNow, locked: true);
+        var trashedImg = AddMedia("trash.jpg", [9, 10, 11, 12], DateTime.UtcNow, trashed: true);
 
+        // LV-005: Default is fail-closed ("none")
         var perm = store.GetBrowsePermission(phone.Id);
-        Assert.True(perm.Enabled);
-        Assert.Equal("all", perm.Mode);
-        Assert.Equal(1, store.BrowseMedia(phone, new BrowseMediaQuery()).TotalCount);
-        var explore = store.BrowseExplore(phone);
-        Assert.Equal(1, explore.PermissionVersion);
-
-        store.SetBrowsePermission(phone.Id, "none");
-        var disabled = store.GetBrowsePermission(phone.Id);
-        Assert.False(disabled.Enabled);
-        Assert.Equal("none", disabled.Mode);
-
+        Assert.False(perm.Enabled);
+        Assert.Equal("none", perm.Mode);
         Assert.Throws<UnauthorizedAccessException>(() => store.BrowseAlbums(phone));
         Assert.Throws<UnauthorizedAccessException>(() => store.BrowseExplore(phone));
         Assert.Throws<UnauthorizedAccessException>(() => store.BrowseMedia(phone, new BrowseMediaQuery()));
         Assert.Throws<UnauthorizedAccessException>(() => store.AuthorizeBrowseMedia(phone, img.Id));
         Assert.Throws<UnauthorizedAccessException>(() => store.CreateOrMergeBrowseDownloadJob(phone, [img.Id]));
+
+        // Enabling "all" allows normal media, but MUST still block Locked & Trashed items
+        store.SetBrowsePermission(phone.Id, "all");
+        Assert.Equal(1, store.BrowseMedia(phone, new BrowseMediaQuery()).TotalCount);
+        Assert.NotNull(store.AuthorizeBrowseMedia(phone, img.Id));
+        Assert.False(store.IsMediaAuthorizedForBrowse(phone, lockedImg.Id));
+        Assert.False(store.IsMediaAuthorizedForBrowse(phone, trashedImg.Id));
+        Assert.Throws<UnauthorizedAccessException>(() => store.AuthorizeBrowseMedia(phone, lockedImg.Id));
+        Assert.Throws<UnauthorizedAccessException>(() => store.AuthorizeBrowseMedia(phone, trashedImg.Id));
+
+        store.SetBrowsePermission(phone.Id, "none");
+        var disabled = store.GetBrowsePermission(phone.Id);
+        Assert.False(disabled.Enabled);
+        Assert.Equal("none", disabled.Mode);
     }
 
     [Fact]

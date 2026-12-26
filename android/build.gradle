@@ -19,11 +19,26 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+    signingConfigs {
+        release {
+            def ksPath = System.getenv('LOCALVAULT_KEYSTORE_PATH') ?: project.findProperty('localvault.keystore.path')
+            if (ksPath) {
+                storeFile file(ksPath)
+                storePassword System.getenv('LOCALVAULT_KEYSTORE_PASSWORD') ?: project.findProperty('localvault.keystore.password') ?: ''
+                keyAlias System.getenv('LOCALVAULT_KEY_ALIAS') ?: project.findProperty('localvault.key.alias') ?: 'localvault'
+                keyPassword System.getenv('LOCALVAULT_KEY_PASSWORD') ?: project.findProperty('localvault.key.password') ?: ''
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled true
             shrinkResources true
+            debuggable false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (signingConfigs.release.storeFile != null && signingConfigs.release.storeFile.exists()) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }

@@ -22,20 +22,26 @@ $LauncherOut = Join-Path $PayloadDir "LocalVault.exe"
 
 # SkipBuild reuses build-local.ps1 output (Windows only). Gradle handles incremental APK builds.
 if (-not $SkipAndroid) {
-    Write-Output "=== Building LocalVault Sync Android APK (debug) ==="
     $AndroidDir = Join-Path $RepoRoot "android"
-    & (Join-Path $AndroidDir "gradlew.bat") -p $AndroidDir assembleDebug
-    if ($LASTEXITCODE -ne 0) { throw "Android assembleDebug failed." }
+    $hasReleaseKeystore = -not [string]::IsNullOrWhiteSpace($env:LOCALVAULT_KEYSTORE_PATH) -and (Test-Path -LiteralPath $env:LOCALVAULT_KEYSTORE_PATH -PathType Leaf)
+    $apkVariant = if ($hasReleaseKeystore) { "release" } else { "debug" }
+    $gradleTask = if ($hasReleaseKeystore) { "assembleRelease" } else { "assembleDebug" }
+    Write-Output "=== Building LocalVault Sync Android APK ($apkVariant) ==="
+    if (-not $hasReleaseKeystore) {
+        Write-Warning "LOCALVAULT_KEYSTORE_PATH chưa được cấu hình -> đang đóng gói bản APK debug (không dùng để phát hành công khai)."
+    }
+    & (Join-Path $AndroidDir "gradlew.bat") -p $AndroidDir $gradleTask
+    if ($LASTEXITCODE -ne 0) { throw "Android $gradleTask failed." }
 
-    $ApkDir = Join-Path $AndroidDir "build\outputs\apk\debug"
+    $ApkDir = Join-Path $AndroidDir "build\outputs\apk\$apkVariant"
     $metadata = Get-Content -LiteralPath (Join-Path $ApkDir "output-metadata.json") -Raw | ConvertFrom-Json
-    if ($metadata.applicationId -ne "vault.sync" -or $metadata.variantName -ne "debug" -or
+    if ($metadata.applicationId -ne "vault.sync" -or $metadata.variantName -ne $apkVariant -or
         $metadata.elements.Count -ne 1 -or $metadata.elements[0].versionName -ne $appVersion) {
-        throw "Expected one LocalVault Sync debug APK matching Windows v$appVersion."
+        throw "Expected one LocalVault Sync $apkVariant APK matching Windows v$appVersion."
     }
     $ApkSource = Join-Path $ApkDir ([System.IO.Path]::GetFileName($metadata.elements[0].outputFile))
     if (-not (Test-Path -LiteralPath $ApkSource -PathType Leaf)) { throw "Missing APK: $ApkSource" }
-    $ApkPath = Join-Path $FullOut "LocalVault-Sync-v$appVersion-debug.apk"
+    $ApkPath = Join-Path $FullOut "LocalVault-Sync-v$appVersion-$apkVariant.apk"
 }
 
 if (-not $SkipBuild -or -not (Test-Path $PayloadAppDir) -or -not (Test-Path $LauncherOut)) {

@@ -409,6 +409,19 @@
                                 </DockPanel>
                             </ui:Button>
 
+                            <ui:Button x:Name="BtnNavShares" Style="{StaticResource SidebarNavButtonStyle}" HorizontalContentAlignment="Stretch" Click="OnNavClick" Tag="shares">
+                                <DockPanel>
+                                    <Border x:Name="BadgeSharesBorder" DockPanel.Dock="Right" Visibility="Collapsed"
+                                            Padding="7,1" CornerRadius="10" Background="#2210B981" VerticalAlignment="Center">
+                                        <TextBlock x:Name="BadgeSharesText" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="#10B981" />
+                                    </Border>
+                                    <StackPanel Orientation="Horizontal">
+                                        <ui:SymbolIcon Symbol="Share20" FontSize="17" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtNavShares" Text="Chia sẻ" FontSize="13" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </ui:Button>
+
                             <ui:Button x:Name="BtnNavDuplicates" Style="{StaticResource SidebarNavButtonStyle}" HorizontalContentAlignment="Stretch" Click="OnNavClick" Tag="duplicates">
                                 <DockPanel>
                                     <Border x:Name="BadgeDupBorder" DockPanel.Dock="Right" Visibility="Collapsed"
@@ -681,6 +694,17 @@
                                     </ui:Button.Icon>
                                 </ui:Button>
 
+                                <ui:Button x:Name="BtnBulkShareLan"
+                                           Background="#ECFDF5" MouseOverBackground="#D1FAE5"
+                                           BorderBrush="#6EE7B7" Foreground="#047857"
+                                           Padding="8,5" CornerRadius="8"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,5,0"
+                                           ToolTip="Chia sẻ LAN (tạo mới hoặc thêm vào link đang chia sẻ)"
+                                           Click="OnBulkShareLanClick">
+                                    <ui:SymbolIcon Symbol="Share20" FontSize="16" Foreground="#059669" />
+                                </ui:Button>
+
                                 <ui:Button x:Name="BtnBulkAddAlbum" Content="Thêm album"
                                            Icon="{ui:SymbolIcon BookAdd20}"
                                            Background="#DBEAFE" MouseOverBackground="#BFDBFE"
@@ -880,15 +904,15 @@
                             </Border>
 
                             <!-- Contextual Memories Date Picker Pill (shown only in Memories view) -->
-                            <Grid x:Name="MemoriesDatePickerHost" Margin="10,1,0,0" Visibility="Collapsed" VerticalAlignment="Center">
+                            <Grid x:Name="MemoriesDatePickerHost" Margin="12,1,0,0" Visibility="Collapsed" VerticalAlignment="Center">
                                 <ui:Button x:Name="BtnMemoriesDatePicker"
-                                           Padding="10,5" CornerRadius="8"
+                                           Height="38" Padding="15,0" CornerRadius="10"
                                            ToolTip="Chọn ngày hoặc tháng khác để xem kỷ niệm"
                                            Click="OnMemoriesDatePickerClick">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <ui:SymbolIcon Symbol="CalendarLtr20" FontSize="14" Margin="0,0,6,0" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="TxtMemoriesDatePicker" Text="22/12" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                        <ui:SymbolIcon Symbol="ChevronDown12" FontSize="11" Opacity="0.72" Margin="5,1,0,0" VerticalAlignment="Center" />
+                                        <ui:SymbolIcon Symbol="CalendarLtr20" FontSize="17" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtMemoriesDatePicker" Text="22/12" FontSize="14.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <ui:SymbolIcon Symbol="ChevronDown12" FontSize="13" Opacity="0.78" Margin="7,1,0,0" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </ui:Button>
 
@@ -974,6 +998,12 @@
                                        Padding="11,5" CornerRadius="8" Margin="12,1,0,0"
                                        ToolTip="Chọn ảnh/video đang có trong Thư viện"
                                        Visibility="Collapsed" Click="OnAddFromLibraryClick" />
+
+                            <ui:Button x:Name="BtnShareAlbumLan" Content="Chia sẻ LAN"
+                                       Icon="{ui:SymbolIcon Share20}"
+                                       Padding="11,5" CornerRadius="8" Margin="8,1,0,0"
+                                       ToolTip="Tạo mã QR &amp; liên kết tạm thời có PIN để xem/tải album qua trình duyệt trong mạng LAN"
+                                       Visibility="Collapsed" Click="OnShareAlbumLanClick" />
 
                             <!-- Contextual Person Detail Actions (Đổi tên / Gộp người / Ẩn) -->
                             <StackPanel x:Name="PersonDetailActionsBar" Orientation="Horizontal" VerticalAlignment="Center"
@@ -2423,6 +2453,40 @@
                     </StackPanel>
                 </ScrollViewer>
 
+                <!-- View 5b: LAN Shares Management Center -->
+                <Grid x:Name="LanSharesPanel" Grid.Row="2" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0" Margin="0,4,0,14">
+                        <ui:Button x:Name="BtnStopAllLanShares" DockPanel.Dock="Right"
+                                   Content="Dừng tất cả" Icon="{ui:SymbolIcon Stop20}"
+                                   Appearance="Danger" Padding="13,7" CornerRadius="8"
+                                   Visibility="Collapsed" Click="OnStopAllLanSharesClick" />
+                        <TextBlock x:Name="TxtLanSharesSummary" Text="Chưa có phiên chia sẻ LAN nào đang hoạt động."
+                                   FontSize="13" Opacity="0.72" VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <Border x:Name="LanSharesEmptyCard" Grid.Row="1" VerticalAlignment="Top"
+                            Padding="28,32" CornerRadius="14"
+                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                        <StackPanel HorizontalAlignment="Center" MaxWidth="440">
+                            <ui:SymbolIcon Symbol="Share24" FontSize="36" Foreground="#10B981" Margin="0,0,0,12" />
+                            <TextBlock Text="Chưa có album nào đang chia sẻ LAN" FontSize="16" FontWeight="SemiBold"
+                                       HorizontalAlignment="Center" Margin="0,0,0,6" />
+                            <TextBlock Text="Vào mục Album → bấm nút ⋯ trên thẻ album (hoặc mở album rồi bấm Chia sẻ LAN) để tạo mã QR và mã PIN 6 số cho người thân cùng Wi-Fi xem và tải ảnh gốc."
+                                       FontSize="13" Opacity="0.72" TextWrapping="Wrap" TextAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+
+                    <ScrollViewer x:Name="LanSharesScroll" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="LanSharesItemsPanel" Margin="0,0,6,18" />
+                    </ScrollViewer>
+                </Grid>
+
                 <!-- View 5: Modern Import Queue Control Center (KPIs + Target Selector + History Tab + Dashed Dropzone) -->
                 <Grid x:Name="QueuePanel" Grid.Row="2" Visibility="Collapsed">
                     <Grid.RowDefinitions>
@@ -3078,13 +3142,23 @@
                                                    FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </DockPanel>
-                                <DockPanel Margin="0,2,0,0">
+                                <DockPanel Margin="0,2,0,10">
                                     <ui:ToggleSwitch x:Name="RoundThumbnailCornersSwitch" DockPanel.Dock="Right" VerticalAlignment="Center"
                                                      AutomationProperties.LabeledBy="{Binding ElementName=TxtRoundThumbnailCorners}"
                                                      Click="RoundThumbnailCorners_Click" />
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
                                         <ui:SymbolIcon Symbol="Image20" FontSize="17" Foreground="#14B8A6" Margin="0,0,11,0" VerticalAlignment="Center" />
                                         <TextBlock x:Name="TxtRoundThumbnailCorners" Text="Bo góc ảnh thu nhỏ"
+                                                   FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <DockPanel Margin="0,2,0,0">
+                                    <ui:ToggleSwitch x:Name="LanShareWithoutPinSwitch" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                                     AutomationProperties.LabeledBy="{Binding ElementName=TxtLanShareWithoutPin}"
+                                                     Click="LanShareWithoutPin_Click" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <ui:SymbolIcon Symbol="Share20" FontSize="17" Foreground="#10B981" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtLanShareWithoutPin" Text="Chia sẻ LAN không cần mã PIN"
                                                    FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </DockPanel>
