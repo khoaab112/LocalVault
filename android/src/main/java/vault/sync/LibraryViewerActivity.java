@@ -393,17 +393,6 @@ public class LibraryViewerActivity extends Activity {
         lpLp.rightMargin = dp(8);
         actionRow.addView(livePlayBtn, lpLp);
 
-        statusBadge = new TextView(this);
-        statusBadge.setTextSize(13);
-        statusBadge.setTypeface(Typeface.DEFAULT_BOLD);
-        statusBadge.setTextColor(Color.WHITE);
-        statusBadge.setGravity(Gravity.CENTER);
-        statusBadge.setPadding(dp(12), 0, dp(12), 0);
-        statusBadge.setVisibility(View.GONE);
-        LinearLayout.LayoutParams sbBadgeLp = new LinearLayout.LayoutParams(-2, dp(40));
-        sbBadgeLp.rightMargin = dp(8);
-        actionRow.addView(statusBadge, sbBadgeLp);
-
         fullscreenBtn = new Button(this);
         fullscreenBtn.setText("⛶");
         fullscreenBtn.setTextSize(17);
@@ -417,6 +406,17 @@ public class LibraryViewerActivity extends Activity {
         LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(dp(40), dp(40));
         fsLp.rightMargin = dp(8);
         actionRow.addView(fullscreenBtn, fsLp);
+
+        statusBadge = new TextView(this);
+        statusBadge.setTextSize(13);
+        statusBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        statusBadge.setTextColor(Color.WHITE);
+        statusBadge.setGravity(Gravity.CENTER);
+        statusBadge.setPadding(dp(12), 0, dp(12), 0);
+        statusBadge.setVisibility(View.GONE);
+        LinearLayout.LayoutParams sbBadgeLp = new LinearLayout.LayoutParams(-2, dp(40));
+        sbBadgeLp.rightMargin = dp(8);
+        actionRow.addView(statusBadge, sbBadgeLp);
 
         downloadBtn = new Button(this);
         downloadBtn.setText("↓  Tải");
