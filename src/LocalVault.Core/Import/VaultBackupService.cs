@@ -894,11 +894,12 @@ public sealed class VaultBackupService
             delMedia.ExecuteNonQuery();
         }
 
-        // Dọn các album / nhóm người không còn mục nào trong bản sao lưu từng phần
+        // Dọn các album / nhóm người / quyết định trùng lặp không còn mục nào trong bản sao lưu từng phần
         using (var cleanup = conn.CreateCommand())
         {
             cleanup.Transaction = tx;
             cleanup.CommandText = """
+                DELETE FROM duplicate_decisions WHERE candidate_id NOT IN (SELECT id FROM duplicate_candidates);
                 DELETE FROM albums WHERE id NOT IN (SELECT DISTINCT album_id FROM album_media);
                 DELETE FROM people WHERE id NOT IN (SELECT DISTINCT person_id FROM media_faces WHERE person_id IS NOT NULL);
                 DELETE FROM import_items;
@@ -906,6 +907,43 @@ public sealed class VaultBackupService
                 DELETE FROM pending_takeout_metadata;
                 """;
             cleanup.ExecuteNonQuery();
+        }
+
+        // Nếu bản gốc có các bảng Phone Sync, đồng bộ hóa phone_sources & xóa trạng thái hàng đợi tạm trên bản sao lưu từng phần
+        var existingTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var tblCmd = conn.CreateCommand())
+        {
+            tblCmd.Transaction = tx;
+            tblCmd.CommandText = "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'phone%';";
+            using var r = tblCmd.ExecuteReader();
+            while (r.Read())
+                existingTables.Add(r.GetString(0));
+        }
+
+        if (existingTables.Contains("phone_sources"))
+        {
+            string embeddedCheck = existingTables.Contains("phone_embedded")
+                ? "OR hash IN (SELECT hash FROM phone_embedded)"
+                : string.Empty;
+            using var cleanSources = conn.CreateCommand();
+            cleanSources.Transaction = tx;
+            cleanSources.CommandText = $"""
+                DELETE FROM phone_sources
+                WHERE hash NOT IN (SELECT sha256 FROM media_items)
+                  AND hash NOT IN (SELECT live_video_sha256 FROM media_items WHERE live_video_sha256 IS NOT NULL)
+                  {embeddedCheck};
+                """;
+            cleanSources.ExecuteNonQuery();
+        }
+
+        foreach (string transientPhoneTable in new[] { "phone_inventory", "phone_moves", "phone_thumbs", "phone_queue" })
+        {
+            if (!existingTables.Contains(transientPhoneTable))
+                continue;
+            using var cleanTransient = conn.CreateCommand();
+            cleanTransient.Transaction = tx;
+            cleanTransient.CommandText = $"DELETE FROM {transientPhoneTable};";
+            cleanTransient.ExecuteNonQuery();
         }
 
         tx.Commit();

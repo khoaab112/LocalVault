@@ -209,6 +209,15 @@ public sealed class AppUpdateService
         if (string.IsNullOrWhiteSpace(update.DownloadUrl))
             throw new InvalidOperationException("Bản phát hành này chưa đính kèm tệp cập nhật (.zip).");
 
+        // Bắt buộc có mã băm SHA-256 hợp lệ (64 ký tự hex) trước khi tự động tải, giải nén & thay thế thư mục app/
+        if (string.IsNullOrWhiteSpace(update.ExpectedSha256) ||
+            update.ExpectedSha256.Length != 64 ||
+            !update.ExpectedSha256.All(char.IsAsciiHexDigit))
+        {
+            throw new InvalidOperationException(
+                "Bản phát hành chưa có mã xác minh SHA-256 (digest). Đã chặn tự động cập nhật để bảo vệ ứng dụng; vui lòng mở trang Release để kiểm tra và tải thủ công.");
+        }
+
         string updatesDir = Path.Combine(_paths.StagingDirectory, "updates");
         Directory.CreateDirectory(updatesDir);
 
@@ -241,16 +250,13 @@ public sealed class AppUpdateService
             }
         }
 
-        // Xác minh SHA-256 nếu GitHub Release có trả về digest
-        if (!string.IsNullOrWhiteSpace(update.ExpectedSha256))
+        // Bắt buộc xác minh SHA-256 cho tệp cập nhật tải về trước khi giải nén & chạy script thay thế app/
+        progress?.Report(new AppUpdateProgress("Đang xác minh tính toàn vẹn tệp tải về (SHA-256)...", 100, 100));
+        string actualSha = await ComputeSha256HexAsync(tmpZip, ct).ConfigureAwait(false);
+        if (!string.Equals(actualSha, update.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
         {
-            progress?.Report(new AppUpdateProgress("Đang xác minh tính toàn vẹn tệp tải về (SHA-256)...", 100, 100));
-            string actualSha = await ComputeSha256HexAsync(tmpZip, ct).ConfigureAwait(false);
-            if (!string.Equals(actualSha, update.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
-            {
-                try { File.Delete(tmpZip); } catch { }
-                throw new IOException("Tệp cập nhật tải về không khớp mã SHA-256. Đã hủy để bảo vệ ứng dụng.");
-            }
+            try { File.Delete(tmpZip); } catch { }
+            throw new IOException("Tệp cập nhật tải về không khớp mã SHA-256. Đã hủy để bảo vệ ứng dụng.");
         }
 
         if (File.Exists(zipPath))
@@ -311,13 +317,12 @@ public sealed class AppUpdateService
             $oldApp = Join-Path $vaultRoot ('app_old_tmp_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
             $stagingApp = Join-Path $vaultRoot ('app_updating_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 
-            $swapped = $false
+            $movedOld = $false
             try {
                 New-Item -ItemType Directory -Path $stagingApp -Force | Out-Null
                 Copy-Item (Join-Path $srcApp '*') $stagingApp -Recurse -Force
 
                 if (Test-Path $appDir) {
-                    $movedOld = $false
                     for ($retry = 0; $retry -lt 8; $retry++) {
                         try {
                             Move-Item $appDir $oldApp -Force
@@ -330,7 +335,6 @@ public sealed class AppUpdateService
                     if (-not $movedOld) { throw "Không thể di chuyển thư mục app cũ (đang bị khóa bởi tiến trình khác)." }
                 }
                 Move-Item $stagingApp $appDir -Force
-                $swapped = $true
 
                 if ($srcModels -and (Test-Path $srcModels)) {
                     $dstModels = Join-Path $vaultRoot 'models'
@@ -351,7 +355,7 @@ public sealed class AppUpdateService
                     if ($logDir) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
                     Add-Content -Path $errorLog -Value ("[" + (Get-Date -Format 'o') + "] Update failed: " + $_.Exception.Message)
                 } catch {}
-                if ($swapped -and (Test-Path $oldApp)) {
+                if ($movedOld -and (Test-Path $oldApp)) {
                     if (Test-Path $appDir) { Remove-Item $appDir -Recurse -Force -ErrorAction SilentlyContinue }
                     Move-Item $oldApp $appDir -Force -ErrorAction SilentlyContinue
                 }
@@ -380,6 +384,31 @@ public sealed class AppUpdateService
             UseShellExecute = false,
             CreateNoWindow = true
         });
+    }
+
+    /// <summary>
+    /// Đọc và lưu trữ (archive) nhật ký lỗi của lần cập nhật trước (nếu script apply_update.ps1 gặp sự cố và rollback)
+    /// để hiển thị cảnh báo rõ ràng cho người dùng khi ứng dụng mở lại.
+    /// </summary>
+    public string? ConsumeLastUpdateError()
+    {
+        string errorLog = Path.Combine(_paths.LogsDirectory, "update_error.log");
+        if (!File.Exists(errorLog))
+            return null;
+
+        try
+        {
+            string content = File.ReadAllText(errorLog).Trim();
+            string archived = Path.Combine(
+                _paths.LogsDirectory,
+                $"update_error_{DateTime.UtcNow:yyyyMMdd_HHmmss}.archived.log");
+            File.Move(errorLog, archived, overwrite: true);
+            return string.IsNullOrWhiteSpace(content) ? null : content;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string? ResolveSourceAppDirectory(string extractedDir)

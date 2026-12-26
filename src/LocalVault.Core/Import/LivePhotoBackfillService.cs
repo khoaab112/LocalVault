@@ -50,7 +50,7 @@ public sealed class LivePhotoBackfillService
 
         foreach (var vid in shortVideos)
         {
-            if (string.IsNullOrWhiteSpace(vid.LivePairKey))
+            if (string.IsNullOrWhiteSpace(vid.LivePairKey) || vid.LivePairKey.StartsWith("phone:", StringComparison.Ordinal))
                 continue;
 
             bool validShort = (vid.DurationMs.HasValue && vid.DurationMs.Value > 0 && vid.DurationMs.Value <= 6500)
@@ -79,15 +79,29 @@ public sealed class LivePhotoBackfillService
             if (!File.Exists(vidFull) || !File.Exists(imgFull))
                 continue;
 
+            string? stagedOldVid = null;
+            string? movedNewLive = null;
             try
             {
-                // Nếu ảnh gốc (.jpg Motion Photo) đã nhúng sẵn đúng luồng MP4 (khớp SHA-256 100%) -> bỏ bản .mp4 rời thừa + thumbnail dư!
+                // LV-008: Dời tạm video cũ sang staging/purging trước khi sửa DB; chỉ xóa thật SAU khi DB commit xong!
                 string? embeddedSha = MotionPhotoExtractor.ComputeEmbeddedMp4Sha256(imgFull);
                 if (!string.IsNullOrEmpty(embeddedSha) &&
                     string.Equals(embeddedSha, vid.Sha256, StringComparison.OrdinalIgnoreCase))
                 {
+                    string purgingDir = Path.Combine(_paths.StagingDirectory, "purging");
+                    Directory.CreateDirectory(purgingDir);
+                    stagedOldVid = Path.Combine(purgingDir, $"bf_{vid.Id}_{Guid.NewGuid():N}{vid.Extension}");
                     ClearReadOnlySafe(vidFull);
-                    try { File.Delete(vidFull); } catch { }
+                    File.Move(vidFull, stagedOldVid, overwrite: false);
+
+                    _repo.RetargetImportItemPaths(vid.RelativePath, matchedImg.RelativePath);
+                    if (matchedImg.MediaType != MediaKind.LivePhoto)
+                        _repo.PromoteImageToEmbeddedLivePhoto(matchedImg.Id);
+                    _repo.DeleteMediaRecordPermanently(vid.Id);
+
+                    // DB đã commit xong -> xóa bản tạm + thumbnail mồ côi
+                    try { File.Delete(stagedOldVid); } catch { }
+                    stagedOldVid = null;
                     if (!string.IsNullOrWhiteSpace(vid.ThumbnailRelativePath) &&
                         !_repo.IsThumbnailReferencedByOtherMedia(vid.ThumbnailRelativePath, vid.Id))
                     {
@@ -98,10 +112,6 @@ public sealed class LivePhotoBackfillService
                         }
                         catch { }
                     }
-                    _repo.RetargetImportItemPaths(vid.RelativePath, matchedImg.RelativePath);
-                    if (matchedImg.MediaType != MediaKind.LivePhoto)
-                        _repo.PromoteImageToEmbeddedLivePhoto(matchedImg.Id);
-                    _repo.DeleteMediaRecordPermanently(vid.Id);
                     upgradedCount++;
                     continue;
                 }
@@ -112,7 +122,13 @@ public sealed class LivePhotoBackfillService
 
                 ClearReadOnlySafe(vidFull);
                 File.Move(vidFull, targetLiveFull, overwrite: false);
+                movedNewLive = targetLiveFull;
                 string liveRel = _paths.ToRelativePosixPath(targetLiveFull);
+
+                _repo.RetargetImportItemPaths(vid.RelativePath, liveRel);
+                _repo.AttachLiveVideoToImage(matchedImg.Id, liveRel, vid.DurationMs, vid.Sha256, vid.FileSize);
+                _repo.DeleteMediaRecordPermanently(vid.Id);
+                movedNewLive = null;
 
                 if (!string.IsNullOrWhiteSpace(vid.ThumbnailRelativePath) &&
                     !_repo.IsThumbnailReferencedByOtherMedia(vid.ThumbnailRelativePath, vid.Id))
@@ -124,14 +140,19 @@ public sealed class LivePhotoBackfillService
                     }
                     catch { }
                 }
-                _repo.RetargetImportItemPaths(vid.RelativePath, liveRel);
-                _repo.AttachLiveVideoToImage(matchedImg.Id, liveRel, vid.DurationMs, vid.Sha256, vid.FileSize);
-                _repo.DeleteMediaRecordPermanently(vid.Id);
                 upgradedCount++;
             }
             catch
             {
-                // Bỏ qua nếu tệp đang bận, không ảnh hưởng khởi động app
+                // LV-008: Rollback video về vị trí cũ nếu cập nhật DB lỗi!
+                if (!string.IsNullOrEmpty(stagedOldVid) && File.Exists(stagedOldVid) && !File.Exists(vidFull))
+                {
+                    try { File.Move(stagedOldVid, vidFull, overwrite: false); } catch { }
+                }
+                if (!string.IsNullOrEmpty(movedNewLive) && File.Exists(movedNewLive) && !File.Exists(vidFull))
+                {
+                    try { File.Move(movedNewLive, vidFull, overwrite: false); } catch { }
+                }
             }
         }
 

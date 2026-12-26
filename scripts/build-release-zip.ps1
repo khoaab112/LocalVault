@@ -1,6 +1,7 @@
 param(
     [string]$OutputDir = "publish\release",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$SkipAndroid
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,6 +19,24 @@ $InstallerDir = Join-Path $FullOut "LocalVault-Setup-v$appVersion"
 $PayloadDir = Join-Path $InstallerDir "payload"
 $PayloadAppDir = Join-Path $PayloadDir "app"
 $LauncherOut = Join-Path $PayloadDir "LocalVault.exe"
+
+# SkipBuild reuses build-local.ps1 output (Windows only). Gradle handles incremental APK builds.
+if (-not $SkipAndroid) {
+    Write-Output "=== Building LocalVault Sync Android APK (debug) ==="
+    $AndroidDir = Join-Path $RepoRoot "android"
+    & (Join-Path $AndroidDir "gradlew.bat") -p $AndroidDir assembleDebug
+    if ($LASTEXITCODE -ne 0) { throw "Android assembleDebug failed." }
+
+    $ApkDir = Join-Path $AndroidDir "build\outputs\apk\debug"
+    $metadata = Get-Content -LiteralPath (Join-Path $ApkDir "output-metadata.json") -Raw | ConvertFrom-Json
+    if ($metadata.applicationId -ne "vault.sync" -or $metadata.variantName -ne "debug" -or
+        $metadata.elements.Count -ne 1 -or $metadata.elements[0].versionName -ne $appVersion) {
+        throw "Expected one LocalVault Sync debug APK matching Windows v$appVersion."
+    }
+    $ApkSource = Join-Path $ApkDir ([System.IO.Path]::GetFileName($metadata.elements[0].outputFile))
+    if (-not (Test-Path -LiteralPath $ApkSource -PathType Leaf)) { throw "Missing APK: $ApkSource" }
+    $ApkPath = Join-Path $FullOut "LocalVault-Sync-v$appVersion-debug.apk"
+}
 
 if (-not $SkipBuild -or -not (Test-Path $PayloadAppDir) -or -not (Test-Path $LauncherOut)) {
     & (Join-Path $PSScriptRoot "build-local.ps1") -OutputDir $OutputDir
@@ -55,6 +74,11 @@ if (Test-Path $SetupZipPath) { Remove-Item -Force $SetupZipPath }
 $updateMb = [math]::Round((Get-Item $UpdateZipPath).Length / 1MB, 1)
 $setupMb = [math]::Round((Get-Item $SetupZipPath).Length / 1MB, 1)
 
-Write-Output "=== DONE (RELEASE ZIPS) ==="
+if (-not $SkipAndroid) {
+    Copy-Item -LiteralPath $ApkSource -Destination $ApkPath -Force
+    $apkMb = [math]::Round((Get-Item -LiteralPath $ApkPath).Length / 1MB, 1)
+    Write-Output "Android APK (debug): $ApkPath ($apkMb MB)"
+}
+Write-Output "=== DONE (RELEASE PACKAGES) ==="
 Write-Output "Full Setup ZIP  : $SetupZipPath ($setupMb MB)"
 Write-Output "Update ZIP      : $UpdateZipPath ($updateMb MB)"

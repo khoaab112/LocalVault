@@ -156,6 +156,7 @@ public partial class PickLibraryMediaDialog : Window
         SubtitleText.Text = subtitle;
         HeaderIcon.Symbol = iconSymbol;
         BtnCancel.Content = Strings.T("Hủy", "Cancel");
+        BtnClearSelection.Content = Strings.T("Bỏ chọn", "Clear");
 
         Closed += (_, _) =>
         {
@@ -205,6 +206,10 @@ public partial class PickLibraryMediaDialog : Window
             _visibleRows.Add(new PickableMediaRowViewModel(currentRow));
 
         EmptyPickerLabel.Visibility = _allVisibleTiles.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        BtnSelectAllVisible.IsEnabled = _allVisibleTiles.Count > 0;
+        BtnSelectAllVisible.Content = Strings.T(
+            $"Chọn tất cả ({_allVisibleTiles.Count:N0})",
+            $"Select all ({_allVisibleTiles.Count:N0})");
     }
 
     private void Tile_Loaded(object sender, RoutedEventArgs e)

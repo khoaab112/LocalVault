@@ -129,57 +129,97 @@ public sealed class LocalAiScanService : IDisposable
                 {
                     using var petDetector = new YoloPetDetector(_paths.PetDetectorModelPath, preferGpu: true);
                     providerLabel = petDetector.ProviderLabel;
+                    var scannedPetBatch = new List<long>(48);
 
-                    for (int i = 0; i < pendingPets.Count; i++)
+                    try
                     {
-                        ct.ThrowIfCancellationRequested();
-                        while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
-                            await Task.Delay(120, ct).ConfigureAwait(false);
-                        var item = pendingPets[i];
-
-                        Publish(new AiScanProgress
+                        for (int i = 0; i < pendingPets.Count; i++)
                         {
-                            IsRunning = true,
-                            StageName = "Pets",
-                            ProviderLabel = providerLabel,
-                            Processed = i,
-                            Total = pendingPets.Count,
-                            FacesFound = facesFound,
-                            PetsFound = petsFound,
-                            CurrentItemName = item.OriginalFileName
-                        });
-
-                        try
-                        {
-                            using var img = LoadImageForAi(item);
-                            if (img is not null)
+                            ct.ThrowIfCancellationRequested();
+                            while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
                             {
-                                byte[] rgb = ExtractRgbBytes(img, out int w, out int h);
-                                var detected = petDetector.Detect(rgb, w, h, confidenceThreshold: 0.42f);
-                                if (detected.Count > 0)
+                                if (scannedPetBatch.Count > 0)
                                 {
-                                    var records = detected.Select(d => new MediaPetRecord
-                                    {
-                                        MediaId = item.Id,
-                                        PetKind = d.PetKind,
-                                        Confidence = d.Confidence,
-                                        BboxX = d.X1 / w,
-                                        BboxY = d.Y1 / h,
-                                        BboxW = (d.X2 - d.X1) / w,
-                                        BboxH = (d.Y2 - d.Y1) / h
-                                    }).ToList();
+                                    _repo.MarkMediaPetsScannedBatch(scannedPetBatch);
+                                    scannedPetBatch.Clear();
+                                }
+                                await Task.Delay(120, ct).ConfigureAwait(false);
+                            }
+                            var item = pendingPets[i];
 
-                                    _repo.InsertMediaPets(item.Id, records);
-                                    petsFound += records.Count;
+                            Publish(new AiScanProgress
+                            {
+                                IsRunning = true,
+                                StageName = "Pets",
+                                ProviderLabel = providerLabel,
+                                Processed = i,
+                                Total = pendingPets.Count,
+                                FacesFound = facesFound,
+                                PetsFound = petsFound,
+                                CurrentItemName = item.OriginalFileName
+                            });
+
+                            bool canMarkScanned = false;
+                            try
+                            {
+                                using var img = LoadImageForAi(item, out bool transientIoMissing);
+                                if (img is not null)
+                                {
+                                    byte[] rgb = ExtractRgbBytes(img, out int w, out int h);
+                                    var detected = petDetector.Detect(rgb, w, h, confidenceThreshold: 0.42f);
+                                    if (detected.Count > 0)
+                                    {
+                                        var records = detected.Select(d => new MediaPetRecord
+                                        {
+                                            MediaId = item.Id,
+                                            PetKind = d.PetKind,
+                                            Confidence = d.Confidence,
+                                            BboxX = d.X1 / w,
+                                            BboxY = d.Y1 / h,
+                                            BboxW = (d.X2 - d.X1) / w,
+                                            BboxH = (d.Y2 - d.Y1) / h
+                                        }).ToList();
+
+                                        _repo.InsertMediaPets(item.Id, records);
+                                        petsFound += records.Count;
+                                    }
+                                    canMarkScanned = true;
+                                }
+                                else if (!transientIoMissing)
+                                {
+                                    // Video chưa có thumbnail hoặc định dạng không hỗ trợ decode trực tiếp -> đánh dấu đã xét qua
+                                    canMarkScanned = item.MediaType != MediaKind.Video;
+                                }
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                            {
+                                // Lỗi I/O tạm thời (file đang bị khóa / ổ đĩa bận) -> giữ = 0 để tự quét bù lần sau!
+                                canMarkScanned = false;
+                            }
+                            catch
+                            {
+                                // Bỏ qua tệp lỗi giải mã định dạng đơn lẻ, tránh kẹt lặp vô hạn
+                                canMarkScanned = true;
+                            }
+
+                            if (canMarkScanned)
+                            {
+                                scannedPetBatch.Add(item.Id);
+                                if (scannedPetBatch.Count >= 40)
+                                {
+                                    _repo.MarkMediaPetsScannedBatch(scannedPetBatch);
+                                    scannedPetBatch.Clear();
                                 }
                             }
                         }
-                        catch
+                    }
+                    finally
+                    {
+                        if (scannedPetBatch.Count > 0)
                         {
-                            // Bỏ qua tệp lỗi giải mã đơn lẻ, không làm dừng cả đợt quét
+                            try { _repo.MarkMediaPetsScannedBatch(scannedPetBatch); } catch { }
+                            scannedPetBatch.Clear();
                         }
-
-                        _repo.MarkMediaPetsScanned(item.Id);
                     }
                 }
             }
@@ -195,66 +235,104 @@ public sealed class LocalAiScanService : IDisposable
                     providerLabel = faceDetector.ProviderLabel;
 
                     Directory.CreateDirectory(_paths.FaceAvatarsDirectory);
+                    var scannedFaceBatch = new List<long>(48);
 
-                    for (int i = 0; i < pendingFaces.Count; i++)
+                    try
                     {
-                        ct.ThrowIfCancellationRequested();
-                        while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
-                            await Task.Delay(120, ct).ConfigureAwait(false);
-                        var item = pendingFaces[i];
-
-                        Publish(new AiScanProgress
+                        for (int i = 0; i < pendingFaces.Count; i++)
                         {
-                            IsRunning = true,
-                            StageName = "People",
-                            ProviderLabel = providerLabel,
-                            Processed = i,
-                            Total = pendingFaces.Count,
-                            FacesFound = facesFound,
-                            PetsFound = petsFound,
-                            CurrentItemName = item.OriginalFileName
-                        });
-
-                        try
-                        {
-                            using var img = LoadImageForAi(item);
-                            if (img is not null)
+                            ct.ThrowIfCancellationRequested();
+                            while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
                             {
-                                byte[] rgb = ExtractRgbBytes(img, out int w, out int h);
-                                var faces = faceDetector.Detect(rgb, w, h, scoreThreshold: 0.52f);
-
-                                foreach (var face in faces)
+                                if (scannedFaceBatch.Count > 0)
                                 {
-                                    // Bỏ qua mặt quá nhỏ/mờ ngoài nền (< 22px trên khung thumbnail)
-                                    if (face.Width < 22 || face.Height < 22)
-                                        continue;
+                                    _repo.MarkMediaFacesScannedBatch(scannedFaceBatch);
+                                    scannedFaceBatch.Clear();
+                                }
+                                await Task.Delay(120, ct).ConfigureAwait(false);
+                            }
+                            var item = pendingFaces[i];
 
-                                    float[] emb = faceRecognizer.ExtractEmbedding(rgb, w, h, face);
-                                    long faceId = _repo.InsertMediaFace(new MediaFaceRecord
+                            Publish(new AiScanProgress
+                            {
+                                IsRunning = true,
+                                StageName = "People",
+                                ProviderLabel = providerLabel,
+                                Processed = i,
+                                Total = pendingFaces.Count,
+                                FacesFound = facesFound,
+                                PetsFound = petsFound,
+                                CurrentItemName = item.OriginalFileName
+                            });
+
+                            bool canMarkScanned = false;
+                            try
+                            {
+                                using var img = LoadImageForAi(item, out bool transientIoMissing);
+                                if (img is not null)
+                                {
+                                    byte[] rgb = ExtractRgbBytes(img, out int w, out int h);
+                                    var faces = faceDetector.Detect(rgb, w, h, scoreThreshold: 0.52f);
+
+                                    foreach (var face in faces)
                                     {
-                                        MediaId = item.Id,
-                                        BboxX = face.X1 / w,
-                                        BboxY = face.Y1 / h,
-                                        BboxW = face.Width / w,
-                                        BboxH = face.Height / h,
-                                        Confidence = face.Score,
-                                        Embedding = emb
-                                    });
+                                        // Bỏ qua mặt quá nhỏ/mờ ngoài nền (< 22px trên khung thumbnail)
+                                        if (face.Width < 22 || face.Height < 22)
+                                            continue;
 
-                                    string? avatarRel = SaveFaceAvatar(img, face, faceId);
-                                    if (!string.IsNullOrEmpty(avatarRel))
-                                        _repo.UpdateFaceAvatarPath(faceId, avatarRel);
+                                        float[] emb = faceRecognizer.ExtractEmbedding(rgb, w, h, face);
+                                        long faceId = _repo.InsertMediaFace(new MediaFaceRecord
+                                        {
+                                            MediaId = item.Id,
+                                            BboxX = face.X1 / w,
+                                            BboxY = face.Y1 / h,
+                                            BboxW = face.Width / w,
+                                            BboxH = face.Height / h,
+                                            Confidence = face.Score,
+                                            Embedding = emb
+                                        });
 
-                                    facesFound++;
+                                        string? avatarRel = SaveFaceAvatar(img, face, faceId);
+                                        if (!string.IsNullOrEmpty(avatarRel))
+                                            _repo.UpdateFaceAvatarPath(faceId, avatarRel);
+
+                                        facesFound++;
+                                    }
+                                    canMarkScanned = true;
+                                }
+                                else if (!transientIoMissing)
+                                {
+                                    canMarkScanned = item.MediaType != MediaKind.Video;
+                                }
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                            {
+                                canMarkScanned = false;
+                            }
+                            catch
+                            {
+                                // Bỏ qua tệp lỗi giải mã đơn lẻ
+                                canMarkScanned = true;
+                            }
+
+                            if (canMarkScanned)
+                            {
+                                scannedFaceBatch.Add(item.Id);
+                                if (scannedFaceBatch.Count >= 40)
+                                {
+                                    _repo.MarkMediaFacesScannedBatch(scannedFaceBatch);
+                                    scannedFaceBatch.Clear();
                                 }
                             }
                         }
-                        catch
+                    }
+                    finally
+                    {
+                        if (scannedFaceBatch.Count > 0)
                         {
-                            // Bỏ qua tệp lỗi đơn lẻ
+                            try { _repo.MarkMediaFacesScannedBatch(scannedFaceBatch); } catch { }
+                            scannedFaceBatch.Clear();
                         }
-
-                        _repo.MarkMediaFacesScanned(item.Id);
                     }
                 }
 
@@ -440,8 +518,10 @@ public sealed class LocalAiScanService : IDisposable
         return all;
     }
 
-    private MagickImage? LoadImageForAi(MediaItem item)
+    private MagickImage? LoadImageForAi(MediaItem item, out bool transientIoMissing)
     {
+        transientIoMissing = false;
+
         // Ưu tiên tuyệt đối thumbnail WebP (~20 KB, đã xoay chuẩn EXIF, áp dụng chung cho Ảnh + Live Photo + Video!)
         if (!string.IsNullOrWhiteSpace(item.ThumbnailRelativePath))
         {
@@ -452,7 +532,7 @@ public sealed class LocalAiScanService : IDisposable
             }
         }
 
-        // Fallback cho ảnh chưa có thumbnail
+        // Fallback cho ảnh chưa có thumbnail (ví dụ ảnh vừa đồng bộ từ điện thoại đang chờ worker tạo thumb)
         if (item.MediaType != MediaKind.Video)
         {
             string origFull = _paths.ToFullPath(item.RelativePath);
@@ -464,8 +544,12 @@ public sealed class LocalAiScanService : IDisposable
                     img.Resize(new MagickGeometry(640, 640) { IgnoreAspectRatio = false });
                 return img;
             }
+            transientIoMissing = true;
+            return null;
         }
 
+        // Video chưa kịp sinh thumbnail (ví dụ PhoneStore.Thumbnail đang xử lý nền) -> chờ quét bù ở đợt sau
+        transientIoMissing = true;
         return null;
     }
 

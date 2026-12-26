@@ -14,11 +14,13 @@ public sealed class TrashCleanupService
 {
     private readonly VaultPaths _paths;
     private readonly VaultRepository _repo;
+    private readonly VaultConfig? _config;
 
-    public TrashCleanupService(VaultPaths paths, VaultRepository repo)
+    public TrashCleanupService(VaultPaths paths, VaultRepository repo, VaultConfig? config = null)
     {
         _paths = paths;
         _repo = repo;
+        _config = config;
     }
 
     public int CountExpiredItems(int retentionDays) =>
@@ -56,43 +58,65 @@ public sealed class TrashCleanupService
                 ? _paths.ToFullPath(fresh.LiveVideoRelativePath)
                 : null;
 
-            // TB-04: Xóa nguyên tử cả cặp (ảnh + video Live Photo) bằng cách dời sang staging/purging trước.
-            // Nếu 1 trong 2 tệp đang bị khóa (IOException), hoàn trả tệp kia về vị trí cũ -> không bao giờ mất nửa cặp!
+            // TB-04: Xóa nguyên tử cả cặp (ảnh + video Live Photo) + bản ghi DB bằng cách dời sang staging/purging trước.
+            // Nếu tệp thứ 2 đang bị khóa HOẶC xóa DB lỗi/rút ổ giữa chừng, tự động hoàn trả cả cặp tệp về vị trí cũ!
             string purgingDir = Path.Combine(_paths.StagingDirectory, "purging");
             Directory.CreateDirectory(purgingDir);
             string? stagedPrimary = null;
             string? stagedLive = null;
+            string? thumbRel = fresh.ThumbnailRelativePath;
 
             try
             {
                 if (File.Exists(mediaFull))
                 {
-                    stagedPrimary = Path.Combine(purgingDir, $"{Guid.NewGuid():N}{Path.GetExtension(mediaFull)}");
+                    stagedPrimary = Path.Combine(purgingDir, $"{fresh.Id}_primary_{Guid.NewGuid():N}{Path.GetExtension(mediaFull)}");
                     await Task.Run(() => MoveOutPossiblyReadOnlyFile(mediaFull, stagedPrimary), ct).ConfigureAwait(false);
                 }
 
                 if (!string.IsNullOrWhiteSpace(liveFull) && File.Exists(liveFull))
                 {
-                    stagedLive = Path.Combine(purgingDir, $"{Guid.NewGuid():N}{Path.GetExtension(liveFull)}");
+                    stagedLive = Path.Combine(purgingDir, $"{fresh.Id}_live_{Guid.NewGuid():N}{Path.GetExtension(liveFull)}");
                     await Task.Run(() => MoveOutPossiblyReadOnlyFile(liveFull, stagedLive), ct).ConfigureAwait(false);
+                }
+
+                if (!_repo.DeleteMediaRecordPermanently(fresh.Id, requireTrashed: true))
+                {
+                    // LV-003: Item was restored from Trash concurrently — roll back staged files and skip.
+                    if (!string.IsNullOrEmpty(stagedLive) && File.Exists(stagedLive) && !string.IsNullOrWhiteSpace(liveFull) && !File.Exists(liveFull))
+                    {
+                        try { File.Move(stagedLive, liveFull, overwrite: false); RestoreReadOnlyIfConfigured(liveFull); } catch { }
+                    }
+                    if (!string.IsNullOrEmpty(stagedPrimary) && File.Exists(stagedPrimary) && !File.Exists(mediaFull))
+                    {
+                        try { File.Move(stagedPrimary, mediaFull, overwrite: false); RestoreReadOnlyIfConfigured(mediaFull); } catch { }
+                    }
+                    continue;
                 }
             }
             catch
             {
-                // Rollback tệp đã dời nếu tệp thứ 2 đang bị khóa!
+                // Rollback các tệp đã dời nếu bước dời tệp thứ 2 hoặc bước xóa bản ghi SQLite gặp lỗi!
                 if (!string.IsNullOrEmpty(stagedLive) && File.Exists(stagedLive) && !string.IsNullOrWhiteSpace(liveFull) && !File.Exists(liveFull))
                 {
-                    try { File.Move(stagedLive, liveFull, overwrite: false); } catch { }
+                    try
+                    {
+                        File.Move(stagedLive, liveFull, overwrite: false);
+                        RestoreReadOnlyIfConfigured(liveFull);
+                    }
+                    catch { }
                 }
                 if (!string.IsNullOrEmpty(stagedPrimary) && File.Exists(stagedPrimary) && !File.Exists(mediaFull))
                 {
-                    try { File.Move(stagedPrimary, mediaFull, overwrite: false); } catch { }
+                    try
+                    {
+                        File.Move(stagedPrimary, mediaFull, overwrite: false);
+                        RestoreReadOnlyIfConfigured(mediaFull);
+                    }
+                    catch { }
                 }
                 throw;
             }
-
-            string? thumbRel = fresh.ThumbnailRelativePath;
-            _repo.DeleteMediaRecordPermanently(fresh.Id);
 
             // Đã commit xóa DB xong -> dọn vật lý các tệp đã dời sang staging/purging
             if (!string.IsNullOrEmpty(stagedPrimary) && File.Exists(stagedPrimary))
@@ -131,6 +155,19 @@ public sealed class TrashCleanupService
         catch { }
 
         File.Move(sourcePath, destPath, overwrite: false);
+    }
+
+    private void RestoreReadOnlyIfConfigured(string fullPath)
+    {
+        if (_config?.ProtectOriginalMediaReadOnly != true)
+            return;
+        try
+        {
+            var attrs = File.GetAttributes(fullPath);
+            if ((attrs & FileAttributes.ReadOnly) == 0)
+                File.SetAttributes(fullPath, attrs | FileAttributes.ReadOnly);
+        }
+        catch { }
     }
 
     private static void DeletePossiblyReadOnlyFile(string fullPath)

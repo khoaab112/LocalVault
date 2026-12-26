@@ -145,7 +145,6 @@
                         <ColumnDefinition Width="26" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="34" />
@@ -165,8 +164,9 @@
                     <TextBlock x:Name="ImportedCountText" Grid.Row="0" Grid.Column="2" Text="0"
                                FontSize="14.5" FontWeight="Bold" Foreground="#0F172A"
                                VerticalAlignment="Center" HorizontalAlignment="Right" />
-                    <Border x:Name="ImportedPill" Grid.Row="0" Grid.Column="3" Margin="10,0,0,0"
-                            MinWidth="34" Padding="8,2" CornerRadius="6" Background="#DCFCE7" VerticalAlignment="Center">
+                    <Border x:Name="ImportedPill" Grid.Row="0" Grid.Column="2" Visibility="Collapsed"
+                            MinWidth="34" Padding="8,2" CornerRadius="6" Background="#DCFCE7"
+                            VerticalAlignment="Center" HorizontalAlignment="Right">
                         <TextBlock x:Name="ImportedPillText" Text="+0" FontSize="12" FontWeight="SemiBold"
                                    Foreground="#15803D" HorizontalAlignment="Center" />
                     </Border>
@@ -179,8 +179,9 @@
                     <TextBlock x:Name="DuplicateCountText" Grid.Row="1" Grid.Column="2" Text="0"
                                FontSize="14.5" FontWeight="Bold" Foreground="#0F172A"
                                VerticalAlignment="Center" HorizontalAlignment="Right" />
-                    <Border x:Name="DuplicatePill" Grid.Row="1" Grid.Column="3" Margin="10,0,0,0"
-                            MinWidth="34" Padding="8,2" CornerRadius="6" Background="#FEF3C7" VerticalAlignment="Center">
+                    <Border x:Name="DuplicatePill" Grid.Row="1" Grid.Column="2" Visibility="Collapsed"
+                            MinWidth="34" Padding="8,2" CornerRadius="6" Background="#FEF3C7"
+                            VerticalAlignment="Center" HorizontalAlignment="Right">
                         <TextBlock x:Name="DuplicatePillText" Text="0" FontSize="12" FontWeight="SemiBold"
                                    Foreground="#B45309" HorizontalAlignment="Center" />
                     </Border>
@@ -190,7 +191,7 @@
                                    Foreground="#64748B" VerticalAlignment="Center" HorizontalAlignment="Left" />
                     <TextBlock Grid.Row="2" Grid.Column="1" Text="Metadata JSON ghép trễ thành công"
                                FontSize="13.5" Foreground="#1E293B" VerticalAlignment="Center" />
-                    <TextBlock x:Name="DeferredMatchedText" Grid.Row="2" Grid.Column="2" Grid.ColumnSpan="2" Text="0"
+                    <TextBlock x:Name="DeferredMatchedText" Grid.Row="2" Grid.Column="2" Text="0"
                                FontSize="14.5" FontWeight="Bold" Foreground="#0F172A"
                                VerticalAlignment="Center" HorizontalAlignment="Right" />
 
@@ -199,7 +200,7 @@
                                    Foreground="#64748B" VerticalAlignment="Center" HorizontalAlignment="Left" />
                     <TextBlock Grid.Row="3" Grid.Column="1" Text="Metadata JSON lưu chờ ZIP tiếp theo"
                                FontSize="13.5" Foreground="#1E293B" VerticalAlignment="Center" />
-                    <TextBlock x:Name="DeferredStoredText" Grid.Row="3" Grid.Column="2" Grid.ColumnSpan="2" Text="0"
+                    <TextBlock x:Name="DeferredStoredText" Grid.Row="3" Grid.Column="2" Text="0"
                                FontSize="14.5" FontWeight="Bold" Foreground="#0F172A"
                                VerticalAlignment="Center" HorizontalAlignment="Right" />
 
@@ -208,7 +209,7 @@
                                    Foreground="#D97706" VerticalAlignment="Center" HorizontalAlignment="Left" />
                     <TextBlock Grid.Row="4" Grid.Column="1" Text="Cảnh báo ghép mơ hồ"
                                FontSize="13.5" Foreground="#1E293B" VerticalAlignment="Center" />
-                    <TextBlock x:Name="AmbiguousCountText" Grid.Row="4" Grid.Column="2" Grid.ColumnSpan="2" Text="0"
+                    <TextBlock x:Name="AmbiguousCountText" Grid.Row="4" Grid.Column="2" Text="0"
                                FontSize="14.5" FontWeight="Bold" Foreground="#0F172A"
                                VerticalAlignment="Center" HorizontalAlignment="Right" />
 
@@ -220,29 +221,26 @@
                     <TextBlock x:Name="FailedCountText" Grid.Row="5" Grid.Column="2" Text="0"
                                FontSize="14.5" FontWeight="Bold" Foreground="#0F172A"
                                VerticalAlignment="Center" HorizontalAlignment="Right" />
-                    <Border x:Name="FailedPill" Grid.Row="5" Grid.Column="3" Margin="10,0,0,0"
-                            MinWidth="26" Padding="7,2" CornerRadius="6" Background="#DCFCE7" VerticalAlignment="Center">
+                    <Border x:Name="FailedPill" Grid.Row="5" Grid.Column="2" Visibility="Collapsed"
+                            MinWidth="34" Padding="8,2" CornerRadius="6" Background="#FEE2E2"
+                            VerticalAlignment="Center" HorizontalAlignment="Right">
                         <TextBlock x:Name="FailedPillText" Text="0" FontSize="12" FontWeight="SemiBold"
-                                   Foreground="#15803D" HorizontalAlignment="Center" />
+                                   Foreground="#DC2626" HorizontalAlignment="Center" />
                     </Border>
 
                     <!-- Row 6 (Optional): Tệp bị lọc khi kiểm duyệt -->
-                    <Grid x:Name="RejectedSummaryRow" Grid.Row="6" Grid.ColumnSpan="4" Height="34" Visibility="Collapsed">
+                    <Grid x:Name="RejectedSummaryRow" Grid.Row="6" Grid.ColumnSpan="3" Height="34" Visibility="Collapsed">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="26" />
                             <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <ui:SymbolIcon Grid.Column="0" Symbol="ShieldError20" FontSize="17"
                                        Foreground="#D97706" VerticalAlignment="Center" HorizontalAlignment="Left" />
                         <TextBlock Grid.Column="1" Text="Tệp không hợp lệ bị loại khi kiểm duyệt"
                                    FontSize="13.5" Foreground="#1E293B" VerticalAlignment="Center" />
-                        <TextBlock x:Name="RejectedCountText" Grid.Column="2" Text="0"
-                                   FontSize="14.5" FontWeight="Bold" Foreground="#0F172A"
-                                   VerticalAlignment="Center" HorizontalAlignment="Right" />
-                        <Border Grid.Column="3" Margin="10,0,0,0" MinWidth="28" Padding="7,2" CornerRadius="6"
-                                Background="#FEF3C7" VerticalAlignment="Center">
+                        <Border Grid.Column="2" MinWidth="34" Padding="8,2" CornerRadius="6"
+                                Background="#FEF3C7" VerticalAlignment="Center" HorizontalAlignment="Right">
                             <TextBlock x:Name="RejectedPillText" Text="0" FontSize="12" FontWeight="SemiBold"
                                        Foreground="#B45309" HorizontalAlignment="Center" />
                         </Border>

@@ -11,6 +11,7 @@ public sealed class VaultPaths
     public string VaultRoot { get; }
 
     public string AppDirectory => Path.Combine(VaultRoot, "app");
+    public string CacheDirectory => Path.Combine(VaultRoot, "cache");
     public string DataDirectory => Path.Combine(VaultRoot, "data");
     public string DatabasePath => Path.Combine(DataDirectory, "vault.db");
     public string LockFilePath => Path.Combine(DataDirectory, "vault.lock");
@@ -90,6 +91,7 @@ public sealed class VaultPaths
     public void EnsureDirectoriesExist()
     {
         Directory.CreateDirectory(VaultRoot);
+        Directory.CreateDirectory(CacheDirectory);
         Directory.CreateDirectory(DataDirectory);
         Directory.CreateDirectory(MediaDirectory);
         Directory.CreateDirectory(ThumbnailsDirectory);
@@ -100,6 +102,41 @@ public sealed class VaultPaths
         Directory.CreateDirectory(ModelsDirectory);
         Directory.CreateDirectory(LogsDirectory);
         Directory.CreateDirectory(TakeoutInboxDirectory);
+        EnsureNoMediaMarkers();
+    }
+
+    /// <summary>
+    /// Đặt tệp rỗng .nomedia vào mọi thư mục nội bộ (không phải media/) để khi cắm ổ cứng trực tiếp
+    /// vào điện thoại Android, MediaScanner bỏ qua toàn bộ icon ứng dụng (VLC), bản đồ (cache/map_tiles),
+    /// thumbnail, staging... và chỉ hiển thị ảnh/video thật trong media/.
+    /// Tuyệt đối không đặt .nomedia ở VaultRoot hoặc trong media/.
+    /// </summary>
+    public void EnsureNoMediaMarkers()
+    {
+        string[] internalDirs =
+        [
+            AppDirectory,
+            CacheDirectory,
+            DataDirectory,
+            ThumbnailsDirectory,
+            StagingDirectory,
+            BackupsDirectory,
+            ModelsDirectory,
+            LogsDirectory,
+            TakeoutInboxDirectory
+        ];
+
+        foreach (string dir in internalDirs)
+        {
+            if (!Directory.Exists(dir)) continue;
+            try
+            {
+                string marker = Path.Combine(dir, ".nomedia");
+                if (!File.Exists(marker))
+                    File.WriteAllBytes(marker, []);
+            }
+            catch { }
+        }
     }
 
     public string ToRelativePosixPath(string fullPath)

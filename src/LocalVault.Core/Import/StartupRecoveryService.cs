@@ -151,6 +151,55 @@ public sealed class StartupRecoveryService
             }
         }
 
+        // 4. Đối soát thư mục staging/purging/ (phòng trường hợp mất điện đúng giữa lúc đang dọn Thùng rác)
+        string purgingDir = Path.Combine(_paths.StagingDirectory, "purging");
+        if (Directory.Exists(purgingDir))
+        {
+            foreach (string stagedFile in Directory.EnumerateFiles(purgingDir, "*", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    string name = Path.GetFileNameWithoutExtension(stagedFile);
+                    string[] parts = name.Split('_');
+                    if (parts.Length >= 3 && long.TryParse(parts[0], out long mediaId))
+                    {
+                        var media = _repo.GetMediaById(mediaId);
+                        if (media is not null)
+                        {
+                            // Bản ghi vẫn còn trong DB -> khôi phục tệp về đúng đường dẫn trong media/
+                            string? targetRel = string.Equals(parts[1], "live", StringComparison.OrdinalIgnoreCase)
+                                ? media.LiveVideoRelativePath
+                                : media.RelativePath;
+                            if (!string.IsNullOrWhiteSpace(targetRel))
+                            {
+                                string targetFull = _paths.ToFullPath(targetRel);
+                                string? parent = Path.GetDirectoryName(targetFull);
+                                if (!string.IsNullOrEmpty(parent))
+                                    Directory.CreateDirectory(parent);
+                                if (!File.Exists(targetFull))
+                                {
+                                    File.Move(stagedFile, targetFull, overwrite: false);
+                                    report.RecoveredOrphanedRecords++;
+                                    report.Notes.Add($"Đã khôi phục tệp xóa dở dang về '{targetRel}'.");
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    var attrs = File.GetAttributes(stagedFile);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(stagedFile, attrs & ~FileAttributes.ReadOnly);
+                    File.Delete(stagedFile);
+                    report.DeletedTempPartFiles++;
+                }
+                catch
+                {
+                    // Bỏ qua nếu đang bị khóa
+                }
+            }
+        }
+
         return report;
     }
 }

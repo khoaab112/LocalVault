@@ -284,16 +284,19 @@ public sealed class PortableDeployerService
             progress?.Report((done, totalSteps, $"Đang chép: app/{rel}"));
         }
 
-        // Thay thế thư mục app/ bằng bản staging của đúng phiên cài này (giữ oldAppBackup tới khi toàn bộ models & launcher chép xong để rollback nếu lỗi — REL-001)
+        // Thay thế thư mục app/ bằng bản staging của đúng phiên cài này (giữ oldAppBackup tới khi toàn bộ models & launcher chép xong để rollback nếu lỗi — REL-001 / LV-009)
         string oldAppBackup = Path.Combine(targetPaths.VaultRoot, $"app_old_tmp_{runSuffix}");
-        bool swappedApp = false;
+        bool movedOldApp = false;
         try
         {
             if (Directory.Exists(targetPaths.AppDirectory))
+            {
                 Directory.Move(targetPaths.AppDirectory, oldAppBackup);
+                movedOldApp = true;
+            }
 
             Directory.Move(stagingAppDir, targetPaths.AppDirectory);
-            swappedApp = true;
+            targetPaths.EnsureNoMediaMarkers();
 
             // 4. Đồng bộ mô hình AI Local & cơ sở dữ liệu địa danh offline (payload/models -> <VaultRoot>/models)
             // Không bao giờ xóa model tùy chỉnh người dùng tự thêm vào.
@@ -333,8 +336,8 @@ public sealed class PortableDeployerService
         }
         catch
         {
-            // Rollback thư mục app/ về bản cũ nếu bước chép models hoặc launcher gặp lỗi giữa chừng!
-            if (swappedApp && Directory.Exists(oldAppBackup))
+            // LV-009: Luôn khôi phục app_old_tmp về app/ nếu đã di chuyển app cũ (kể cả khi bước Move stagingApp -> app/ lỗi)
+            if (movedOldApp && Directory.Exists(oldAppBackup))
             {
                 try
                 {

@@ -21,12 +21,18 @@ public sealed class DuplicateManagerService
     private readonly VaultPaths _paths;
     private readonly VaultRepository _repo;
     private readonly ThumbnailService _thumbnails;
+    private readonly VaultConfig? _config;
 
-    public DuplicateManagerService(VaultPaths paths, VaultRepository repo, ThumbnailService thumbnails)
+    public DuplicateManagerService(
+        VaultPaths paths,
+        VaultRepository repo,
+        ThumbnailService thumbnails,
+        VaultConfig? config = null)
     {
         _paths = paths;
         _repo = repo;
         _thumbnails = thumbnails;
+        _config = config;
     }
 
     public static bool TryParseVaultMediaSourceId(string? sourceDisplay, out long mediaId)
@@ -157,8 +163,9 @@ public sealed class DuplicateManagerService
             int backfilled = 0;
 
             var hashed = new List<(MediaItem Item, ulong Hash)>(total);
+            var hashUpdatesBatch = new List<(long MediaId, string PerceptualHash)>(64);
 
-            // Bước 1: Tính bù dHash từ thumbnail WebP có sẵn (đọc tuần tự, rất nhẹ cho HDD)
+            // Bước 1: Tính bù dHash từ thumbnail WebP có sẵn (đọc tuần tự, gom lô ghi DB rất nhẹ cho HDD)
             for (int i = 0; i < total; i++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -178,8 +185,13 @@ public sealed class DuplicateManagerService
                     if (!string.IsNullOrWhiteSpace(hex) && PerceptualHasher.TryParseHex(hex, out hashVal))
                     {
                         item.PerceptualHash = hex;
-                        _repo.UpdateMediaPerceptualHash(item.Id, hex);
+                        hashUpdatesBatch.Add((item.Id, hex));
                         backfilled++;
+                        if (hashUpdatesBatch.Count >= 64)
+                        {
+                            _repo.UpdateMediaPerceptualHashesBatch(hashUpdatesBatch);
+                            hashUpdatesBatch.Clear();
+                        }
                     }
                     else
                     {
@@ -195,60 +207,139 @@ public sealed class DuplicateManagerService
                 }
             }
 
-            // Bước 2: Đối chiếu từng cặp bằng khoảng cách Hamming 64-bit trong RAM (cực nhanh)
+            if (hashUpdatesBatch.Count > 0)
+            {
+                _repo.UpdateMediaPerceptualHashesBatch(hashUpdatesBatch);
+                hashUpdatesBatch.Clear();
+            }
+
+            // Bước 2: Đối chiếu ảnh tương tự không mất sót (100% exact):
+            // - Khi maxHammingDistance <= 7 (mặc định = 6): dùng Multi-Index Hashing chia 64-bit dHash thành 8 block 8-bit.
+            //   Theo nguyên lý Dirichlet (Pigeonhole), nếu tổng khoảng cách Hamming <= 7 trên 8 block thì BẮT BUỘC có ít nhất
+            //   1 block khớp nhau 100% (khoảng cách = 0)! Giảm từ O(N^2) ~1.25 tỷ phép so sánh (50k ảnh) xuống gần tuyến tính!
+            // - Nạp trước toàn bộ cặp đã từng ghi nhận vào HashSet trong RAM (0 truy vấn SQLite trong vòng lặp!)
+            var existingPairs = _repo.GetExistingSimilarPairSet();
+            var pendingInserts = new List<DuplicateCandidate>(64);
             int newPairs = 0;
             int n = hashed.Count;
 
-            for (int i = 0; i < n; i++)
+            void TryRecordPair(MediaItem itemA, ulong hashA, MediaItem itemB, ulong hashB)
             {
-                ct.ThrowIfCancellationRequested();
-                var (itemA, hashA) = hashed[i];
+                if (string.Equals(itemA.Sha256, itemB.Sha256, StringComparison.OrdinalIgnoreCase))
+                    return;
 
-                for (int j = i + 1; j < n; j++)
+                int dist = PerceptualHasher.ComputeHammingDistance(hashA, hashB);
+                if (dist > maxHammingDistance)
+                    return;
+
+                long minId = Math.Min(itemA.Id, itemB.Id);
+                long maxId = Math.Max(itemA.Id, itemB.Id);
+                if (!existingPairs.Add((minId, maxId)))
+                    return;
+
+                long pixelsA = (long)itemA.Width * itemA.Height;
+                long pixelsB = (long)itemB.Width * itemB.Height;
+                bool keepAFirst = pixelsA > pixelsB || (pixelsA == pixelsB && itemA.FileSize >= itemB.FileSize);
+
+                MediaItem primary = keepAFirst ? itemA : itemB;
+                MediaItem secondary = keepAFirst ? itemB : itemA;
+
+                double simPct = PerceptualHasher.ComputeSimilarityPercent(dist);
+                pendingInserts.Add(new DuplicateCandidate
                 {
-                    var (itemB, hashB) = hashed[j];
+                    ExistingMediaId = primary.Id,
+                    IncomingOriginalName = secondary.OriginalFileName,
+                    IncomingSourceDisplay = BuildVaultMediaSourceTag(secondary.Id),
+                    IncomingSha256 = secondary.Sha256,
+                    IncomingFileSize = secondary.FileSize,
+                    IncomingWidth = secondary.Width,
+                    IncomingHeight = secondary.Height,
+                    IncomingDateTakenUtc = secondary.DateTakenUtc,
+                    StagingRelativePath = secondary.RelativePath,
+                    MatchType = DuplicateMatchType.SimilarPerceptual,
+                    SimilarityPercent = simPct
+                });
+                newPairs++;
 
-                    // Bỏ qua cặp có cùng SHA-256 (đã thuộc diện trùng tuyệt đối)
-                    if (string.Equals(itemA.Sha256, itemB.Sha256, StringComparison.OrdinalIgnoreCase))
-                        continue;
+                if (pendingInserts.Count >= 64)
+                {
+                    _repo.InsertDuplicateCandidatesBatch(pendingInserts);
+                    pendingInserts.Clear();
+                }
+            }
 
-                    int dist = PerceptualHasher.ComputeHammingDistance(hashA, hashB);
-                    if (dist > maxHammingDistance)
-                        continue;
+            if (maxHammingDistance <= 7 && n >= 64)
+            {
+                var buckets = new List<int>[8][];
+                for (int b = 0; b < 8; b++)
+                {
+                    buckets[b] = new List<int>[256];
+                }
 
-                    // Chọn bản chất lượng tốt hơn (độ phân giải lớn hơn hoặc dung lượng lớn hơn) làm bản 1 (Existing)
-                    long pixelsA = (long)itemA.Width * itemA.Height;
-                    long pixelsB = (long)itemB.Width * itemB.Height;
-                    bool keepAFirst = pixelsA > pixelsB || (pixelsA == pixelsB && itemA.FileSize >= itemB.FileSize);
+                var seenStamp = new int[n];
+                int currentStamp = 0;
 
-                    MediaItem primary = keepAFirst ? itemA : itemB;
-                    MediaItem secondary = keepAFirst ? itemB : itemA;
+                for (int i = 0; i < n; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var (itemA, hashA) = hashed[i];
+                    currentStamp++;
 
-                    if (_repo.HasExistingSimilarPairRecord(primary.Id, secondary.Id))
-                        continue;
-
-                    double simPct = PerceptualHasher.ComputeSimilarityPercent(dist);
-                    _repo.InsertDuplicateCandidate(new DuplicateCandidate
+                    for (int b = 0; b < 8; b++)
                     {
-                        ExistingMediaId = primary.Id,
-                        IncomingOriginalName = secondary.OriginalFileName,
-                        IncomingSourceDisplay = BuildVaultMediaSourceTag(secondary.Id),
-                        IncomingSha256 = secondary.Sha256,
-                        IncomingFileSize = secondary.FileSize,
-                        IncomingWidth = secondary.Width,
-                        IncomingHeight = secondary.Height,
-                        IncomingDateTakenUtc = secondary.DateTakenUtc,
-                        StagingRelativePath = secondary.RelativePath,
-                        MatchType = DuplicateMatchType.SimilarPerceptual,
-                        SimilarityPercent = simPct
-                    });
-                    newPairs++;
-                }
+                        int byteKey = (int)((hashA >> (b * 8)) & 0xFFUL);
+                        var list = buckets[b][byteKey];
+                        if (list is not null)
+                        {
+                            for (int k = 0; k < list.Count; k++)
+                            {
+                                int j = list[k];
+                                if (seenStamp[j] == currentStamp)
+                                    continue;
+                                seenStamp[j] = currentStamp;
 
-                if (progress is not null && (i % 50 == 0 || i == n - 1))
-                {
-                    progress.Report(new SimilarScanProgress(i + 1, n, newPairs, "Đang so sánh ảnh tương tự..."));
+                                var (itemB, hashB) = hashed[j];
+                                TryRecordPair(itemB, hashB, itemA, hashA);
+                            }
+                        }
+                    }
+
+                    for (int b = 0; b < 8; b++)
+                    {
+                        int byteKey = (int)((hashA >> (b * 8)) & 0xFFUL);
+                        (buckets[b][byteKey] ??= new List<int>()).Add(i);
+                    }
+
+                    if (progress is not null && (i % 50 == 0 || i == n - 1))
+                    {
+                        progress.Report(new SimilarScanProgress(i + 1, n, newPairs, "Đang so sánh ảnh tương tự..."));
+                    }
                 }
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var (itemA, hashA) = hashed[i];
+
+                    for (int j = i + 1; j < n; j++)
+                    {
+                        var (itemB, hashB) = hashed[j];
+                        TryRecordPair(itemA, hashA, itemB, hashB);
+                    }
+
+                    if (progress is not null && (i % 50 == 0 || i == n - 1))
+                    {
+                        progress.Report(new SimilarScanProgress(i + 1, n, newPairs, "Đang so sánh ảnh tương tự..."));
+                    }
+                }
+            }
+
+            if (pendingInserts.Count > 0)
+            {
+                _repo.InsertDuplicateCandidatesBatch(pendingInserts);
+                pendingInserts.Clear();
             }
 
             return new SimilarScanResult(backfilled, newPairs, total);
@@ -261,9 +352,19 @@ public sealed class DuplicateManagerService
         bool carryOverUserMetadata,
         CancellationToken ct)
     {
+        // LV-014: Nếu bản trùng 100% khớp qua live_video_sha256 của Apple Live Photo thì copy từ tệp video đi kèm
+        // thay vì copy byte ảnh HEIC/JPG sang tệp .mov!
+        bool matchedCompanionVideo = string.IsNullOrWhiteSpace(candidate.StagingRelativePath)
+            && !string.IsNullOrWhiteSpace(existing.LiveVideoRelativePath)
+            && !string.IsNullOrWhiteSpace(existing.LiveVideoSha256)
+            && string.Equals(candidate.IncomingSha256, existing.LiveVideoSha256, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(candidate.IncomingSha256, existing.Sha256, StringComparison.OrdinalIgnoreCase);
+
         string sourceFull = !string.IsNullOrWhiteSpace(candidate.StagingRelativePath)
             ? _paths.ToFullPath(candidate.StagingRelativePath)
-            : _paths.ToFullPath(existing.RelativePath);
+            : (matchedCompanionVideo
+                ? _paths.ToFullPath(existing.LiveVideoRelativePath!)
+                : _paths.ToFullPath(existing.RelativePath));
 
         if (!File.Exists(sourceFull))
             throw new FileNotFoundException($"Không tìm thấy tệp nguồn để giữ lại: {sourceFull}");
@@ -272,7 +373,7 @@ public sealed class DuplicateManagerService
         string quarterFolder = VaultPaths.GetQuarterRelativeFolder(dateTaken);
         string ext = Path.GetExtension(candidate.IncomingOriginalName);
         if (string.IsNullOrWhiteSpace(ext))
-            ext = existing.Extension;
+            ext = matchedCompanionVideo ? Path.GetExtension(sourceFull) : existing.Extension;
 
         string baseName = VaultImportService.BuildVaultFileName(dateTaken, candidate.IncomingSha256, ext.ToLowerInvariant());
         string targetFull = EnsureUniqueCopyPath(_paths.ToFullPath($"{quarterFolder}/{baseName}"));
@@ -281,75 +382,141 @@ public sealed class DuplicateManagerService
             Directory.CreateDirectory(targetDir);
 
         File.Copy(sourceFull, targetFull, overwrite: false);
+        ClearReadOnlySafe(targetFull);
         string targetRel = _paths.ToRelativePosixPath(targetFull);
 
-        // DATA-009: Nếu bản cũ là Apple Live Photo có video đi kèm, sao chép riêng companion .mov cho bản mới
-        // để khi bản cũ vào Trash hoặc bị xóa vĩnh viễn thì bản mới vẫn giữ trọn vẹn Live Photo!
+        string? copiedLiveFull = null;
         string? copiedLiveRel = null;
         string? copiedLiveSha = null;
         long? copiedLiveSize = null;
-        if (!string.IsNullOrWhiteSpace(existing.LiveVideoRelativePath))
+        long? insertedNewId = null;
+
+        try
         {
-            string oldLiveFull = _paths.ToFullPath(existing.LiveVideoRelativePath);
-            if (File.Exists(oldLiveFull))
+            // DATA-009: Nếu bản cũ là Apple Live Photo có video đi kèm (và không phải đang giữ riêng tệp video đi kèm),
+            // sao chép riêng companion .mov cho bản mới để khi bản cũ vào Trash vẫn giữ trọn Live Photo!
+            if (!matchedCompanionVideo && !string.IsNullOrWhiteSpace(existing.LiveVideoRelativePath))
             {
-                string liveExt = Path.GetExtension(oldLiveFull);
-                if (string.IsNullOrWhiteSpace(liveExt))
-                    liveExt = ".mov";
-                string newLiveStem = Path.GetFileNameWithoutExtension(targetFull);
-                string newLiveFull = EnsureUniqueCopyPath(Path.Combine(targetDir ?? _paths.MediaDirectory, $"{newLiveStem}_live{liveExt}"));
-                File.Copy(oldLiveFull, newLiveFull, overwrite: false);
-                copiedLiveRel = _paths.ToRelativePosixPath(newLiveFull);
-                copiedLiveSha = existing.LiveVideoSha256;
-                copiedLiveSize = existing.LiveVideoFileSize ?? new FileInfo(newLiveFull).Length;
+                string oldLiveFull = _paths.ToFullPath(existing.LiveVideoRelativePath);
+                if (File.Exists(oldLiveFull))
+                {
+                    string liveExt = Path.GetExtension(oldLiveFull);
+                    if (string.IsNullOrWhiteSpace(liveExt))
+                        liveExt = ".mov";
+                    string newLiveStem = Path.GetFileNameWithoutExtension(targetFull);
+                    string newLiveFull = EnsureUniqueCopyPath(Path.Combine(targetDir ?? _paths.MediaDirectory, $"{newLiveStem}_live{liveExt}"));
+                    File.Copy(oldLiveFull, newLiveFull, overwrite: false);
+                    ClearReadOnlySafe(newLiveFull);
+                    copiedLiveFull = newLiveFull;
+                    copiedLiveRel = _paths.ToRelativePosixPath(newLiveFull);
+                    copiedLiveSha = existing.LiveVideoSha256;
+                    copiedLiveSize = existing.LiveVideoFileSize ?? new FileInfo(newLiveFull).Length;
+                }
+            }
+
+            var targetMediaKind = matchedCompanionVideo
+                ? MediaKind.Video
+                : ((existing.MediaType == MediaKind.LivePhoto && copiedLiveRel is null) ? MediaKind.Image : existing.MediaType);
+
+            string? thumbRel = await _thumbnails.GenerateThumbnailAsync(targetFull, candidate.IncomingSha256, targetMediaKind, ct)
+                .ConfigureAwait(false);
+            string? pHash = targetMediaKind != MediaKind.Video && !string.IsNullOrWhiteSpace(thumbRel)
+                ? PerceptualHasher.ComputeDHashHex(_paths.ToFullPath(thumbRel))
+                : null;
+
+            var copyItem = new MediaItem
+            {
+                Sha256 = candidate.IncomingSha256,
+                PerceptualHash = pHash,
+                RelativePath = targetRel,
+                LiveVideoRelativePath = copiedLiveRel,
+                LiveVideoSha256 = copiedLiveSha,
+                LiveVideoFileSize = copiedLiveSize,
+                ThumbnailRelativePath = thumbRel ?? (matchedCompanionVideo ? null : existing.ThumbnailRelativePath),
+                OriginalFileName = candidate.IncomingOriginalName,
+                MediaType = targetMediaKind,
+                Extension = ext.ToLowerInvariant(),
+                FileSize = candidate.IncomingFileSize,
+                Width = candidate.IncomingWidth > 0 ? candidate.IncomingWidth : existing.Width,
+                Height = candidate.IncomingHeight > 0 ? candidate.IncomingHeight : existing.Height,
+                DurationMs = existing.DurationMs,
+                Orientation = existing.Orientation,
+                DateTakenUtc = dateTaken,
+                DateTakenSource = candidate.IncomingDateTakenUtc.HasValue ? "duplicate_incoming" : existing.DateTakenSource,
+                ImportedAtUtc = DateTime.UtcNow,
+                Description = carryOverUserMetadata ? existing.Description : null,
+                IsFavorite = carryOverUserMetadata && existing.IsFavorite,
+                IsArchived = carryOverUserMetadata && existing.IsArchived,
+                IsLocked = existing.IsLocked,
+                RawTakeoutJson = candidate.IncomingRawTakeoutJson ?? existing.RawTakeoutJson
+            };
+
+            long newId = _repo.InsertMedia(copyItem);
+            insertedNewId = newId;
+            if (carryOverUserMetadata)
+            {
+                // TB-06: Khi Thay thế bản cũ -> kế thừa toàn bộ liên kết Album của ảnh cũ sang bản mới
+                foreach (long existingAlbumId in _repo.GetAlbumIdsForMedia(existing.Id))
+                    _repo.AddMediaToAlbum(existingAlbumId, newId);
+            }
+            if (!string.IsNullOrWhiteSpace(candidate.IncomingAlbumName))
+            {
+                long albumId = _repo.GetOrCreateAlbum(candidate.IncomingAlbumName);
+                _repo.AddMediaToAlbum(albumId, newId);
+            }
+
+            ApplyReadOnlyIfEnabled(targetFull);
+            if (copiedLiveFull is not null)
+                ApplyReadOnlyIfEnabled(copiedLiveFull);
+        }
+        catch
+        {
+            if (insertedNewId.HasValue)
+            {
+                try { _repo.DeleteMediaRecordPermanently(insertedNewId.Value); } catch { }
+            }
+            TryDeleteFileSafe(targetFull);
+            if (copiedLiveFull is not null)
+                TryDeleteFileSafe(copiedLiveFull);
+            throw;
+        }
+    }
+
+    private void ApplyReadOnlyIfEnabled(string fullPath)
+    {
+        if (_config?.ProtectOriginalMediaReadOnly != true)
+            return;
+        try
+        {
+            var attrs = File.GetAttributes(fullPath);
+            if ((attrs & FileAttributes.ReadOnly) == 0)
+                File.SetAttributes(fullPath, attrs | FileAttributes.ReadOnly);
+        }
+        catch { }
+    }
+
+    private static void ClearReadOnlySafe(string fullPath)
+    {
+        try
+        {
+            var attrs = File.GetAttributes(fullPath);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(fullPath, attrs & ~FileAttributes.ReadOnly);
+        }
+        catch { }
+    }
+
+    private static void TryDeleteFileSafe(string fullPath)
+    {
+        try
+        {
+            if (File.Exists(fullPath))
+            {
+                ClearReadOnlySafe(fullPath);
+                File.Delete(fullPath);
             }
         }
-
-        string? thumbRel = await _thumbnails.GenerateThumbnailAsync(targetFull, candidate.IncomingSha256, existing.MediaType, ct)
-            .ConfigureAwait(false);
-        string? pHash = existing.MediaType != MediaKind.Video && !string.IsNullOrWhiteSpace(thumbRel)
-            ? PerceptualHasher.ComputeDHashHex(_paths.ToFullPath(thumbRel))
-            : null;
-
-        var copyItem = new MediaItem
-        {
-            Sha256 = candidate.IncomingSha256,
-            PerceptualHash = pHash,
-            RelativePath = targetRel,
-            LiveVideoRelativePath = copiedLiveRel,
-            LiveVideoSha256 = copiedLiveSha,
-            LiveVideoFileSize = copiedLiveSize,
-            ThumbnailRelativePath = thumbRel ?? existing.ThumbnailRelativePath,
-            OriginalFileName = candidate.IncomingOriginalName,
-            MediaType = (existing.MediaType == MediaKind.LivePhoto && copiedLiveRel is null) ? MediaKind.Image : existing.MediaType,
-            Extension = ext.ToLowerInvariant(),
-            FileSize = candidate.IncomingFileSize,
-            Width = candidate.IncomingWidth > 0 ? candidate.IncomingWidth : existing.Width,
-            Height = candidate.IncomingHeight > 0 ? candidate.IncomingHeight : existing.Height,
-            DurationMs = existing.DurationMs,
-            Orientation = existing.Orientation,
-            DateTakenUtc = dateTaken,
-            DateTakenSource = candidate.IncomingDateTakenUtc.HasValue ? "duplicate_incoming" : existing.DateTakenSource,
-            ImportedAtUtc = DateTime.UtcNow,
-            Description = carryOverUserMetadata ? existing.Description : null,
-            IsFavorite = carryOverUserMetadata && existing.IsFavorite,
-            IsArchived = carryOverUserMetadata && existing.IsArchived,
-            IsLocked = existing.IsLocked,
-            RawTakeoutJson = candidate.IncomingRawTakeoutJson ?? existing.RawTakeoutJson
-        };
-
-        long newId = _repo.InsertMedia(copyItem);
-        if (carryOverUserMetadata)
-        {
-            // TB-06: Khi Thay thế bản cũ -> kế thừa toàn bộ liên kết Album của ảnh cũ sang bản mới
-            foreach (long existingAlbumId in _repo.GetAlbumIdsForMedia(existing.Id))
-                _repo.AddMediaToAlbum(existingAlbumId, newId);
-        }
-        if (!string.IsNullOrWhiteSpace(candidate.IncomingAlbumName))
-        {
-            long albumId = _repo.GetOrCreateAlbum(candidate.IncomingAlbumName);
-            _repo.AddMediaToAlbum(albumId, newId);
-        }
+        catch { }
     }
 
     private void DeleteStagingIfAny(string? stagingRel)
@@ -362,10 +529,7 @@ public sealed class DuplicateManagerService
             return;
 
         string full = _paths.ToFullPath(stagingRel);
-        if (File.Exists(full))
-        {
-            try { File.Delete(full); } catch { }
-        }
+        TryDeleteFileSafe(full);
     }
 
     private static string EnsureUniqueCopyPath(string fullPath)

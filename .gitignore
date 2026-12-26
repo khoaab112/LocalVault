@@ -26,3 +26,7 @@ _poc_sample_data/
 *.db-wal
 *.db-shm
 *.lock
+
+/android/.gradle/
+/android/build/
+/android/local.properties

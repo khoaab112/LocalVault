@@ -325,10 +325,24 @@ public sealed class MediaInspector
             using var proc = Process.Start(psi);
             if (proc is null) return;
 
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-            await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(ct)).ConfigureAwait(false);
-            string json = stdoutTask.Result;
+            // LV-026: Bound ffprobe execution time and kill the process tree on timeout/cancellation to prevent orphaned processes.
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+
+            string json;
+            try
+            {
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+                var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+                await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(timeoutCts.Token)).ConfigureAwait(false);
+                json = stdoutTask.Result;
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                if (ct.IsCancellationRequested) throw;
+                return;
+            }
 
             if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(json))
                 return;

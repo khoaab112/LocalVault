@@ -14,6 +14,7 @@ namespace LocalVault.App;
 
 public partial class App : Application
 {
+    internal static bool UsbDemo { get; private set; }
     public VaultSession? Session { get; private set; }
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -43,7 +44,12 @@ public partial class App : Application
             args.Handled = true;
         };
 
-        string vaultRoot = VaultPaths.ResolveVaultRoot(e.Args, AppContext.BaseDirectory);
+        UsbDemo = e.Args.Contains("--usb-demo", StringComparer.OrdinalIgnoreCase);
+        // Demo never opens the regular vault unless an explicit demo --vault-root is specified.
+        var demoId = e.Args.Length == 2 && Guid.TryParseExact(e.Args[1], "N", out var id) ? id : Guid.NewGuid();
+        string vaultRoot = UsbDemo && !e.Args.Contains("--vault-root", StringComparer.OrdinalIgnoreCase)
+            ? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "verified-" + demoId.ToString("N")))
+            : VaultPaths.ResolveVaultRoot(e.Args, AppContext.BaseDirectory);
 
         // Hiện ngay Splash Screen (<150ms) để người dùng biết app đang khởi động trên ổ HDD lớn
         var splash = CreateSplashWindow(vaultRoot);
@@ -63,6 +69,11 @@ public partial class App : Application
             ApplicationThemeManager.Apply(theme);
 
             var mainWindow = new MainWindow(Session);
+            if (UsbDemo)
+            {
+                Session.Config.PhoneSyncTray = false;
+                mainWindow.Title = "LocalVault · Kho demo USB";
+            }
             MainWindow = mainWindow;
             ShutdownMode = ShutdownMode.OnMainWindowClose;
             mainWindow.Show();

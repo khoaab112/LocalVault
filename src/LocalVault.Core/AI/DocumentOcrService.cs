@@ -336,7 +336,12 @@ public sealed partial class DocumentOcrService : IDisposable
                             try
                             {
                                 string fullPath = _paths.ToFullPath(item.RelativePath);
-                                if (File.Exists(fullPath) && item.MediaType != MediaKind.Video)
+                                if (item.MediaType == MediaKind.Video)
+                                {
+                                    lock (dbWriteLock)
+                                        _repo.SaveMediaOcrResult(item.Id, string.Empty, string.Empty, isDocument: false);
+                                }
+                                else if (File.Exists(fullPath))
                                 {
                                     var (cleaned, normalized, conf) = ExtractTextFromImage(engine, fullPath);
                                     bool isDoc = ClassifyAsDocument(cleaned, normalized, conf, item.OriginalFileName);
@@ -345,19 +350,19 @@ public sealed partial class DocumentOcrService : IDisposable
                                     if (isDoc)
                                         Interlocked.Increment(ref docsFound);
                                 }
-                                else
-                                {
-                                    lock (dbWriteLock)
-                                        _repo.SaveMediaOcrResult(item.Id, string.Empty, string.Empty, isDocument: false);
-                                }
+                                // Nếu tệp ảnh tạm thời chưa truy cập được (ví dụ ổ di động bận), không đánh dấu scanned để tự quét bù sau.
                             }
                             catch (OperationCanceledException)
                             {
                                 throw;
                             }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                            {
+                                // Lỗi đọc file tạm thời / khóa tệp -> giữ ai_doc_scanned = 0 để lần sau tự quét lại
+                            }
                             catch
                             {
-                                // Đánh dấu đã quét để không kẹt lặp vô hạn ở 1 ảnh lỗi định dạng
+                                // Đánh dấu đã quét cho ảnh hỏng cấu trúc giải mã để không kẹt lặp vô hạn
                                 try
                                 {
                                     lock (dbWriteLock)

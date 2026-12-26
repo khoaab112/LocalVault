@@ -2,9 +2,13 @@
 
   <ItemGroup>
     <ProjectReference Include="..\LocalVault.Core\LocalVault.Core.csproj" />
+    <ProjectReference Include="..\LocalVault.Wpd\LocalVault.Wpd.csproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
+    <PackageReference Include="QRCoder" Version="1.7.0" />
     <PackageReference Include="LibVLCSharp.WPF" Version="3.10.2" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
     <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.24" />

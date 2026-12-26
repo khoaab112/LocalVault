@@ -63,7 +63,7 @@ public sealed class VaultSession : IDisposable
         Config = VaultConfig.Load(Paths.ConfigPath);
 
         ConnectionFactory = new SqliteConnectionFactory(Paths.DatabasePath);
-        SchemaMigrator.EnsureSchema(ConnectionFactory);
+        SchemaMigrator.EnsureSchema(ConnectionFactory, Paths.BackupsDirectory);
 
         Repository = new VaultRepository(ConnectionFactory);
         FfmpegLocator = new FfmpegLocator(Paths);
@@ -74,12 +74,12 @@ public sealed class VaultSession : IDisposable
         DriveScanner = new DriveScannerService(Paths, Config, Repository);
         ImportQueue = new ImportQueueService(ImportService, ConnectionFactory, Paths.QueueStatePath);
         TakeoutInboxWatcher = new TakeoutInboxWatcherService(Paths, Config, ImportQueue, Repository);
-        DuplicateManager = new DuplicateManagerService(Paths, Repository, Thumbnails);
+        DuplicateManager = new DuplicateManagerService(Paths, Repository, Thumbnails, Config);
         IntegrityService = new VaultIntegrityService(Paths, Repository);
         BackupService = new VaultBackupService(Paths, Repository);
-        RestoreService = new VaultRestoreService(Paths, ConnectionFactory, Repository);
+        RestoreService = new VaultRestoreService(Paths, ConnectionFactory, Repository, Config);
         UpdateService = new AppUpdateService(Paths, Config);
-        TrashCleanup = new TrashCleanupService(Paths, Repository);
+        TrashCleanup = new TrashCleanupService(Paths, Repository, Config);
         AiScanner = new LocalAiScanService(Paths, Repository, () => IsUiBusyWithDisk);
         DocumentScanner = new DocumentOcrService(Paths, Repository, () => IsUiBusyWithDisk);
         SemanticSearch = new SiglipSemanticSearchService(Paths, Repository, () => IsUiBusyWithDisk);
@@ -104,6 +104,13 @@ public sealed class VaultSession : IDisposable
             {
                 string markerPath = Path.Combine(Paths.DataDirectory, ".geo_places_v2");
                 Geocoder.EnsureUpToDate(Repository, markerPath);
+            }
+            catch { }
+
+            if (_disposed) return;
+            try
+            {
+                CleanupOrphanTempFiles(aggressive: false);
             }
             catch { }
         });
@@ -274,6 +281,83 @@ public sealed class VaultSession : IDisposable
         long after = GetDatabaseTotalBytes();
         var cleanup = VaultRepository.TrimUpgradeBackups(Paths.BackupsDirectory);
         return (before, after, cleanup.Deleted, cleanup.Failed, cleanup.Bytes);
+    }
+
+    /// <summary>
+    /// Dọn các tệp tạm / staging mồ côi không còn sử dụng (staging/phone/*.part, usb-read, *.damaged, staging/temp, pre_upgrade_*.tmp).
+    /// Tuyệt đối giữ nguyên .nomedia và không xóa tệp vừa được ghi trong vòng 2 phút để tránh đụng phiên đang chạy.
+    /// </summary>
+    public (int DeletedFiles, int FailedFiles, long FreedBytes) CleanupOrphanTempFiles(bool aggressive)
+    {
+        int deleted = 0, failed = 0;
+        long freed = 0;
+        DateTime now = DateTime.UtcNow;
+
+        void TryDeleteFile(string filePath, TimeSpan minAge)
+        {
+            try
+            {
+                var fi = new FileInfo(filePath);
+                if (!fi.Exists) return;
+                if (fi.Name.Equals(".nomedia", StringComparison.OrdinalIgnoreCase)) return;
+                if (now - fi.LastWriteTimeUtc < minAge) return;
+                long len = fi.Length;
+                if (fi.IsReadOnly) fi.IsReadOnly = false;
+                fi.Delete();
+                deleted++;
+                freed += len;
+            }
+            catch
+            {
+                failed++;
+            }
+        }
+
+        string phoneStaging = Path.Combine(Paths.StagingDirectory, "phone");
+        if (Directory.Exists(phoneStaging))
+        {
+            TimeSpan partAge = aggressive ? TimeSpan.FromMinutes(2) : TimeSpan.FromDays(7);
+            foreach (string f in Directory.EnumerateFiles(phoneStaging, "*.part", SearchOption.TopDirectoryOnly))
+                TryDeleteFile(f, partAge);
+
+            TimeSpan damagedAge = aggressive ? TimeSpan.Zero : TimeSpan.FromDays(30);
+            foreach (string f in Directory.EnumerateFiles(phoneStaging, "*.damaged", SearchOption.TopDirectoryOnly))
+                TryDeleteFile(f, damagedAge);
+
+            string usbReadDir = Path.Combine(phoneStaging, "usb-read");
+            if (Directory.Exists(usbReadDir))
+            {
+                TimeSpan usbAge = aggressive ? TimeSpan.FromMinutes(2) : TimeSpan.FromHours(1);
+                foreach (string f in Directory.EnumerateFiles(usbReadDir, "*", SearchOption.TopDirectoryOnly))
+                    TryDeleteFile(f, usbAge);
+            }
+        }
+
+        if (Directory.Exists(Paths.StagingTempDirectory))
+        {
+            TimeSpan tempAge = aggressive ? TimeSpan.FromMinutes(2) : TimeSpan.FromHours(24);
+            foreach (string f in Directory.EnumerateFiles(Paths.StagingTempDirectory, "*", SearchOption.AllDirectories))
+                TryDeleteFile(f, tempAge);
+            foreach (string dir in Directory.EnumerateDirectories(Paths.StagingTempDirectory, "*", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    if (!Directory.EnumerateFileSystemEntries(dir).Any()
+                        && now - Directory.GetLastWriteTimeUtc(dir) >= tempAge)
+                        Directory.Delete(dir, recursive: false);
+                }
+                catch { }
+            }
+        }
+
+        if (Directory.Exists(Paths.BackupsDirectory))
+        {
+            TimeSpan tmpBackupAge = aggressive ? TimeSpan.Zero : TimeSpan.FromHours(1);
+            foreach (string f in Directory.EnumerateFiles(Paths.BackupsDirectory, "pre_upgrade_*.tmp", SearchOption.TopDirectoryOnly))
+                TryDeleteFile(f, tmpBackupAge);
+        }
+
+        return (deleted, failed, freed);
     }
 
     private long GetDatabaseTotalBytes()
