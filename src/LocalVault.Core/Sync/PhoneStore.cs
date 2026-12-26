@@ -602,11 +602,17 @@ public sealed partial class PhoneStore
     public string[] Compare(Phone p, Source[] files, bool verify)
     {
         using var db = vault.ConnectionFactory.OpenConnection();
+        // LV-010: Split 3-way OR LEFT JOIN into 3 indexed LEFT JOINs (sha256, live_video_sha256, embedded id)
         using var cmd = Command(db, """
-            SELECT s.hash,s.stamp,CASE WHEN m.sha256=s.hash OR e.image IS NOT NULL THEN m.relative_path ELSE m.live_video_relative_path END,
-              m.trashed_at_utc,d.hash,e.image FROM phone_sources s
+            SELECT s.hash, s.stamp,
+              COALESCE(m1.relative_path, m3.relative_path, m2.live_video_relative_path),
+              COALESCE(m1.trashed_at_utc, m3.trashed_at_utc, m2.trashed_at_utc),
+              d.hash, e.image
+            FROM phone_sources s
             LEFT JOIN phone_embedded e ON e.hash=s.hash
-            LEFT JOIN media_items m ON m.sha256=s.hash OR m.live_video_sha256=s.hash OR m.id=e.image
+            LEFT JOIN media_items m1 ON m1.sha256=s.hash
+            LEFT JOIN media_items m2 ON m1.id IS NULL AND m2.live_video_sha256=s.hash
+            LEFT JOIN media_items m3 ON m1.id IS NULL AND m2.id IS NULL AND m3.id=e.image
             LEFT JOIN phone_deleted d ON d.hash=s.hash
             WHERE s.device=$0 AND s.album=$1 AND s.source=$2 AND s.size=$3 AND s.modified=$4 AND s.name=$5
             """, p.Id, "", "", 0L, 0L, "");
@@ -637,7 +643,7 @@ public sealed partial class PhoneStore
 
     public void TrackInventory(Phone p, Source[] files, string[] states)
     {
-        var rows = files.Select((f,i) => new { f.Album, f.Id, pending = states[i] == "saved" ? 0 : 1 });
+        var rows = files.Select((f,i) => new { f.Album, f.Id, pending = (states[i] == "saved" || states[i] == "deleted") ? 0 : 1 });
         Write("""
             INSERT OR REPLACE INTO phone_inventory(device,album,source,pending)
             SELECT $0,json_extract(value,'$.Album'),json_extract(value,'$.Id'),json_extract(value,'$.pending')
@@ -653,8 +659,7 @@ public sealed partial class PhoneStore
             SELECT album,count(*),sum(pending) FROM phone_inventory WHERE device=$0 GROUP BY album
             """,p.Id).ToDictionary(r=>r[0]);
         var known = Query($"""
-            SELECT album,count(*) FROM {UniqueSources} s WHERE device=$0
-            AND NOT EXISTS(SELECT 1 FROM phone_deleted d WHERE d.hash=s.hash) GROUP BY album
+            SELECT album,count(*) FROM {UniqueSources} s WHERE device=$0 GROUP BY album
             """,p.Id).ToDictionary(r=>r[0],r=>int.Parse(r[1]));
         return p.Albums.ToDictionary(a=>a.Id,a=>
             counts.TryGetValue(a.Id,out var row) && int.Parse(row[1])==a.Count
@@ -672,11 +677,17 @@ public sealed partial class PhoneStore
         Interlocked.Increment(ref folderVersion);
     }
 
-    public async Task<Plan> Begin(Phone p, Source f, CancellationToken ct = default)
+    void MarkInventoryDone(Phone p, Source f)
+    {
+        Write("UPDATE phone_inventory SET pending=0 WHERE device=$0 AND album=$1 AND source=$2", p.Id, f.Album, f.Id);
+        Interlocked.Increment(ref folderVersion);
+    }
+
+    public async Task<Plan> Begin(Phone p, Source f, CancellationToken ct = default, bool skipDiskSpaceCheck = false)
     {
         Check(p, f);
         if (f.Hash == null) throw new InvalidDataException();
-        if (Query("SELECT 1 FROM phone_deleted WHERE hash=$0", f.Hash).Count > 0) return new("deleted");
+        if (Query("SELECT 1 FROM phone_deleted WHERE hash=$0", f.Hash).Count > 0) { MarkInventoryDone(p, f); return new("deleted"); }
         var embedded = Query("SELECT relative_path,sha256 FROM phone_embedded e JOIN media_items m ON m.id=e.image WHERE e.hash=$0 AND trashed_at_utc IS NULL", f.Hash).FirstOrDefault();
         if (embedded != null)
         {
@@ -692,7 +703,7 @@ public sealed partial class PhoneStore
         var old = Existing(f.Hash);
         if (old != null)
         {
-            if (old[1] != "") return new("deleted");
+            if (old[1] != "") { MarkInventoryDone(p, f); return new("deleted"); }
             var path = vault.Paths.ToFullPath(old[0]);
             if (File.Exists(path) && new FileInfo(path).Length == f.Size && await Sha256Hasher.ComputeFileHashAsync(path, ct) == f.Hash)
             {
@@ -703,7 +714,7 @@ public sealed partial class PhoneStore
         var part = new FileInfo(Part(p, f));
         long offset = part.Exists ? part.Length : 0;
         if (offset > f.Size) throw new InvalidDataException();
-        if (!vault.ImportService.CheckAvailableDiskSpace(f.Size - offset).HasEnoughSpace) throw new IOException("Không đủ dung lượng");
+        if (!skipDiskSpaceCheck && !vault.ImportService.CheckAvailableDiskSpace(f.Size - offset).HasEnoughSpace) throw new IOException("Không đủ dung lượng");
         if (offset == f.Size) return await Commit(p, f, ct);
         return new("send", offset);
     }
@@ -742,26 +753,16 @@ public sealed partial class PhoneStore
                 output.Flush(true);
             }
             var verified = metadata with { Hash = Convert.ToHexStringLower(hash.GetHashAndReset()) };
-            var plan = await Begin(p, verified, ct);
+            var plan = await Begin(p, verified, ct, skipDiskSpaceCheck: true);
             if (plan.State != "send") return plan;
-            await using var input = new FileStream(spool, FileMode.Open, FileAccess.Read, FileShare.Read, 256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            input.Position = plan.Offset;
-            var block = new byte[1024 * 1024];
-            long offset = plan.Offset;
-            while (offset < verified.Size)
-            {
-                ct.ThrowIfCancellationRequested();
-                int wanted = (int)Math.Min(block.Length, verified.Size - offset);
-                int read = await input.ReadAsync(block.AsMemory(0, wanted), ct);
-                if (read == 0) throw new EndOfStreamException("USB spool ended unexpectedly.");
-                plan = await Append(p, verified, offset, block.AsMemory(0, read), ct);
-                offset += read;
-            }
-            return plan;
+            // LV-018: spool is already completely written, SHA-256 verified and fsynced on the same volume as staging/phone.
+            // Move atomically instead of re-copying in 1 MB chunks with per-chunk Flush(true).
+            File.Move(spool, Part(p, verified), overwrite: true);
+            return await Commit(p, verified, ct);
         }
         finally
         {
-            try { File.Delete(spool); } catch (IOException) { }
+            try { if (File.Exists(spool)) File.Delete(spool); } catch (IOException) { }
         }
     }
 
@@ -774,19 +775,51 @@ public sealed partial class PhoneStore
         FROM media_items WHERE sha256=$0 OR live_video_sha256=$0 ORDER BY trashed_at_utc IS NULL DESC LIMIT 1
         """, hash).FirstOrDefault();
 
+    long lastSpaceCheckTick;
+    long lastFreeSpaceBytes;
+    bool HasEnoughDiskSpaceCached(long needed)
+    {
+        long now = Environment.TickCount64;
+        if (now - Volatile.Read(ref lastSpaceCheckTick) < 2000 && Volatile.Read(ref lastFreeSpaceBytes) >= needed + 50L * 1024 * 1024)
+            return true;
+        var res = vault.ImportService.CheckAvailableDiskSpace(needed);
+        if (res.HasEnoughSpace)
+        {
+            Volatile.Write(ref lastFreeSpaceBytes, res.FreeBytes);
+            Volatile.Write(ref lastSpaceCheckTick, now);
+        }
+        return res.HasEnoughSpace;
+    }
+
     public async Task<Plan> Append(Phone p, Source f, long offset, ReadOnlyMemory<byte> data, CancellationToken ct = default)
     {
         Check(p, f);
-        if (f.Hash == null || data.Length is 0 or > 4194304 || offset < 0 || offset > f.Size - data.Length) throw new InvalidDataException();
-        if (!vault.ImportService.CheckAvailableDiskSpace(f.Size - offset).HasEnoughSpace) throw new IOException("Không đủ dung lượng");
-        using (var file = new FileStream(Part(p, f), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None))
+        if (f.Hash == null || data.Length is 0 or > 8388608 || offset < 0 || offset > f.Size - data.Length) throw new InvalidDataException();
+        if (!HasEnoughDiskSpaceCached(f.Size - offset)) throw new IOException("Không đủ dung lượng");
+        bool isFinal = offset + data.Length == f.Size;
+        using (var file = new FileStream(Part(p, f), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
         {
             if (file.Length != offset) throw new InvalidDataException();
             file.Position = offset;
             await file.WriteAsync(data, ct);
+            if (isFinal) file.Flush(true);
+        }
+        return isFinal ? await Commit(p, f, ct) : new("send", offset + data.Length);
+    }
+
+    public async Task<Plan> UploadSingleShot(Phone p, Source f, ReadOnlyMemory<byte> data, CancellationToken ct = default)
+    {
+        Check(p, f);
+        if (f.Hash == null || data.Length != f.Size || f.Size is <= 0 or > 4194304) throw new InvalidDataException();
+        var plan = await Begin(p, f, ct);
+        if (plan.State != "send") return plan;
+        var temp = Part(p, f);
+        using (var file = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+        {
+            await file.WriteAsync(data, ct);
             file.Flush(true);
         }
-        return offset + data.Length == f.Size ? await Commit(p, f, ct) : new("send", offset + data.Length);
+        return await Commit(p, f, ct);
     }
 
     async Task<Plan> Commit(Phone p, Source f, CancellationToken ct)
@@ -799,7 +832,11 @@ public sealed partial class PhoneStore
         }
         var old = Existing(f.Hash!);
         if (old?[1] is { Length: > 0 } || Query("SELECT 1 FROM phone_deleted WHERE hash=$0", f.Hash!).Count > 0)
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            MarkInventoryDone(p, f);
             return new("deleted");
+        }
         string path;
         if (old != null)
         {

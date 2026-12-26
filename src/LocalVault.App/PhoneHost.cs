@@ -198,7 +198,7 @@ internal sealed partial class PhoneHost : IDisposable
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(k =>
         {
-            k.Limits.MaxRequestBodySize = 4194304;
+            k.Limits.MaxRequestBodySize = 8388608;
             k.Limits.MaxConcurrentConnections = 24;
             k.Listen(IPAddress.Any, Port, l => l.UseHttps(cert));
         });
@@ -321,12 +321,14 @@ internal sealed partial class PhoneHost : IDisposable
                 sessions.GetOrAdd(id, _ => new()).Token);
             var ct = cancel.Token;
             bool chunk = req.Path == "/chunk";
-            if (req.ContentLength is not long length || length <= 0 || length > (chunk ? 4194304 : 2097152))
+            bool singleUpload = req.Path == "/upload";
+            bool binary = chunk || singleUpload;
+            if (req.ContentLength is not long length || length <= 0 || length > (chunk ? 8388608 : singleUpload ? 4194304 : 2097152))
                 throw new InvalidDataException();
-            using var rental = chunk ? System.Buffers.MemoryPool<byte>.Shared.Rent((int)length) : null;
+            using var rental = binary ? System.Buffers.MemoryPool<byte>.Shared.Rent((int)length) : null;
             var data = rental == null ? Memory<byte>.Empty : rental.Memory[..(int)length];
-            if (chunk) await req.Body.ReadExactlyAsync(data, ct);
-            using var body = chunk ? null : await JsonDocument.ParseAsync(req.Body, cancellationToken: ct);
+            if (binary) await req.Body.ReadExactlyAsync(data, ct);
+            using var body = binary ? null : await JsonDocument.ParseAsync(req.Body, cancellationToken: ct);
             if (req.Path == "/download/file")
             {
                 await StreamDownloadFileAsync(context, p, body!, ct);
@@ -347,6 +349,16 @@ internal sealed partial class PhoneHost : IDisposable
                 await StreamBrowseVideoRangeAsync(context, p, body!, ct);
                 return;
             }
+            // LV-018: Read-only browse JSON queries run concurrently on SQLite WAL without blocking on the global write gate.
+            if (req.Path.Value is "/browse/albums" or "/browse/explore" or "/browse/items")
+            {
+                Activity[id] = Activity.TryGetValue(id, out var priorBrowse)
+                    ? priorBrowse with { Seen = DateTime.UtcNow }
+                    : new(DateTime.UtcNow, "Đang duyệt thư viện");
+                var browseResponse = HandleBrowseJsonEndpoint(p, req.Path.Value!, body!);
+                await context.Response.WriteAsJsonAsync(browseResponse, ct);
+                return;
+            }
             await gate.WaitAsync(ct);
             object response;
             try
@@ -361,6 +373,8 @@ internal sealed partial class PhoneHost : IDisposable
                         break;
                     case "/config":
                         context.Response.Headers["X-Folder-Batch"] = "1";
+                        context.Response.Headers["X-Chunk-Limit"] = "8388608";
+                        context.Response.Headers["X-Single-Shot"] = "1";
                         if (PreviewSession.Length > 0) context.Response.Headers["X-Preview-Session"] = PreviewSession;
                         var q = body!.Deserialize<Config>(JsonSerializerOptions.Web)!;
                         UpdateDeviceCapabilities(id, q.SupportsDownload, q.ReceiveAllowed, q.FreeBytes, q.DownloadProgress);
@@ -391,9 +405,6 @@ internal sealed partial class PhoneHost : IDisposable
                             browsePermission=BuildBrowseConfigSummary(id),vaultName=Environment.MachineName};
 
                         break;
-                    case "/browse/albums":
-                    case "/browse/explore":
-                    case "/browse/items":
                     case "/browse/download":
                         response = HandleBrowseJsonEndpoint(p, req.Path.Value!, body!);
                         break;
@@ -421,6 +432,15 @@ internal sealed partial class PhoneHost : IDisposable
                         if (plan.State == "send") transfers[id] = f;
                         else transfers.Remove(id);
                         response = plan;
+                        break;
+                    case "/upload":
+                        if (PreferUsb(id) || usbRuns.ContainsKey(id)) { context.Response.StatusCode = 409; return; }
+                        lanWrites[id] = Environment.TickCount64;
+                        string metaB64 = req.Headers["X-Meta"].ToString();
+                        if (string.IsNullOrEmpty(metaB64)) throw new InvalidDataException();
+                        var metaJson = Encoding.UTF8.GetString(Convert.FromBase64String(metaB64));
+                        var uf = JsonSerializer.Deserialize<Source>(metaJson, JsonSerializerOptions.Web) ?? throw new InvalidDataException();
+                        response = await Store.UploadSingleShot(p, uf, data, ct);
                         break;
                     case "/chunk":
                         if (!transfers.TryGetValue(id, out var file) || req.Headers["X-Hash"] != file.Hash ||

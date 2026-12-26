@@ -48,8 +48,8 @@ public sealed class OfflineGeocoderService
     private readonly string _databaseGzPath;
     private readonly object _loadLock = new();
     private readonly object _refreshLock = new();
-    private Dictionary<int, List<GeoPoint>>? _grid;
-    private bool _loadAttempted;
+    private volatile Dictionary<int, List<GeoPoint>>? _grid;
+    private volatile bool _loadAttempted;
 
     public bool IsDatabaseAvailable => File.Exists(_databaseGzPath);
 
@@ -190,13 +190,12 @@ public sealed class OfflineGeocoderService
         {
             if (_loadAttempted)
                 return;
-            _loadAttempted = true;
-
-            if (!File.Exists(_databaseGzPath))
-                return;
 
             try
             {
+                if (!File.Exists(_databaseGzPath))
+                    return;
+
                 var grid = new Dictionary<int, List<GeoPoint>>(16384);
                 using var fs = new FileStream(_databaseGzPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 64);
                 using var gz = new GZipStream(fs, CompressionMode.Decompress);
@@ -252,6 +251,11 @@ public sealed class OfflineGeocoderService
             catch
             {
                 _grid = null;
+            }
+            finally
+            {
+                // LV-026: Publish _loadAttempted ONLY after _grid is assigned so concurrent Lookup() callers wait for load completion.
+                _loadAttempted = true;
             }
         }
     }

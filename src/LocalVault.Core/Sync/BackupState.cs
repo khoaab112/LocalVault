@@ -11,8 +11,9 @@ public static class BackupStatus
         if (phone.Paused) return BackupState.Paused;
         if (running) return BackupState.Running;
         if (selected.All(a=>a.Count==0)) return BackupState.Empty;
-        if (selected.Any(a=>a.Status!=null && a.Status!="Đã sao lưu toàn bộ")) return BackupState.Review;
-        return selected.All(a=>a.Status=="Đã sao lưu toàn bộ" || a.Count==0 && a.Status==null)
+        static bool IsCompleteStatus(string? s) => s == "Đã sao lưu toàn bộ" || s == "Đã bỏ qua tệp bị xóa trên PC";
+        if (selected.Any(a=>a.Status!=null && !IsCompleteStatus(a.Status))) return BackupState.Review;
+        return selected.All(a=>IsCompleteStatus(a.Status) || a.Count==0 && a.Status==null)
             ? BackupState.Complete : BackupState.Waiting;
     }
 

@@ -80,7 +80,19 @@ public sealed class TrashCleanupService
                     await Task.Run(() => MoveOutPossiblyReadOnlyFile(liveFull, stagedLive), ct).ConfigureAwait(false);
                 }
 
-                _repo.DeleteMediaRecordPermanently(fresh.Id);
+                if (!_repo.DeleteMediaRecordPermanently(fresh.Id, requireTrashed: true))
+                {
+                    // LV-003: Item was restored from Trash concurrently — roll back staged files and skip.
+                    if (!string.IsNullOrEmpty(stagedLive) && File.Exists(stagedLive) && !string.IsNullOrWhiteSpace(liveFull) && !File.Exists(liveFull))
+                    {
+                        try { File.Move(stagedLive, liveFull, overwrite: false); RestoreReadOnlyIfConfigured(liveFull); } catch { }
+                    }
+                    if (!string.IsNullOrEmpty(stagedPrimary) && File.Exists(stagedPrimary) && !File.Exists(mediaFull))
+                    {
+                        try { File.Move(stagedPrimary, mediaFull, overwrite: false); RestoreReadOnlyIfConfigured(mediaFull); } catch { }
+                    }
+                    continue;
+                }
             }
             catch
             {

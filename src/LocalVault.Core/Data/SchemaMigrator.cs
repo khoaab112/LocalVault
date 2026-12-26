@@ -4,7 +4,7 @@ namespace LocalVault.Core.Data;
 
 public static class SchemaMigrator
 {
-    public const int LatestSchemaVersion = 12;
+    public const int LatestSchemaVersion = 13;
 
     public static void EnsureSchema(SqliteConnectionFactory factory, string? backupsDirectory = null)
     {
@@ -101,6 +101,11 @@ public static class SchemaMigrator
         if (currentVersion < 12)
         {
             factory.ExecuteWriteTransaction(ApplyV12);
+        }
+
+        if (currentVersion < 13)
+        {
+            factory.ExecuteWriteTransaction(ApplyV13);
         }
     }
 
@@ -515,6 +520,24 @@ public static class SchemaMigrator
             CREATE INDEX IF NOT EXISTS idx_import_items_job_state
                 ON import_items(job_id, state);
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (12, datetime('now'));
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void ApplyV13(SqliteConnection conn, SqliteTransaction tx)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            CREATE INDEX IF NOT EXISTS idx_media_live_video_sha256
+                ON media_items(live_video_sha256)
+                WHERE live_video_sha256 IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_media_live_video_path
+                ON media_items(live_video_relative_path)
+                WHERE live_video_relative_path IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_album_media_media_id
+                ON album_media(media_id, album_id);
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (13, datetime('now'));
             """;
         cmd.ExecuteNonQuery();
     }

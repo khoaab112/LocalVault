@@ -9,6 +9,8 @@ import android.text.TextUtils;
 import android.os.*;
 import android.view.*;
 import android.widget.*;
+import androidx.recyclerview.widget.GridLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
 
 import org.json.*;
 import java.util.*;
@@ -33,8 +35,24 @@ public class MainActivity extends Activity {
     TextView pairing,summary;
     final Map<String,Boolean> draft=new LinkedHashMap<>();
     String profile="";
-    LinearLayout albums;
-    String rendered;
+    LinearLayout albums,foldersHost;
+    RecyclerView foldersRecycler;
+    GridLayoutManager foldersLayoutManager;
+    FolderAdapter foldersAdapter;
+    final List<FolderRow> folderRows=new ArrayList<>();
+    int editSeq=0,lastEditSeq=-1,lastCoverVer=-1;
+    String lastFoldersRaw="",lastUsbPending="",lastUsbError="";
+    boolean lastHasPerm=false;
+    static final class FolderRow {
+        final String id,path,name,progress,detail,countRight;
+        final long bytes;
+        final int totalCount;
+        final boolean current,complete;
+        FolderRow(String id,String path,String name,long bytes,int totalCount,boolean current,boolean complete,String progress,String countRight,String detail){
+            this.id=id;this.path=path;this.name=name;this.bytes=bytes;this.totalCount=totalCount;
+            this.current=current;this.complete=complete;this.progress=progress;this.countRight=countRight;this.detail=detail;
+        }
+    }
     final Handler handler=new Handler(Looper.getMainLooper());
     final Runnable update=new Runnable(){public void run(){render();handler.postDelayed(this,750);}};
     int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
@@ -132,26 +150,46 @@ public class MainActivity extends Activity {
         JSONObject command=new JSONObject().put("seq",seq).put("revision",config.getInt("revision"))
             .put("paused",paused).put("selections",new JSONObject(changes));
         prefs.edit().putLong("usbSeq",seq).putString("usbPending",command.toString()).remove("usbError").apply();
+        editSeq++;
         start();return true;
     }
     void change(String album,boolean value){
         try{
-            JSONObject c=new JSONObject(configText());
+            JSONObject c=parsedConfig(configText());
             if(cableConfig() && album==null){sendCable(c,Collections.emptyMap(),value);return;}
             JSONObject edit=new JSONObject().put("revision",c.optInt("revision"));
             if(album==null)edit.put("paused",value);
             else edit.put("album",album).put("selected",value);
             prefs.edit().putString("edit:"+(album==null?"pause":album),edit.toString()).apply();
+            editSeq++;
             start();
         }catch(JSONException ignored){}
     }
 
     public void onCreate(Bundle state){
         super.onCreate(state);
-        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         prefs=getSharedPreferences("vault",MODE_PRIVATE);
         identity=new DeviceIdentity(this);
         build();
+        if(Build.VERSION.SDK_INT>=30){
+            WindowInsetsController ctrl=getWindow().getInsetsController();
+            if(ctrl!=null)ctrl.setSystemBarsAppearance(
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        }else{
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        }
+        if(state!=null){
+            filter=state.getInt("filter",0);
+            day=state.getString("day","");
+            go(state.getInt("tab",0));
+        }
+    }
+    @Override protected void onSaveInstanceState(Bundle out){
+        super.onSaveInstanceState(out);
+        out.putInt("tab",tab);
+        out.putInt("filter",filter);
+        out.putString("day",day);
     }
     void rename(){
         LinearLayout card=column();
@@ -292,9 +330,9 @@ public class MainActivity extends Activity {
         return any?String.format(Locale.forLanguageTag("vi-VN"),"Còn "+(estimate?"≈ ":"")+"%,d mục",sum):"";
     }
     Stripes liveMeter,dlStripes;
-    LinearLayout backup,downloadCard,dlActions;
-    TextView dlStatus,dlStats;
-    Button dlToggle,dlCancel,dlRetry;
+    LinearLayout backup,downloadCard,dlActions,offlineBanner;
+    TextView dlStatus,dlStats,offlineSubtitle;
+    Button dlToggle,dlCancel,dlRetry,offlineRetryBtn;
     Switch receiveToggle;
     boolean halted;
     Ring ring;
@@ -327,11 +365,11 @@ public class MainActivity extends Activity {
         b.setBackground(round(Color.WHITE,0xffdfe5ec,1,10));return b;
     }
     void go(int index){
-        if(tab==2&&index!=2)draft.clear();
+        if(tab==2&&index!=2&&!draft.isEmpty()){draft.clear();updateFolderSummary();if(foldersAdapter!=null)foldersAdapter.notifyDataSetChanged();}
         tab=index;
         int[] icons={R.drawable.lv_cloud,R.drawable.lv_library,R.drawable.lv_folder,R.drawable.lv_past};
         for(int i=0;i<4;i++){
-            View pane = i == 1 ? storageHost : scrolls[i];
+            View pane = i == 1 ? storageHost : (i == 2 ? foldersHost : scrolls[i]);
             pane.setVisibility(i==index?View.VISIBLE:View.GONE);
             nav[i].setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(i==index?blue:muted));nav[i].setTextColor(i==index?blue:muted);
             nav[i].setBackgroundColor(Color.WHITE);
@@ -347,14 +385,20 @@ public class MainActivity extends Activity {
         }
         footer.setVisibility(index==2?View.VISIBLE:View.GONE);
         if(index==1 && libraryTab!=null)libraryTab.onTabShown();
-        rendered=null;render();
+        render();
     }
     @Override public void onBackPressed(){
         if(tab==1 && libraryTab!=null && libraryTab.handleBack())return;
         if(tab!=0)go(0);else super.onBackPressed();
     }
     String size(long n){return android.text.format.Formatter.formatShortFileSize(this,n);}
-    String fmt(long time,String pattern){return new java.text.SimpleDateFormat(pattern,Locale.getDefault()).format(new Date(time));}
+    private final java.text.SimpleDateFormat dayDateFmt=new java.text.SimpleDateFormat("dd/MM/yyyy",Locale.getDefault());
+    private final java.text.SimpleDateFormat timeDateFmt=new java.text.SimpleDateFormat("HH:mm",Locale.getDefault());
+    String fmt(long time,String pattern){
+        if("dd/MM/yyyy".equals(pattern))return dayDateFmt.format(new Date(time));
+        if("HH:mm".equals(pattern))return timeDateFmt.format(new Date(time));
+        return new java.text.SimpleDateFormat(pattern,Locale.getDefault()).format(new Date(time));
+    }
     void pickDate(){
         Calendar c=Calendar.getInstance();
         DatePickerDialog dialog=new DatePickerDialog(this,(picker,y,m,d)->{
@@ -527,6 +571,9 @@ public class MainActivity extends Activity {
         SyncService.dirty=true;render();
     }
     void routeState(TextView view,String name,int iconRes,boolean available){
+        String key=name+"|"+available;
+        if(key.equals(view.getTag()))return;
+        view.setTag(key);
         view.setText(name);
         int fg=available?0xff197044:muted;
         view.setTextColor(fg);
@@ -537,6 +584,9 @@ public class MainActivity extends Activity {
         view.setCompoundDrawablesRelative(d,null,null,null);
     }
     void lines(TextView t,String first,String second){
+        String key=first+"\0"+second;
+        if(key.equals(t.getTag()))return;
+        t.setTag(key);
         android.text.SpannableString value=new android.text.SpannableString(first+"\n"+second);
         value.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),0,first.length(),33);
         value.setSpan(new android.text.style.ForegroundColorSpan(muted),first.length()+1,value.length(),33);
@@ -545,9 +595,16 @@ public class MainActivity extends Activity {
     }
     class Stripes extends View {
         final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Path mask=new Path();
+        LinearGradient shader;
+        float shaderEnd=-1;
         float percent,from,target;
         long changed;
+        boolean animated=true;
         Stripes(){super(MainActivity.this);}
+        void setAnimated(boolean on){
+            if(animated!=on){animated=on;if(on)invalidate();}
+        }
         void setProgress(int n){
             float next=Math.max(0,Math.min(100,n));
             if(next==target)return;
@@ -562,12 +619,22 @@ public class MainActivity extends Activity {
             percent=from+(target-from)*Math.min(1f,(SystemClock.uptimeMillis()-changed)/450f);
             float end=w*percent/100f;
             if(percent>0)end=Math.max(end,dp(4));
-            c.save();Path mask=new Path();mask.addRoundRect(0,0,end,h,h/2f,h/2f,Path.Direction.CW);c.clipPath(mask);
-            paint.setShader(new LinearGradient(0,0,Math.max(1,end),0,0xff13b98b,blue,Shader.TileMode.CLAMP));
+            c.save();
+            mask.reset();
+            mask.addRoundRect(0,0,end,h,h/2f,h/2f,Path.Direction.CW);
+            c.clipPath(mask);
+            float gradEnd=Math.max(1,end);
+            if(shader==null||Math.abs(gradEnd-shaderEnd)>1f){
+                shaderEnd=gradEnd;
+                shader=new LinearGradient(0,0,gradEnd,0,0xff13b98b,blue,Shader.TileMode.CLAMP);
+            }
+            paint.setShader(shader);
             c.drawRect(0,0,end,h,paint);paint.setShader(null);
             float pitch=dp(16);paint.setStrokeWidth(dp(5));paint.setColor(0x59ffffff);
-            for(float x=pitch*(SystemClock.uptimeMillis()%700)/700f-pitch;x<end+h;x+=pitch)c.drawLine(x,h,x+h,0,paint);
-            c.restore();if(isShown())postInvalidateDelayed(32);
+            float phaseOffset=animated?pitch*(SystemClock.uptimeMillis()%700)/700f:0f;
+            for(float x=phaseOffset-pitch;x<end+h;x+=pitch)c.drawLine(x,h,x+h,0,paint);
+            c.restore();
+            if(animated && isShown())postInvalidateDelayed(32);
         }
     }
     class Ring extends View {
@@ -611,17 +678,29 @@ public class MainActivity extends Activity {
     void build(){
         LinearLayout shell=column();shell.setBackgroundColor(0xfff4f6fa);
         shell.setOnApplyWindowInsetsListener((v,in)->{
-            v.setPadding(in.getSystemWindowInsetLeft(),in.getSystemWindowInsetTop(),in.getSystemWindowInsetRight(),in.getSystemWindowInsetBottom());return in;
+            if(Build.VERSION.SDK_INT>=30){
+                Insets b=in.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+                v.setPadding(b.left,b.top,b.right,b.bottom);
+            }else{
+                v.setPadding(in.getSystemWindowInsetLeft(),in.getSystemWindowInsetTop(),in.getSystemWindowInsetRight(),in.getSystemWindowInsetBottom());
+            }
+            return in;
         });
         for(int i=0;i<4;i++){
             pages[i]=column();pages[i].setPadding(dp(12),dp(9),dp(12),i==1?dp(84):dp(12));
-            scrolls[i]=new ScrollView(this);scrolls[i].addView(pages[i]);
-            if(i==1){
-                storageHost=new FrameLayout(this);
-                storageHost.addView(scrolls[1],new FrameLayout.LayoutParams(-1,-1));
-                shell.addView(storageHost,new LinearLayout.LayoutParams(-1,0,1));
+            if(i==2){
+                foldersHost=pages[2];
+                foldersHost.setPadding(dp(12),dp(9),dp(12),0);
+                shell.addView(foldersHost,new LinearLayout.LayoutParams(-1,0,1));
             }else{
-                shell.addView(scrolls[i],new LinearLayout.LayoutParams(-1,0,1));
+                scrolls[i]=new ScrollView(this);scrolls[i].addView(pages[i]);
+                if(i==1){
+                    storageHost=new FrameLayout(this);
+                    storageHost.addView(scrolls[1],new FrameLayout.LayoutParams(-1,-1));
+                    shell.addView(storageHost,new LinearLayout.LayoutParams(-1,0,1));
+                }else{
+                    shell.addView(scrolls[i],new LinearLayout.LayoutParams(-1,0,1));
+                }
             }
         }
         libraryTab=new LibraryTabView(this,prefs,storageHost,scrolls[1],pages[1]);
@@ -633,6 +712,48 @@ public class MainActivity extends Activity {
         pairing=label(root,"",15);pairing.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         pairing.setPadding(dp(10),dp(10),dp(10),dp(10));
         grant=button(root,"Cấp quyền ảnh, video và vị trí gốc",this::permissions);
+
+        offlineBanner=new LinearLayout(this);
+        offlineBanner.setOrientation(LinearLayout.HORIZONTAL);
+        offlineBanner.setGravity(Gravity.CENTER_VERTICAL);
+        offlineBanner.setBackground(round(0xfffef3c7,0xfff5d08a,1,13));
+        offlineBanner.setPadding(dp(12),dp(10),dp(10),dp(10));
+        offlineBanner.setElevation(dp(1));
+        offlineBanner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams obLp=new LinearLayout.LayoutParams(-1,-2);
+        obLp.setMargins(dp(2),dp(6),dp(2),dp(4));
+        FrameLayout offIconWrap=new FrameLayout(this);
+        offIconWrap.setBackground(round(0xfffde68a,0,0,17));
+        ImageView offIcon=new ImageView(this);
+        offIcon.setImageResource(R.drawable.lv_wifi_off);
+        offIconWrap.addView(offIcon,new FrameLayout.LayoutParams(dp(18),dp(18),Gravity.CENTER));
+        LinearLayout.LayoutParams oiLp=new LinearLayout.LayoutParams(dp(34),dp(34));
+        oiLp.rightMargin=dp(10);
+        offlineBanner.addView(offIconWrap,oiLp);
+        LinearLayout offTextCol=column();expand(offTextCol);offlineBanner.addView(offTextCol);
+        TextView offTitle=title(offTextCol,"Không có kết nối",14);
+        offTitle.setTextColor(0xff92400e);offTitle.setPadding(0,0,0,0);
+        offlineSubtitle=label(offTextCol,"Mở LocalVault trên PC cùng Wi-Fi hoặc cắm cáp USB",12);
+        offlineSubtitle.setTextColor(0xffa16207);offlineSubtitle.setPadding(0,dp(1),0,0);
+        offlineRetryBtn=new Button(this);
+        offlineRetryBtn.setText("Thử lại");
+        offlineRetryBtn.setAllCaps(false);
+        offlineRetryBtn.setTextSize(12);
+        offlineRetryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        offlineRetryBtn.setTextColor(0xff92400e);
+        offlineRetryBtn.setBackground(round(Color.WHITE,0xffe8c170,1,10));
+        offlineRetryBtn.setElevation(0);offlineRetryBtn.setStateListAnimator(null);
+        offlineRetryBtn.setPadding(dp(11),0,dp(11),0);
+        offlineRetryBtn.setMinWidth(0);offlineRetryBtn.setMinimumWidth(0);
+        offlineRetryBtn.setOnClickListener(v->{
+            SyncService.dirty=true;start();
+            Toast.makeText(this,"Đang tìm kết nối PC…",Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams orLp=new LinearLayout.LayoutParams(-2,dp(34));
+        orLp.leftMargin=dp(8);
+        offlineBanner.addView(offlineRetryBtn,orLp);
+        root.addView(offlineBanner,obLp);
+
         backup=card(root);
         backup.setElevation(dp(3));
         LinearLayout line=row(backup);
@@ -785,7 +906,26 @@ public class MainActivity extends Activity {
         selection.setProgressTintList(android.content.res.ColorStateList.valueOf(0xff91c5ee));
         overview.addView(selection,-1,dp(16));
         hint=label(overview,"ⓘ  Nhấn giữ thư mục để xem đường dẫn",13);hint.setTextColor(muted);
-        albums=column();pages[2].addView(albums);pcInfo=label(card(pages[2]),"",13);icon(pcInfo,R.drawable.lv_pc);
+        albums=column();
+        int folderCols=Math.max(2,(getResources().getConfiguration().screenWidthDp-24)/170);
+        foldersRecycler=new RecyclerView(this);
+        foldersRecycler.setPadding(0,dp(2),0,dp(12));
+        foldersRecycler.setClipToPadding(false);
+        foldersRecycler.setItemAnimator(null);
+        foldersLayoutManager=new GridLayoutManager(this,folderCols);
+        foldersLayoutManager.setSpanSizeLookup(new GridLayoutManager.SpanSizeLookup(){
+            @Override public int getSpanSize(int position){
+                return position>=folderRows.size()?folderCols:1;
+            }
+        });
+        foldersRecycler.setLayoutManager(foldersLayoutManager);
+        foldersAdapter=new FolderAdapter();
+        foldersRecycler.setAdapter(foldersAdapter);
+        pages[2].addView(foldersRecycler,new LinearLayout.LayoutParams(-1,0,1));
+        pcInfo=new TextView(this);pcInfo.setTextSize(13);pcInfo.setTextColor(Color.rgb(25,51,84));
+        pcInfo.setPadding(dp(14),dp(12),dp(14),dp(12));
+        pcInfo.setBackground(round(Color.WHITE,0xffdfe5ec,1,13));
+        icon(pcInfo,R.drawable.lv_pc);
         footer=row(shell);footer.setBackground(round(Color.WHITE,0xffdde5ed,1,16));footer.setElevation(dp(4));footer.setPadding(dp(15),0,dp(14),0);
         choice=label(footer,"",13);expand(choice);
         save=small(footer,"Lưu và sao lưu",this::saveFolders);save.setTextColor(Color.WHITE);save.setBackground(round(blue,0,0,24));save.setPadding(dp(23),0,dp(23),0);
@@ -846,6 +986,7 @@ public class MainActivity extends Activity {
             ?(int)Math.min(100,Math.max(0,100L*dl.receivedBytes()/dl.totalBytes()))
             :(dl.total()>0?(int)Math.min(100,100L*dl.done()/dl.total()):0);
         dlStripes.setProgress(pct);
+        dlStripes.setAnimated(isRunning);
         dlStripes.setVisibility(isRunning||isPaused?View.VISIBLE:View.GONE);
 
         String st;
@@ -869,9 +1010,13 @@ public class MainActivity extends Activity {
             dl.done(),dl.total(),size(dl.receivedBytes()),size(dl.totalBytes()),spd));
 
         dlToggle.setVisibility(isRunning||isPaused?View.VISIBLE:View.GONE);
-        dlToggle.setText(isPaused?"Tiếp tục":"Tạm dừng");
-        dlToggle.setTextColor(Color.WHITE);
-        dlToggle.setBackground(round(isPaused?0xff2563eb:0xffda7906,0,0,10));
+        String dlToggleKey=isPaused?"resume":"pause";
+        if(!dlToggleKey.equals(dlToggle.getTag())){
+            dlToggle.setTag(dlToggleKey);
+            dlToggle.setText(isPaused?"Tiếp tục":"Tạm dừng");
+            dlToggle.setTextColor(Color.WHITE);
+            dlToggle.setBackground(round(isPaused?0xff2563eb:0xffda7906,0,0,10));
+        }
         dlCancel.setVisibility(isRunning||isPaused||awaitingPerm?View.VISIBLE:View.GONE);
         dlRetry.setVisibility(dl.failed()>0&&!isRunning?View.VISIBLE:View.GONE);
         dlActions.setVisibility(dlToggle.getVisibility()==View.VISIBLE||dlCancel.getVisibility()==View.VISIBLE||dlRetry.getVisibility()==View.VISIBLE?View.VISIBLE:View.GONE);
@@ -880,7 +1025,20 @@ public class MainActivity extends Activity {
         super.onStart();showDevice();SyncService.visible=true;SyncService.dirty=true;start();update.run();
     }
     protected void onStop(){SyncService.visible=false;handler.removeCallbacks(update);super.onStop();}
-    @Override protected void onDestroy(){if(libraryTab!=null)libraryTab.destroy();super.onDestroy();}
+    @Override protected void onDestroy(){
+        if(usbDialog!=null&&usbDialog.isShowing())usbDialog.dismiss();
+        usbDialog=null;
+        if(libraryTab!=null)libraryTab.destroy();
+        super.onDestroy();
+    }
+    private String lastConfigRaw="",lastPauseStyleKey="",lastTransportKey="";
+    private JSONObject cachedConfigJson=new JSONObject();
+    private JSONObject parsedConfig(String raw){
+        if(raw.equals(lastConfigRaw))return cachedConfigJson;
+        lastConfigRaw=raw;
+        try{cachedConfigJson=new JSONObject(raw);}catch(JSONException ignored){cachedConfigJson=new JSONObject();}
+        return cachedConfigJson;
+    }
     void render(){
         showRequest();
 
@@ -910,8 +1068,11 @@ public class MainActivity extends Activity {
         if(selected.equals("Wi-Fi")&&!wifiAvailable&&usb)selected="USB";
         if(usb||wifiAvailable){
             transportSelect.setVisibility(View.VISIBLE);
-            transportSelect.setText(selected+" ▾");
-            transportSelect.setBackground(round(0xfff4f7fb,0xffd5dce5,1,12));
+            if(!selected.equals(lastTransportKey)){
+                lastTransportKey=selected;
+                transportSelect.setText(selected+" ▾");
+                transportSelect.setBackground(round(0xfff4f7fb,0xffd5dce5,1,12));
+            }
         }else transportSelect.setVisibility(View.GONE);
         boolean hasWifi=prefs.contains("token"), hasUsb=prefs.contains("usbTrusted"), hasData=hasWifi||hasUsb;
         String usbPc=prefs.getString("usbPc",""), wifiPc=prefs.getString("vault","");
@@ -927,13 +1088,19 @@ public class MainActivity extends Activity {
         }else if(usb){
             String pcName=usbPc.isEmpty()?"PC":usbPc;
             if(SyncService.allowed(this)){
-                vault.setTextColor(ink);vault.setTextSize(16);vault.setTypeface(Typeface.DEFAULT_BOLD);
-                vault.setText(pcName);
+                if(!("plain:"+pcName).equals(vault.getTag())){
+                    vault.setTag("plain:"+pcName);
+                    vault.setTextColor(ink);vault.setTextSize(16);vault.setTypeface(Typeface.DEFAULT_BOLD);
+                    vault.setText(pcName);
+                }
             }else lines(vault,pcName,"Cấp quyền đọc ảnh và video");
         }else if(online){
             String pcName=wifiPc.isEmpty()?"Máy tính":wifiPc;
-            vault.setTextColor(ink);vault.setTextSize(16);vault.setTypeface(Typeface.DEFAULT_BOLD);
-            vault.setText(pcName);
+            if(!("plain:"+pcName).equals(vault.getTag())){
+                vault.setTag("plain:"+pcName);
+                vault.setTextColor(ink);vault.setTextSize(16);vault.setTypeface(Typeface.DEFAULT_BOLD);
+                vault.setText(pcName);
+            }
         }else if(SyncService.pairing || prefs.contains("invite")){
             lines(vault,"Đang kết nối tới máy tính…","Wi-Fi · Đang xác thực mã QR");
         }else if(!hasData){
@@ -944,6 +1111,15 @@ public class MainActivity extends Activity {
             lines(vault,wifiPc.isEmpty()?"Máy tính":wifiPc,hasUsb?"Chờ USB hoặc Wi-Fi":"Chờ kết nối Wi-Fi");
         }
         boolean connected=usb||online;
+        boolean showOfflineBanner=!connected&&!usbConnecting&&!SyncService.pairing&&!prefs.contains("invite");
+        offlineBanner.setVisibility(showOfflineBanner?View.VISIBLE:View.GONE);
+        if(showOfflineBanner){
+            String offMsg=hasData
+                ?"Mở LocalVault trên PC cùng Wi-Fi hoặc cắm cáp USB"
+                :"Quét mã QR hoặc cắm cáp USB để ghép nối với PC";
+            if(!offMsg.contentEquals(offlineSubtitle.getText()))offlineSubtitle.setText(offMsg);
+            offlineRetryBtn.setVisibility(hasData?View.VISIBLE:View.GONE);
+        }
         String speedText=active?String.format(Locale.getDefault(),"%.1f MB/s",transfer.speed()/1048576d):"";
         boolean waitingCable=usb || !online&&prefs.contains("usbTrusted");
         String display=usbLive?UsbProgress.message:waitingCable?UsbChannel.status:SyncService.status;
@@ -956,11 +1132,24 @@ public class MainActivity extends Activity {
         String state=SyncService.status;
         boolean note=!active&&(state.startsWith("Kiểm tra")||state.startsWith("Thiếu")||state.startsWith("Chờ cắm")||state.startsWith("Đang đối")||SyncService.backgroundBlocked);
         connectionNote.setVisibility(note?View.VISIBLE:View.GONE);
-        connectionNote.setText(status.getText());
-        try{halted=new JSONObject(prefs.getString("edit:pause",configText())).optBoolean("paused");}catch(JSONException ignored){}
-        if(cableConfig())try{halted=new JSONObject(configText()).optBoolean("paused");}catch(JSONException ignored){}
+        if(note){
+            CharSequence noteText=SyncService.backgroundBlocked
+                ?"Android đang chặn chạy nền. Mở Cài đặt pin không hạn chế bên dưới."
+                :status.getText();
+            if(!noteText.equals(connectionNote.getText()))connectionNote.setText(noteText);
+        }
+        String raw=configText();
+        JSONObject cfgObj=parsedConfig(raw);
+        if(cableConfig()){
+            halted=cfgObj.optBoolean("paused");
+        }else{
+            String editPause=prefs.getString("edit:pause",null);
+            if(editPause!=null){
+                try{halted=new JSONObject(editPause).optBoolean("paused");}catch(JSONException ignored){halted=cfgObj.optBoolean("paused");}
+            }else halted=cfgObj.optBoolean("paused");
+        }
         if(usbLive && UsbProgress.message.startsWith("Đã tạm dừng"))halted=true;
-        if(halted){active=false;status.setText("Đã tạm dừng sao lưu");}
+        if(halted){active=false;if(!"Đã tạm dừng sao lưu".contentEquals(status.getText()))status.setText("Đã tạm dừng sao lưu");}
         boolean wifiCancel=!cableConfig()&&prefs.getString("edit:pause","").contains("cancelResume");
         boolean wifiWaiting=!cableConfig()&&prefs.contains("edit:pause");
         boolean waiting=wifiWaiting||cableConfig()&&prefs.contains("usbPending");
@@ -968,12 +1157,13 @@ public class MainActivity extends Activity {
         boolean pausing=wifiWaiting&&!pendingWifiResume()&&!wifiCancel;
         if(waiting && cableConfig() && !cancelling)try{
             var command=new JSONObject(prefs.getString("usbPending","{}"));
-            pausing=command.optBoolean("paused") && !new JSONObject(configText()).optBoolean("paused");
+            pausing=command.optBoolean("paused") && !cfgObj.optBoolean("paused");
         }catch(JSONException ignored){}
         if(waiting){
             active=false;
-            status.setText(!connected?"Chờ kết nối lại với PC":cancelling?"Đang chờ PC xác nhận hủy…":
-                pausing?"Đang chờ PC xác nhận tạm dừng…":"Đang chờ PC xác nhận…");
+            String waitMsg=!connected?"Chờ kết nối lại với PC":cancelling?"Đang chờ PC xác nhận hủy…":
+                pausing?"Đang chờ PC xác nhận tạm dừng…":"Đang chờ PC xác nhận…";
+            if(!waitMsg.contentEquals(status.getText()))status.setText(waitMsg);
         }
         status.setTextColor(active?0xff078560:0xff52647b);
         status.setContentDescription(status.getText());
@@ -991,9 +1181,7 @@ public class MainActivity extends Activity {
         boolean canControl=cableConfig()&&prefs.contains("usbTrusted")&&prefs.contains("usbTree");
         backupControls.setVisibility(!waiting&&(waitingCable || usbLive&&!online)&&!canControl ? View.GONE:View.VISIBLE);
         // Refresh the button even when only progress changed and the folder list is cached.
-        String raw=configText();
-        String mode="";
-        try{ mode=new JSONObject(raw).optString("backupState"); }catch(JSONException ignored){}
+        String mode=cfgObj.optString("backupState");
         boolean complete="Complete".equals(mode)||"Unchanged".equals(mode);
         boolean canPause=active || "Running".equals(mode) && usbLive && UsbProgress.current!=null;
         boolean idle=!waiting && ("NoFolders".equals(mode) || !halted && !canPause);
@@ -1006,19 +1194,24 @@ public class MainActivity extends Activity {
             default -> online||usb?"Chờ sao lưu":"Chờ kết nối";
         };
         if(idle && connected && (complete || "Empty".equals(mode) || "NoFolders".equals(mode) || "Review".equals(mode))){
-            status.setText("Complete".equals(mode)?"Đã sao lưu hoàn thành":usb?"USB đã kết nối":"Wi-Fi đã kết nối");
-            status.setContentDescription(status.getText());
+            String idleMsg="Complete".equals(mode)?"Đã sao lưu hoàn thành":usb?"USB đã kết nối":"Wi-Fi đã kết nối";
+            if(!idleMsg.contentEquals(status.getText())){status.setText(idleMsg);status.setContentDescription(idleMsg);}
         }
-        pause.setGravity(Gravity.CENTER);
-        pause.setEnabled(!idle&&!cancelling&&!pausing);
-        pause.setTextColor(idle?(complete?0xff087852:0xff52647b):Color.WHITE);
-        pause.setBackground(round(idle?(complete?0xffd8f6e9:0xffe8edf4):
-            waiting?0xffdc2626:halted?0xff2563eb:0xffda7906,0,0,10));
-        pause.setText(idle?caption:waiting?(cancelling?"Đang hủy…":pausing?"Đang tạm dừng…":"Hủy"):halted?"Tiếp tục":"Tạm dừng");
-        if(idle||pausing)pause.setCompoundDrawablesRelative(null,null,null,null);
-        else{
-            icon(pause,waiting?android.R.drawable.ic_menu_close_clear_cancel:halted?R.drawable.lv_cloud:R.drawable.lv_pause);
-            pause.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+        String pauseLabel=idle?caption:waiting?(cancelling?"Đang hủy…":pausing?"Đang tạm dừng…":"Hủy"):halted?"Tiếp tục":"Tạm dừng";
+        String pauseKey=idle+"|"+complete+"|"+waiting+"|"+cancelling+"|"+pausing+"|"+halted+"|"+pauseLabel;
+        if(!pauseKey.equals(lastPauseStyleKey)){
+            lastPauseStyleKey=pauseKey;
+            pause.setGravity(Gravity.CENTER);
+            pause.setEnabled(!idle&&!cancelling&&!pausing);
+            pause.setTextColor(idle?(complete?0xff087852:0xff52647b):Color.WHITE);
+            pause.setBackground(round(idle?(complete?0xffd8f6e9:0xffe8edf4):
+                waiting?0xffdc2626:halted?0xff2563eb:0xffda7906,0,0,10));
+            pause.setText(pauseLabel);
+            if(idle||pausing)pause.setCompoundDrawablesRelative(null,null,null,null);
+            else{
+                icon(pause,waiting?android.R.drawable.ic_menu_close_clear_cancel:halted?R.drawable.lv_cloud:R.drawable.lv_pause);
+                pause.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+            }
         }
         backup.setVisibility(!usbConnecting && (online || waiting || waitingCable || usbLive || (active&&online)||(halted&&prefs.contains("token")))?View.VISIBLE:View.GONE);
         renderDownloadCard();
@@ -1034,26 +1227,45 @@ public class MainActivity extends Activity {
         }
         if(tab==1 && libraryTab!=null)libraryTab.onTick();
         if(tab==3)logPage();
-        grant.setVisibility(SyncService.allowed(this)?View.GONE:View.VISIBLE);
+        boolean hasPerm=SyncService.allowed(this);
+        grant.setVisibility(hasPerm?View.GONE:View.VISIBLE);
+        if(!hasPerm && Build.VERSION.SDK_INT>=34 && checkSelfPermission("android.permission.READ_MEDIA_VISUAL_USER_SELECTED")==PackageManager.PERMISSION_GRANTED){
+            grant.setText("Đang chỉ cấp quyền một số ảnh · Chọn 'Cho phép tất cả'");
+        }else if(!hasPerm){
+            grant.setText("Cấp quyền ảnh, video và vị trí gốc");
+        }
         if(!showing&&(usb||prefs.contains("token"))&&!SyncService.allowed(this)&&!prefs.getBoolean("asked",false)){
             prefs.edit().putBoolean("asked",true).apply();permissions();
         }
-        String key=raw+prefs.getString("usbPending","")+prefs.getString("usbError","")+FolderCovers.version()+SyncService.allowed(this)+prefs.getAll().entrySet().stream().filter(e->e.getKey().startsWith("edit:")).collect(java.util.stream.Collectors.toList());
-        if(key.equals(rendered))return;
-        rendered=key;
-        albums.removeAllViews();
-        try{
-            JSONObject config=new JSONObject(raw);
-            boolean paused=cableConfig()?config.optBoolean("paused"):new JSONObject(prefs.getString("edit:pause",raw)).optBoolean("paused");
-            halted=paused;
-            ring.invalidate();
-            String remainingText=paused&&!waiting?pausedRemaining(config):"";
-            remainingLabel.setText(remainingText);
-            remainingLabel.setVisibility(remainingText.isEmpty()?View.GONE:View.VISIBLE);
-            JSONArray rows=config.optJSONArray("albums");
-            if(!profile.equals(config.optString("id"))){draft.clear();profile=config.optString("id");}
-            drawFolders(rows,config.optJSONObject("remaining"));
-        }catch(JSONException ignored){}
+        String usbPendingStr=prefs.getString("usbPending","");
+        String usbErrorStr=prefs.getString("usbError","");
+        int coverVer=FolderCovers.version();
+        boolean dataChanged=!raw.equals(lastFoldersRaw)||!usbPendingStr.equals(lastUsbPending)
+            ||!usbErrorStr.equals(lastUsbError)||hasPerm!=lastHasPerm||editSeq!=lastEditSeq;
+        if(dataChanged){
+            lastFoldersRaw=raw;lastUsbPending=usbPendingStr;lastUsbError=usbErrorStr;
+            lastHasPerm=hasPerm;lastEditSeq=editSeq;lastCoverVer=coverVer;
+            try{
+                JSONObject config=cfgObj;
+                boolean paused=cableConfig()?config.optBoolean("paused"):new JSONObject(prefs.getString("edit:pause",raw)).optBoolean("paused");
+                halted=paused;
+                ring.invalidate();
+                String remainingText=paused&&!waiting?pausedRemaining(config):"";
+                remainingLabel.setText(remainingText);
+                remainingLabel.setVisibility(remainingText.isEmpty()?View.GONE:View.VISIBLE);
+                JSONArray rows=config.optJSONArray("albums");
+                if(!profile.equals(config.optString("id"))){draft.clear();profile=config.optString("id");}
+                rebuildFolderData(rows,config.optJSONObject("remaining"));
+            }catch(JSONException ignored){}
+        }else if(coverVer!=lastCoverVer){
+            lastCoverVer=coverVer;
+            refreshFolderPreviewThumbs();
+            if(tab==2 && foldersAdapter!=null && foldersLayoutManager!=null && !folderRows.isEmpty()){
+                int f=Math.max(0,foldersLayoutManager.findFirstVisibleItemPosition());
+                int l=Math.min(folderRows.size()-1,foldersLayoutManager.findLastVisibleItemPosition());
+                if(l>=f)foldersAdapter.notifyItemRangeChanged(f,l-f+1,"cover");
+            }
+        }
     }
 
     GradientDrawable round(int fill,int edge,int stroke,int radius){
@@ -1067,23 +1279,22 @@ public class MainActivity extends Activity {
             JSONObject changes=new JSONObject(prefs.getString("usbPending","{}")).optJSONObject("selections");
             return changes==null?a.optBoolean("selected"):changes.optBoolean(a.getString("id"),a.optBoolean("selected"));
         }
-        return new JSONObject(prefs.getString("edit:"+a.getString("id"),a.toString())).getBoolean("selected");
+        String editRaw=prefs.getString("edit:"+a.getString("id"),null);
+        if(editRaw==null)return a.optBoolean("selected");
+        return new JSONObject(editRaw).getBoolean("selected");
     }
     void selectAll(){
-        try{
-            JSONArray rows=new JSONObject(configText()).getJSONArray("albums");
-            boolean on=all.getText().equals("Chọn tất cả");
-            draft.clear();
-            for(int i=0;i<rows.length();i++){
-                JSONObject a=rows.getJSONObject(i);
-                if(pending(a)!=on)draft.put(a.getString("id"),on);
-            }
-            rendered=null;render();
-        }catch(JSONException ignored){}
+        boolean on=all.getText().equals("Chọn tất cả");
+        draft.clear();
+        for(FolderRow r:folderRows){
+            if(r.current!=on)draft.put(r.id,on);
+        }
+        updateFolderSummary();
+        if(foldersAdapter!=null)foldersAdapter.notifyItemRangeChanged(0,folderRows.size());
     }
     void saveFolders(){
         try{
-            JSONObject config=new JSONObject(configText());
+            JSONObject config=parsedConfig(configText());
             if(!profile.equals(config.optString("id")))return;
             if(cableConfig()){
                 if(!sendCable(config,draft,config.optBoolean("paused")))return;
@@ -1092,6 +1303,7 @@ public class MainActivity extends Activity {
                 for(var e:draft.entrySet())edit.putString("edit:"+e.getKey(),new JSONObject()
                     .put("revision",config.getInt("revision")).put("album",e.getKey()).put("selected",e.getValue()).toString());
                 edit.apply();
+                editSeq++;
                 start();
             }
             go(0);
@@ -1103,87 +1315,178 @@ public class MainActivity extends Activity {
         t.setPadding(0,dp(2),0,0);t.setSingleLine(true);t.setEllipsize(TextUtils.TruncateAt.END);
         return t;
     }
-    void drawFolders(JSONArray rows,JSONObject counts)throws JSONException{
-        int count=rows==null?0:rows.length(),selected=0;
+    void rebuildFolderData(JSONArray rows,JSONObject counts)throws JSONException{
+        folderRows.clear();
+        int count=rows==null?0:rows.length();
         all.setVisibility(count==0?View.GONE:View.VISIBLE);
         save.setVisibility(count==0?View.GONE:View.VISIBLE);
         if(cableConfig())pcInfo.setText(prefs.contains("usbPending")?"Đang chờ PC xác nhận…":prefs.getString("usbError",prefs.contains("usbTrusted")?"USB · Dùng chung lựa chọn với PC":"Mở trang chính để thiết lập USB."));
         else pcInfo.setText("PC đã ghép có thể xem ảnh thu nhỏ khi mở quản lý.\n"+prefs.getString("vault","Chưa ghép nối"));
-        totalSize.setText("");selection.setProgress(0);
-        if(count==0){choice.setText("");folderInfo.setText("Thư mục sao lưu");preview.removeAllViews();summary.setText("Chưa có thư mục được cấp quyền.");return;}
-        int cols=Math.max(2,(getResources().getConfiguration().screenWidthDp-24)/170);
-        long bytes=0,savedBytes=0;int savedCount=0;
-        preview.removeAllViews();
-        LinearLayout row=null;
-        int blue=Color.rgb(0,101,195);
+        if(count==0){
+            totalSize.setText("");selection.setProgress(0);choice.setText("");
+            folderInfo.setText("Thư mục sao lưu");preview.removeAllViews();
+            summary.setText("Chưa có thư mục được cấp quyền.");
+            if(foldersAdapter!=null)foldersAdapter.notifyDataSetChanged();
+            return;
+        }
+        boolean isCable=cableConfig();
+        JSONObject usbChanges=isCable?new JSONObject(prefs.getString("usbPending","{}")).optJSONObject("selections"):null;
         for(int i=0;i<count;i++){
-            if(i%cols==0){row=new LinearLayout(this);albums.addView(row);}
             JSONObject a=rows.getJSONObject(i);
             String id=a.getString("id"),path=a.getString("name");
-            boolean current=pending(a),on=draft.getOrDefault(id,current);
-            if(on){selected++;bytes+=a.getLong("bytes");}
-            if(current){savedCount++;savedBytes+=a.getLong("bytes");}
-            LinearLayout tile=column();
-            LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(0,-2,1);
-            layout.setMargins(dp(5),dp(6),dp(5),dp(6));row.addView(tile,layout);
-            tile.setPadding(dp(10),dp(10),dp(10),dp(10));
-            tile.setBackground(round(Color.WHITE,on?blue:0xffdfe6ee,on?2:1,13));
-            FrameLayout photo=new FrameLayout(this);
-            tile.addView(photo,new LinearLayout.LayoutParams(-1,dp(110)));
-            photo.setBackground(round(0xffe4ebf3,0,0,9));photo.setClipToOutline(true);
-            Bitmap bitmap=SyncService.allowed(this)?FolderCovers.image(id):null;
-            ImageView img=new ImageView(this);
-            if(bitmap!=null){img.setImageBitmap(bitmap);img.setScaleType(ImageView.ScaleType.CENTER_CROP);}
-            else {img.setImageResource(android.R.drawable.ic_menu_gallery);img.setScaleType(ImageView.ScaleType.CENTER);}
-            photo.addView(img,new FrameLayout.LayoutParams(-1,-1));
-            TextView mark=new TextView(this);
-            mark.setGravity(Gravity.CENTER);mark.setTextColor(Color.WHITE);mark.setText(on?"✓":"");
-            mark.setBackground(round(on?blue:0xeaffffff,on?Color.WHITE:0xff64809c,2,14));
-            FrameLayout.LayoutParams pos=new FrameLayout.LayoutParams(dp(23),dp(23),Gravity.TOP|Gravity.END);
-            pos.setMargins(0,dp(4),dp(4),0);photo.addView(mark,pos);
-            String name=new java.io.File(path).getName();
-            caption(tile,name.isEmpty()?"Thư mục gốc":name,15).setTypeface(Typeface.DEFAULT_BOLD);
-            JSONObject stats=counts==null?null:counts.optJSONObject(id);
-            int remaining=stats==null?a.getInt("count"):stats.optInt("count");
-            boolean estimated=stats==null||stats.optBoolean("estimated");
-            boolean complete=remaining==0&&(!estimated||cableConfig()&&stats!=null&&!stats.optBoolean("mismatch"));
-            String progress=complete?"Đã sao lưu toàn bộ":
-                "Còn "+(estimated?"≈ ":"")+String.format("%,d",remaining)+" mục";
-            if(!complete){
-                LinearLayout countRow=row(tile);
-                TextView left=caption(countRow,"Còn",13);left.setTextColor(muted);expand(left);
-                TextView right=caption(countRow,(estimated?"≈ ":"")+String.format("%,d",remaining),13);
-                right.setTextColor(muted);
+            boolean current;
+            if(isCable){
+                current=usbChanges==null?a.optBoolean("selected"):usbChanges.optBoolean(id,a.optBoolean("selected"));
             }else{
-                TextView countLabel=caption(tile,progress,12);
-                countLabel.setTextColor(complete?0xff107653:muted);
-                if(complete&&on){
-                    photo.setForeground(round(Color.TRANSPARENT,0xff21b96a,2,9));
-                    TextView badge=caption(tile,"✓  Đã chọn",11);
-                    badge.setBackground(round(blue,0,0,12));badge.setTextColor(Color.WHITE);
-                    badge.setPadding(dp(8),dp(2),dp(8),dp(2));
-                    badge.setLayoutParams(new LinearLayout.LayoutParams(-2,-2));
-                }
+                String er=prefs.getString("edit:"+id,null);
+                current=er==null?a.optBoolean("selected"):new JSONObject(er).optBoolean("selected",a.optBoolean("selected"));
             }
-            if(current&&bitmap!=null&&preview.getChildCount()<3){
-                ImageView mini=new ImageView(this);mini.setImageBitmap(bitmap);
-                mini.setBackground(round(Color.WHITE,0,0,6));mini.setClipToOutline(true);
-                preview.addView(mini,dp(24),dp(24));
-            }
-            String detail=id+"\n"+progress+" · Tổng "+a.getInt("count")+" mục · "+size(a.getLong("bytes"));
-            tile.setTooltipText(detail);
-            tile.setContentDescription(path+", "+progress+", "+(on?"đã chọn":"chưa chọn"));
-            tile.setOnClickListener(v->{
-                if(current==on)draft.put(id,!on);else draft.remove(id);
-                rendered=null;render();
-            });
+            long b=a.getLong("bytes");
+            int tc=a.getInt("count");
+            int slash=path.lastIndexOf('/');
+            String name=slash>=0&&slash<path.length()-1?path.substring(slash+1):new java.io.File(path).getName();
+            if(name.isEmpty())name="Thư mục gốc";
+            JSONObject stats=counts==null?null:counts.optJSONObject(id);
+            int remaining=stats==null?tc:stats.optInt("count");
+            boolean estimated=stats==null||stats.optBoolean("estimated");
+            boolean complete=remaining==0&&(!estimated||isCable&&stats!=null&&!stats.optBoolean("mismatch"));
+            String countRight=(estimated?"≈ ":"")+String.format("%,d",remaining);
+            String progress=complete?"Đã sao lưu toàn bộ":"Còn "+countRight+" mục";
+            String detail=id+"\n"+progress+" · Tổng "+tc+" mục · "+size(b);
+            folderRows.add(new FolderRow(id,path,name,b,tc,current,complete,progress,countRight,detail));
         }
-        for(int j=count%cols;j>0&&j<cols;j++)row.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));
+        updateFolderSummary();
+        refreshFolderPreviewThumbs();
+        if(foldersAdapter!=null)foldersAdapter.notifyDataSetChanged();
+    }
+    void updateFolderSummary(){
+        int count=folderRows.size(),selected=0,savedCount=0;
+        long bytes=0,savedBytes=0;
+        for(FolderRow r:folderRows){
+            boolean on=draft.getOrDefault(r.id,r.current);
+            if(on){selected++;bytes+=r.bytes;}
+            if(r.current){savedCount++;savedBytes+=r.bytes;}
+        }
         all.setText(selected==count?"Bỏ chọn tất cả":"Chọn tất cả");
         save.setEnabled(!draft.isEmpty());save.setAlpha(draft.isEmpty()?0.55f:1);
         summary.setText("Đã chọn "+selected+"/"+count+" thư mục");
-        totalSize.setText(size(bytes));selection.setMax(count);selection.setProgress(selected);
+        totalSize.setText(size(bytes));selection.setMax(Math.max(1,count));selection.setProgress(selected);
         lines(choice,"Đã chọn "+selected+" thư mục","Tổng "+size(bytes));
         lines(folderInfo,"Thư mục sao lưu","Đã chọn "+savedCount+"/"+count+"  ·  "+size(savedBytes));
+    }
+    void refreshFolderPreviewThumbs(){
+        preview.removeAllViews();
+        if(!SyncService.allowed(this))return;
+        for(FolderRow r:folderRows){
+            if(!r.current)continue;
+            Bitmap bitmap=FolderCovers.image(r.id);
+            if(bitmap!=null){
+                ImageView mini=new ImageView(this);mini.setImageBitmap(bitmap);
+                mini.setBackground(round(Color.WHITE,0,0,6));mini.setClipToOutline(true);
+                preview.addView(mini,dp(24),dp(24));
+                if(preview.getChildCount()>=3)break;
+            }
+        }
+    }
+    final class FolderVH extends RecyclerView.ViewHolder {
+        final LinearLayout tile,countRow;
+        final FrameLayout photo;
+        final ImageView img;
+        final TextView mark,nameView,countRight,completeLabel,selectedBadge;
+        FolderVH(LinearLayout tile,FrameLayout photo,ImageView img,TextView mark,TextView nameView,
+                 LinearLayout countRow,TextView countRight,TextView completeLabel,TextView selectedBadge){
+            super(tile);
+            this.tile=tile;this.photo=photo;this.img=img;this.mark=mark;this.nameView=nameView;
+            this.countRow=countRow;this.countRight=countRight;this.completeLabel=completeLabel;this.selectedBadge=selectedBadge;
+        }
+    }
+    final class FolderAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
+        private final int tileBlue=Color.rgb(0,101,195);
+        @Override public int getItemViewType(int pos){return pos>=folderRows.size()?1:0;}
+        @Override public int getItemCount(){return folderRows.size()+1;}
+        @Override public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent,int viewType){
+            if(viewType==1){
+                FrameLayout wrap=new FrameLayout(MainActivity.this);
+                RecyclerView.LayoutParams lp=new RecyclerView.LayoutParams(-1,-2);
+                lp.setMargins(dp(2),dp(8),dp(2),dp(8));
+                wrap.setLayoutParams(lp);
+                if(pcInfo.getParent() instanceof ViewGroup old)old.removeView(pcInfo);
+                wrap.addView(pcInfo,new FrameLayout.LayoutParams(-1,-2));
+                return new RecyclerView.ViewHolder(wrap){};
+            }
+            LinearLayout tile=column();
+            RecyclerView.LayoutParams layout=new RecyclerView.LayoutParams(-1,-2);
+            layout.setMargins(dp(5),dp(6),dp(5),dp(6));
+            tile.setLayoutParams(layout);
+            tile.setPadding(dp(10),dp(10),dp(10),dp(10));
+            FrameLayout photo=new FrameLayout(MainActivity.this);
+            tile.addView(photo,new LinearLayout.LayoutParams(-1,dp(110)));
+            photo.setBackground(round(0xffe4ebf3,0,0,9));photo.setClipToOutline(true);
+            ImageView img=new ImageView(MainActivity.this);
+            photo.addView(img,new FrameLayout.LayoutParams(-1,-1));
+            TextView mark=new TextView(MainActivity.this);
+            mark.setGravity(Gravity.CENTER);mark.setTextColor(Color.WHITE);
+            FrameLayout.LayoutParams pos=new FrameLayout.LayoutParams(dp(23),dp(23),Gravity.TOP|Gravity.END);
+            pos.setMargins(0,dp(4),dp(4),0);photo.addView(mark,pos);
+            TextView nameView=caption(tile,"",15);nameView.setTypeface(Typeface.DEFAULT_BOLD);
+            LinearLayout countRow=row(tile);
+            TextView left=caption(countRow,"Còn",13);left.setTextColor(muted);expand(left);
+            TextView countRight=caption(countRow,"",13);countRight.setTextColor(muted);
+            TextView completeLabel=caption(tile,"",12);completeLabel.setTextColor(0xff107653);
+            TextView selectedBadge=caption(tile,"✓  Đã chọn",11);
+            selectedBadge.setBackground(round(tileBlue,0,0,12));selectedBadge.setTextColor(Color.WHITE);
+            selectedBadge.setPadding(dp(8),dp(2),dp(8),dp(2));
+            selectedBadge.setLayoutParams(new LinearLayout.LayoutParams(-2,-2));
+            return new FolderVH(tile,photo,img,mark,nameView,countRow,countRight,completeLabel,selectedBadge);
+        }
+        @Override public void onBindViewHolder(RecyclerView.ViewHolder holder,int position,List<Object> payloads){
+            if(holder instanceof FolderVH vh && !payloads.isEmpty() && payloads.contains("cover") && position<folderRows.size()){
+                bindCover(vh,folderRows.get(position));
+                return;
+            }
+            onBindViewHolder(holder,position);
+        }
+        @Override public void onBindViewHolder(RecyclerView.ViewHolder holder,int position){
+            if(!(holder instanceof FolderVH vh)||position>=folderRows.size())return;
+            FolderRow r=folderRows.get(position);
+            boolean on=draft.getOrDefault(r.id,r.current);
+            vh.tile.setBackground(round(Color.WHITE,on?tileBlue:0xffdfe6ee,on?2:1,13));
+            vh.mark.setText(on?"✓":"");
+            vh.mark.setBackground(round(on?tileBlue:0xeaffffff,on?Color.WHITE:0xff64809c,2,14));
+            vh.nameView.setText(r.name);
+            if(!r.complete){
+                vh.countRow.setVisibility(View.VISIBLE);
+                vh.countRight.setText(r.countRight);
+                vh.completeLabel.setVisibility(View.GONE);
+                vh.selectedBadge.setVisibility(View.GONE);
+                vh.photo.setForeground(null);
+            }else{
+                vh.countRow.setVisibility(View.GONE);
+                vh.completeLabel.setVisibility(View.VISIBLE);
+                vh.completeLabel.setText(r.progress);
+                if(on){
+                    vh.photo.setForeground(round(Color.TRANSPARENT,0xff21b96a,2,9));
+                    vh.selectedBadge.setVisibility(View.VISIBLE);
+                }else{
+                    vh.photo.setForeground(null);
+                    vh.selectedBadge.setVisibility(View.GONE);
+                }
+            }
+            bindCover(vh,r);
+            vh.tile.setTooltipText(r.detail);
+            vh.tile.setContentDescription(r.path+", "+r.progress+", "+(on?"đã chọn":"chưa chọn"));
+            vh.tile.setOnClickListener(v->{
+                boolean curOn=draft.getOrDefault(r.id,r.current);
+                if(r.current==curOn)draft.put(r.id,!curOn);else draft.remove(r.id);
+                updateFolderSummary();
+                int idx=vh.getBindingAdapterPosition();
+                if(idx>=0)notifyItemChanged(idx);
+            });
+        }
+        private void bindCover(FolderVH vh,FolderRow r){
+            Bitmap bitmap=SyncService.allowed(MainActivity.this)?FolderCovers.image(r.id):null;
+            if(bitmap!=null){vh.img.setImageBitmap(bitmap);vh.img.setScaleType(ImageView.ScaleType.CENTER_CROP);}
+            else{vh.img.setImageResource(android.R.drawable.ic_menu_gallery);vh.img.setScaleType(ImageView.ScaleType.CENTER);}
+        }
     }
 }

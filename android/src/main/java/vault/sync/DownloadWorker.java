@@ -50,6 +50,15 @@ final class DownloadWorker {
         return c.checkSelfPermission(READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
+    // Shared bounded MediaStore SHA-256 cache used by DownloadWorker, UsbDownloadReceiver, and LibraryTabView.
+    static final ConcurrentHashMap<String, String> HASH_CACHE = new ConcurrentHashMap<>();
+
+    static void cacheHash(String cacheKey, String sha256) {
+        if (cacheKey == null || sha256 == null) return;
+        if (HASH_CACHE.size() > 8000) HASH_CACHE.clear();
+        HASH_CACHE.put(cacheKey, sha256.toLowerCase(Locale.ROOT));
+    }
+
     static Set<String> findExistingHashesOnDevice(Context ctx, Map<String, Long> shaToSize) {
         Set<String> matched = new HashSet<>();
         if (shaToSize == null || shaToSize.isEmpty() || !hasFullMediaReadPermission(ctx)) return matched;
@@ -57,8 +66,9 @@ final class DownloadWorker {
         Set<String> wantedHashes = new HashSet<>();
         for (String h : shaToSize.keySet()) wantedHashes.add(h.toLowerCase(Locale.ROOT));
         ContentResolver resolver = ctx.getContentResolver();
-        byte[] buf = new byte[64 * 1024];
-        String[] cols = {_ID, SIZE, VOLUME_NAME, MediaStore.Files.FileColumns.MEDIA_TYPE};
+        byte[] buf = new byte[128 * 1024];
+        String[] cols = {_ID, SIZE, DATE_MODIFIED, VOLUME_NAME, MediaStore.Files.FileColumns.MEDIA_TYPE};
+        boolean canRequireOriginal = ctx.checkSelfPermission(ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED;
         try (Cursor c = resolver.query(
                 MediaStore.Files.getContentUri("external"),
                 cols,
@@ -70,33 +80,39 @@ final class DownloadWorker {
                 long sz = c.getLong(1);
                 if (!wantedSizes.contains(sz)) continue;
                 long id = c.getLong(0);
-                String vol = c.getString(2);
-                int mt = c.getInt(3);
-                Uri base = mt == 1
-                    ? MediaStore.Images.Media.getContentUri(vol)
-                    : MediaStore.Video.Media.getContentUri(vol);
-                Uri uri = ContentUris.withAppendedId(base, id);
-                if (ctx.checkSelfPermission(ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-                    uri = MediaStore.setRequireOriginal(uri);
-                }
-                try (InputStream in = resolver.openInputStream(uri)) {
-                    if (in == null) continue;
-                    MessageDigest md = MessageDigest.getInstance("SHA-256");
-                    long total = 0;
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        md.update(buf, 0, n);
-                        total += n;
-                        if (total > sz) break;
+                long mod = c.getLong(2);
+                String vol = c.getString(3);
+                int mt = c.getInt(4);
+                String cacheKey = vol + "/" + id + ":" + sz + ":" + mod;
+                String hash = HASH_CACHE.get(cacheKey);
+                if (hash == null) {
+                    Uri base = mt == 1
+                        ? MediaStore.Images.Media.getContentUri(vol)
+                        : MediaStore.Video.Media.getContentUri(vol);
+                    Uri uri = ContentUris.withAppendedId(base, id);
+                    if (canRequireOriginal) {
+                        uri = MediaStore.setRequireOriginal(uri);
                     }
-                    if (total == sz) {
-                        String hash = Lan.hex(md.digest());
-                        if (wantedHashes.contains(hash)) {
-                            matched.add(hash);
-                            if (matched.size() == wantedHashes.size()) break;
+                    try (InputStream in = resolver.openInputStream(uri)) {
+                        if (in == null) continue;
+                        MessageDigest md = MessageDigest.getInstance("SHA-256");
+                        long total = 0;
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            md.update(buf, 0, n);
+                            total += n;
+                            if (total > sz) break;
                         }
-                    }
-                } catch (Exception ignored) {}
+                        if (total == sz) {
+                            hash = Lan.hex(md.digest());
+                            cacheHash(cacheKey, hash);
+                        }
+                    } catch (Exception ignored) {}
+                }
+                if (hash != null && wantedHashes.contains(hash)) {
+                    matched.add(hash);
+                    if (matched.size() == wantedHashes.size()) break;
+                }
             }
         } catch (Exception ignored) {}
         return matched;
@@ -104,25 +120,40 @@ final class DownloadWorker {
 
     private final SyncService service;
     private final SharedPreferences prefs;
-    private final Map<String, String> hashCache = new HashMap<>();
-    private final byte[] ioBuffer = new byte[128 * 1024];
+    private final Object ackLock = new Object();
 
     DownloadWorker(SyncService service, SharedPreferences prefs) {
         this.service = service;
         this.prefs = prefs;
     }
 
-    static boolean isReceiveAllowed(SharedPreferences prefs) {
+    private static String receiveAllowedKey(SharedPreferences prefs) {
         String pin = prefs.getString("pin", "");
-        if (pin.isEmpty()) return false;
-        return prefs.getBoolean("receiveAllowed:" + pin, false);
+        if (!pin.isEmpty()) return "receiveAllowed:" + pin;
+        String usbTrusted = prefs.getString("usbTrusted", "");
+        if (!usbTrusted.isEmpty()) return "receiveAllowed:usb:" + usbTrusted;
+        return null;
+    }
+
+    static boolean isReceiveAllowed(SharedPreferences prefs) {
+        String key = receiveAllowedKey(prefs);
+        if (key == null) return false;
+        if (prefs.contains(key)) return prefs.getBoolean(key, false);
+        String usbTrusted = prefs.getString("usbTrusted", "");
+        if (!usbTrusted.isEmpty()) {
+            return prefs.getBoolean("receiveAllowed:usb:" + usbTrusted, false);
+        }
+        return false;
     }
 
     static void setReceiveAllowed(SharedPreferences prefs, boolean allowed) {
         String pin = prefs.getString("pin", "");
-        if (!pin.isEmpty()) {
-            prefs.edit().putBoolean("receiveAllowed:" + pin, allowed).apply();
-        }
+        String usbTrusted = prefs.getString("usbTrusted", "");
+        if (pin.isEmpty() && usbTrusted.isEmpty()) return;
+        SharedPreferences.Editor ed = prefs.edit();
+        if (!pin.isEmpty()) ed.putBoolean("receiveAllowed:" + pin, allowed);
+        if (!usbTrusted.isEmpty()) ed.putBoolean("receiveAllowed:usb:" + usbTrusted, allowed);
+        ed.apply();
     }
 
     static long freeStorageBytes() {
@@ -167,29 +198,44 @@ final class DownloadWorker {
     }
 
     void flushPendingAcks(Lan lan) throws Exception {
-        String raw = prefs.getString("dlPendingAcks", "[]");
-        JSONArray arr = new JSONArray(raw);
-        if (arr.length() == 0) return;
-        JSONArray remaining = new JSONArray();
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject ack = arr.getJSONObject(i);
-            try {
-                lan.post("download/ack", ack);
-            } catch (IOException e) {
-                for (int j = i; j < arr.length(); j++) remaining.put(arr.getJSONObject(j));
-                prefs.edit().putString("dlPendingAcks", remaining.toString()).apply();
-                throw e;
+        List<JSONObject> snapshot = new ArrayList<>();
+        synchronized (ackLock) {
+            JSONArray arr = new JSONArray(prefs.getString("dlPendingAcks", "[]"));
+            if (arr.length() == 0) return;
+            for (int i = 0; i < arr.length(); i++) {
+                snapshot.add(arr.getJSONObject(i));
             }
         }
-        prefs.edit().putString("dlPendingAcks", "[]").apply();
+        int sentCount = 0;
+        try {
+            for (JSONObject ack : snapshot) {
+                lan.post("download/ack", ack);
+                sentCount++;
+            }
+        } finally {
+            if (sentCount > 0) {
+                synchronized (ackLock) {
+                    try {
+                        JSONArray current = new JSONArray(prefs.getString("dlPendingAcks", "[]"));
+                        JSONArray remaining = new JSONArray();
+                        for (int j = sentCount; j < current.length(); j++) {
+                            remaining.put(current.getJSONObject(j));
+                        }
+                        prefs.edit().putString("dlPendingAcks", remaining.toString()).apply();
+                    } catch (JSONException ignored) {}
+                }
+            }
+        }
     }
 
     void enqueueAck(JSONObject ack) {
-        try {
-            JSONArray arr = new JSONArray(prefs.getString("dlPendingAcks", "[]"));
-            arr.put(ack);
-            prefs.edit().putString("dlPendingAcks", arr.toString()).apply();
-        } catch (JSONException ignored) {}
+        synchronized (ackLock) {
+            try {
+                JSONArray arr = new JSONArray(prefs.getString("dlPendingAcks", "[]"));
+                arr.put(ack);
+                prefs.edit().putString("dlPendingAcks", arr.toString()).apply();
+            } catch (JSONException ignored) {}
+        }
     }
 
     void handlePreflight(Lan lan, String preflightId) throws Exception {
@@ -235,14 +281,16 @@ final class DownloadWorker {
                 String vol = c.getString(3);
                 int mt = c.getInt(4);
                 String cacheKey = vol + "/" + id + ":" + sz + ":" + mod;
-                String hash = hashCache.get(cacheKey);
+                String hash = HASH_CACHE.get(cacheKey);
                 if (hash == null) {
                     Uri base = mt == 1
                         ? MediaStore.Images.Media.getContentUri(vol)
                         : MediaStore.Video.Media.getContentUri(vol);
                     Uri uri = MediaStore.setRequireOriginal(ContentUris.withAppendedId(base, id));
                     hash = computeUriSha256(resolver, uri, sz);
-                    if (hash != null) hashCache.put(cacheKey, hash);
+                    if (hash != null) {
+                        cacheHash(cacheKey, hash);
+                    }
                 }
                 if (hash != null && wantedHashes.contains(hash)) {
                     matched.add(hash);
@@ -263,10 +311,11 @@ final class DownloadWorker {
         try (InputStream in = resolver.openInputStream(uri)) {
             if (in == null) return null;
             MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[128 * 1024];
             long total = 0;
             int n;
-            while ((n = in.read(ioBuffer)) > 0) {
-                md.update(ioBuffer, 0, n);
+            while ((n = in.read(buf)) > 0) {
+                md.update(buf, 0, n);
                 total += n;
                 if (total > expectedSize) return null;
             }
@@ -396,6 +445,7 @@ final class DownloadWorker {
         int sessionDownloaded = 0;
         int sessionErrors = 0;
         Set<String> albumNames = existingAlbumDisplayNames();
+        byte[] streamBuf = new byte[256 * 1024];
 
         for (int i = 0; i < items.length(); i++) {
             if (hasPendingControl()) {
@@ -470,6 +520,7 @@ final class DownloadWorker {
             Uri pendingUri = null;
             HttpsURLConnection conn = null;
             boolean published = false;
+            boolean keepAliveOk = false;
             try {
                 pendingUri = resolver.insert(collection, values);
                 if (pendingUri == null) throw new IOException("Không tạo được mục MediaStore trong Pictures/LocalVault/");
@@ -482,12 +533,12 @@ final class DownloadWorker {
                      OutputStream out = resolver.openOutputStream(pendingUri, "w")) {
                     if (out == null) throw new IOException("Không mở được luồng ghi MediaStore");
                     int n;
-                    while ((n = in.read(ioBuffer)) > 0) {
+                    while ((n = in.read(streamBuf)) > 0) {
                         if (hasPendingControl() || (!phoneInitiated && !isReceiveAllowed(prefs)) || Thread.currentThread().isInterrupted()) {
                             throw new InterruptedIOException("Đã dừng tải xuống");
                         }
-                        out.write(ioBuffer, 0, n);
-                        md.update(ioBuffer, 0, n);
+                        out.write(streamBuf, 0, n);
+                        md.update(streamBuf, 0, n);
                         written += n;
                         sessionBytes += n;
                         long now = SystemClock.elapsedRealtime();
@@ -512,6 +563,7 @@ final class DownloadWorker {
                     }
                     out.flush();
                 }
+                keepAliveOk = true;
 
                 if (written != size) {
                     throw new IOException("Thiếu dữ liệu (" + written + "/" + size + " byte)");
@@ -536,7 +588,7 @@ final class DownloadWorker {
                 } catch (Exception ignored) {}
 
                 String androidMediaId = MediaStore.VOLUME_EXTERNAL_PRIMARY + "/" + mediaId;
-                hashCache.put(androidMediaId + ":" + size + ":" + modifiedSec, sha256);
+                cacheHash(androidMediaId + ":" + size + ":" + modifiedSec, sha256);
 
                 JSONObject ack = new JSONObject()
                     .put("jobId", jobId)
@@ -579,8 +631,13 @@ final class DownloadWorker {
                 } catch (Exception ignored) {}
             } catch (IOException ioEx) {
                 cleanupPending(resolver, pendingUri, published);
-                // If network error, do not mark item permanently failed — rethrow so SyncService reconnects & resumes!
-                if (ioEx instanceof java.net.SocketException || ioEx instanceof java.net.SocketTimeoutException || ioEx instanceof EOFException) {
+                // If network error (including TLS drop on Wi-Fi disconnect), do not mark item permanently failed — rethrow so SyncService reconnects & resumes!
+                if (ioEx instanceof java.net.SocketException
+                    || ioEx instanceof java.net.SocketTimeoutException
+                    || ioEx instanceof javax.net.ssl.SSLException
+                    || ioEx instanceof java.net.UnknownHostException
+                    || ioEx instanceof java.net.ProtocolException
+                    || ioEx instanceof EOFException) {
                     throw ioEx;
                 }
                 activeDownloadHashes.remove(sha256);
@@ -593,7 +650,7 @@ final class DownloadWorker {
                     flushPendingAcks(lan);
                 } catch (Exception ignored) {}
             } finally {
-                if (conn != null) conn.disconnect();
+                if (conn != null && !keepAliveOk) conn.disconnect();
             }
         }
 
@@ -633,6 +690,23 @@ final class DownloadWorker {
                 SyncService.dirty = true;
             }
         }
+    }
+
+    void cleanupStalePendingMedia() {
+        if (live != null && ("running".equals(live.status()) || "queued".equals(live.status()))) return;
+        try {
+            ContentResolver resolver = service.getContentResolver();
+            long cutoffSec = (System.currentTimeMillis() - 10 * 60_000L) / 1000L;
+            Uri[] collections = {
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            };
+            String sel = IS_PENDING + "=1 AND " + RELATIVE_PATH + " IN (?, ?) AND " + DATE_MODIFIED + "<?";
+            String[] args = {ALBUM_RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/LocalVault", Long.toString(cutoffSec)};
+            for (Uri col : collections) {
+                try { resolver.delete(col, sel, args); } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {}
     }
 
     private void cleanupPending(ContentResolver resolver, Uri uri, boolean published) {

@@ -317,13 +317,12 @@ public sealed class AppUpdateService
             $oldApp = Join-Path $vaultRoot ('app_old_tmp_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
             $stagingApp = Join-Path $vaultRoot ('app_updating_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 
-            $swapped = $false
+            $movedOld = $false
             try {
                 New-Item -ItemType Directory -Path $stagingApp -Force | Out-Null
                 Copy-Item (Join-Path $srcApp '*') $stagingApp -Recurse -Force
 
                 if (Test-Path $appDir) {
-                    $movedOld = $false
                     for ($retry = 0; $retry -lt 8; $retry++) {
                         try {
                             Move-Item $appDir $oldApp -Force
@@ -336,7 +335,6 @@ public sealed class AppUpdateService
                     if (-not $movedOld) { throw "Không thể di chuyển thư mục app cũ (đang bị khóa bởi tiến trình khác)." }
                 }
                 Move-Item $stagingApp $appDir -Force
-                $swapped = $true
 
                 if ($srcModels -and (Test-Path $srcModels)) {
                     $dstModels = Join-Path $vaultRoot 'models'
@@ -357,7 +355,7 @@ public sealed class AppUpdateService
                     if ($logDir) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
                     Add-Content -Path $errorLog -Value ("[" + (Get-Date -Format 'o') + "] Update failed: " + $_.Exception.Message)
                 } catch {}
-                if ($swapped -and (Test-Path $oldApp)) {
+                if ($movedOld -and (Test-Path $oldApp)) {
                     if (Test-Path $appDir) { Remove-Item $appDir -Recurse -Force -ErrorAction SilentlyContinue }
                     Move-Item $oldApp $appDir -Force -ErrorAction SilentlyContinue
                 }

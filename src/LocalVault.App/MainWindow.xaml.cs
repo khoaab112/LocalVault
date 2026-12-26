@@ -608,6 +608,10 @@ public partial class MainWindow : FluentWindow
     private DateTime _selectedMemoryDate = DateTime.Today;
     private bool _memoriesWholeMonthMode;
     private int _memoriesPickerMonth = DateTime.Today.Month;
+    private int _memoriesPickerPendingMonth = DateTime.Today.Month;
+    private int _memoriesPickerPendingDay = DateTime.Today.Day;
+    private bool _memoriesPickerPendingWholeMonth;
+    private Dictionary<int, int>? _memoriesPickerDayCounts;
     private LocalVault.Core.Data.VaultRepository.MemoriesDateSummary? _cachedMemoriesSummary;
     private int _memoriesSummaryVersion;
     private bool _updatingMemoriesReminderToggle;
@@ -1593,6 +1597,12 @@ public partial class MainWindow : FluentWindow
             ? Strings.T($"Thg {_selectedMemoryDate.Month}", $"{_selectedMemoryDate:MMM}")
             : _selectedMemoryDate.ToString("dd/MM");
 
+        bool isOtherView = _memoriesWholeMonthMode || _selectedMemoryDate.Date != DateTime.Today;
+        BtnMemoriesBackToday.Content = Strings.T($"← Về hôm nay ({DateTime.Today:dd/MM})", $"← Today ({DateTime.Today:MMM dd})");
+        BtnMemoriesBackToday.Visibility = (_currentSection == "memories" && isOtherView)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
         SectionTitle.Text = _memoriesWholeMonthMode
             ? Strings.T(
                 $"Kỷ niệm — Tháng {_selectedMemoryDate.Month} các năm trước",
@@ -1600,6 +1610,11 @@ public partial class MainWindow : FluentWindow
             : Strings.T(
                 $"Kỷ niệm — Ngày {_selectedMemoryDate.Day} tháng {_selectedMemoryDate.Month}",
                 $"Memories — {_selectedMemoryDate:MMM dd}");
+    }
+
+    private void OnMemoriesBackTodayClick(object sender, RoutedEventArgs e)
+    {
+        JumpMemoriesToMonthDay(DateTime.Today.Month, DateTime.Today.Day);
     }
 
     private void RefreshMemoriesSummaryAsync()
@@ -1797,39 +1812,79 @@ public partial class MainWindow : FluentWindow
     private void OpenMemoriesDatePicker()
     {
         _memoriesPickerMonth = _selectedMemoryDate.Month;
+        _memoriesPickerPendingMonth = _selectedMemoryDate.Month;
+        _memoriesPickerPendingDay = _selectedMemoryDate.Day;
+        _memoriesPickerPendingWholeMonth = _memoriesWholeMonthMode;
         BtnMemoriesPickerToday.Content = Strings.T("Hôm nay", "Today");
         BtnMemoriesPickerWholeMonth.Content = Strings.T($"Cả tháng {_memoriesPickerMonth}", $"All {new DateTime(2024, _memoriesPickerMonth, 1):MMM}");
+        BtnMemoriesPickerConfirm.Content = Strings.T("Xác nhận", "Confirm");
         MemoriesPickerLegend.Text = Strings.T("Có ảnh", "Has memories");
+        UpdateMemoriesPickerWholeMonthVisual();
         MemoriesDatePickerPopup.IsOpen = true;
         LoadMemoriesPickerMonth(_memoriesPickerMonth);
+    }
+
+    private void UpdateMemoriesPickerWholeMonthVisual()
+    {
+        bool wholeSelected = _memoriesPickerPendingWholeMonth && _memoriesPickerPendingMonth == _memoriesPickerMonth;
+        BtnMemoriesPickerWholeMonth.Appearance = wholeSelected
+            ? Wpf.Ui.Controls.ControlAppearance.Info
+            : Wpf.Ui.Controls.ControlAppearance.Secondary;
     }
 
     private void OnMemoriesPickerPrevMonthClick(object sender, RoutedEventArgs e)
     {
         _memoriesPickerMonth = _memoriesPickerMonth == 1 ? 12 : _memoriesPickerMonth - 1;
+        UpdateMemoriesPickerWholeMonthVisual();
         LoadMemoriesPickerMonth(_memoriesPickerMonth);
     }
 
     private void OnMemoriesPickerNextMonthClick(object sender, RoutedEventArgs e)
     {
         _memoriesPickerMonth = _memoriesPickerMonth == 12 ? 1 : _memoriesPickerMonth + 1;
+        UpdateMemoriesPickerWholeMonthVisual();
         LoadMemoriesPickerMonth(_memoriesPickerMonth);
     }
 
     private void OnMemoriesPickerTodayClick(object sender, RoutedEventArgs e)
     {
-        JumpMemoriesToMonthDay(DateTime.Today.Month, DateTime.Today.Day);
+        _memoriesPickerPendingWholeMonth = false;
+        _memoriesPickerPendingMonth = DateTime.Today.Month;
+        _memoriesPickerPendingDay = DateTime.Today.Day;
+        UpdateMemoriesPickerWholeMonthVisual();
+        if (_memoriesPickerMonth != DateTime.Today.Month)
+        {
+            _memoriesPickerMonth = DateTime.Today.Month;
+            LoadMemoriesPickerMonth(_memoriesPickerMonth);
+        }
+        else
+        {
+            RenderMemoriesPickerDaysGrid(_memoriesPickerMonth, _memoriesPickerDayCounts);
+        }
     }
 
     private void OnMemoriesPickerWholeMonthClick(object sender, RoutedEventArgs e)
     {
-        SwitchMemoriesToMonth(_memoriesPickerMonth);
+        _memoriesPickerPendingWholeMonth = true;
+        _memoriesPickerPendingMonth = _memoriesPickerMonth;
+        UpdateMemoriesPickerWholeMonthVisual();
+        RenderMemoriesPickerDaysGrid(_memoriesPickerMonth, _memoriesPickerDayCounts);
+    }
+
+    private void OnMemoriesPickerConfirmClick(object sender, RoutedEventArgs e)
+    {
+        if (_memoriesPickerPendingWholeMonth)
+            SwitchMemoriesToMonth(_memoriesPickerPendingMonth);
+        else
+            JumpMemoriesToMonthDay(_memoriesPickerPendingMonth, _memoriesPickerPendingDay);
     }
 
     private void LoadMemoriesPickerMonth(int month)
     {
+        _memoriesPickerDayCounts = null;
         MemoriesPickerMonthTitle.Text = Strings.T($"Tháng {month}", new DateTime(2024, month, 1).ToString("MMMM"));
         BtnMemoriesPickerWholeMonth.Content = Strings.T($"Cả tháng {month}", $"All {new DateTime(2024, month, 1):MMM}");
+        UpdateMemoriesPickerWholeMonthVisual();
         RenderMemoriesPickerDaysGrid(month, null);
 
         _ = Task.Run(() => _session.Repository.GetMemoriesSummaryForDate(new DateTime(2024, month, 1)))
@@ -1839,7 +1894,10 @@ public partial class MainWindow : FluentWindow
                 _ = Dispatcher.BeginInvoke(() =>
                 {
                     if (MemoriesDatePickerPopup.IsOpen && _memoriesPickerMonth == month)
-                        RenderMemoriesPickerDaysGrid(month, t.Result.MonthDayCounts);
+                    {
+                        _memoriesPickerDayCounts = t.Result.MonthDayCounts;
+                        RenderMemoriesPickerDaysGrid(month, _memoriesPickerDayCounts);
+                    }
                 });
             }, TaskScheduler.Default);
     }
@@ -1854,28 +1912,40 @@ public partial class MainWindow : FluentWindow
         for (int i = 0; i < startOffset; i++)
             MemoriesPickerDaysGrid.Children.Add(new System.Windows.Controls.Border());
 
+        var selectedBrush = CreateFrozenBrush(26, 115, 232);
+        var todayBrush = CreateFrozenBrush(Color.FromArgb(30, 26, 115, 232));
+        var hoverBrush = CreateFrozenBrush(Color.FromArgb(20, 128, 128, 128));
+
         for (int day = 1; day <= daysInMonth; day++)
         {
             int d = day;
             int count = dayCounts is not null && dayCounts.TryGetValue(d, out int c) ? c : 0;
-            bool isSelected = !_memoriesWholeMonthMode && _selectedMemoryDate.Month == month && _selectedMemoryDate.Day == d;
+            bool isSelected = !_memoriesPickerPendingWholeMonth && _memoriesPickerPendingMonth == month && _memoriesPickerPendingDay == d;
             bool isToday = DateTime.Today.Month == month && DateTime.Today.Day == d;
+
+            Brush baseBg = isSelected
+                ? selectedBrush
+                : isToday
+                    ? todayBrush
+                    : Brushes.Transparent;
 
             var cell = new System.Windows.Controls.Border
             {
-                Height = 32,
-                Margin = new Thickness(1.5),
-                CornerRadius = new CornerRadius(7),
+                Height = 44,
+                Margin = new Thickness(3),
+                CornerRadius = new CornerRadius(10),
                 Cursor = Cursors.Hand,
-                Background = isSelected
-                    ? CreateFrozenBrush(26, 115, 232)
-                    : isToday
-                        ? CreateFrozenBrush(Color.FromArgb(30, 26, 115, 232))
-                        : Brushes.Transparent,
+                Background = baseBg,
                 ToolTip = count > 0
                     ? Strings.T($"{d:00}/{month:00}: {count} kỷ niệm", $"{d:00}/{month:00}: {count} memories")
                     : $"{d:00}/{month:00}"
             };
+
+            if (!isSelected)
+            {
+                cell.MouseEnter += (_, _) => cell.Background = hoverBrush;
+                cell.MouseLeave += (_, _) => cell.Background = baseBg;
+            }
 
             var sp = new StackPanel
             {
@@ -1885,10 +1955,10 @@ public partial class MainWindow : FluentWindow
             sp.Children.Add(new System.Windows.Controls.TextBlock
             {
                 Text = d.ToString(),
-                FontSize = 12,
+                FontSize = 14.5,
                 FontWeight = (isSelected || count > 0 || isToday) ? FontWeights.SemiBold : FontWeights.Normal,
                 Foreground = isSelected ? Brushes.White : Foreground,
-                Opacity = (isSelected || count > 0 || isToday) ? 1.0 : 0.72,
+                Opacity = (isSelected || count > 0 || isToday) ? 1.0 : 0.74,
                 HorizontalAlignment = HorizontalAlignment.Center
             });
 
@@ -1896,16 +1966,23 @@ public partial class MainWindow : FluentWindow
             {
                 sp.Children.Add(new System.Windows.Shapes.Ellipse
                 {
-                    Width = 4.5,
-                    Height = 4.5,
-                    Margin = new Thickness(0, 1, 0, 0),
+                    Width = 6,
+                    Height = 6,
+                    Margin = new Thickness(0, 2, 0, 0),
                     Fill = isSelected ? Brushes.White : CreateFrozenBrush(245, 158, 11),
                     HorizontalAlignment = HorizontalAlignment.Center
                 });
             }
 
             cell.Child = sp;
-            cell.MouseLeftButtonUp += (_, _) => JumpMemoriesToMonthDay(month, d);
+            cell.MouseLeftButtonUp += (_, _) =>
+            {
+                _memoriesPickerPendingWholeMonth = false;
+                _memoriesPickerPendingMonth = month;
+                _memoriesPickerPendingDay = d;
+                UpdateMemoriesPickerWholeMonthVisual();
+                RenderMemoriesPickerDaysGrid(month, _memoriesPickerDayCounts);
+            };
             MemoriesPickerDaysGrid.Children.Add(cell);
         }
     }
@@ -1913,32 +1990,13 @@ public partial class MainWindow : FluentWindow
     private void BuildMemoriesYearChips(List<MediaItem> allMemories)
     {
         PetsFilterChipsPanel.Children.Clear();
-        bool isOtherView = _memoriesWholeMonthMode || _selectedMemoryDate.Date != DateTime.Today;
-        if (allMemories.Count == 0 && !isOtherView)
+        if (allMemories.Count == 0)
         {
             PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
             return;
         }
 
         PetsFilterChipsPanel.Visibility = Visibility.Visible;
-
-        if (isOtherView)
-        {
-            var backBtn = new Wpf.Ui.Controls.Button
-            {
-                Content = Strings.T($"← Về hôm nay ({DateTime.Today:dd/MM})", $"← Today ({DateTime.Today:MMM dd})"),
-                Padding = new Thickness(11, 5, 11, 5),
-                CornerRadius = new CornerRadius(14),
-                Margin = new Thickness(0, 0, 8, 4),
-                FontSize = 12,
-                Appearance = ControlAppearance.Secondary
-            };
-            backBtn.Click += (_, _) => JumpMemoriesToMonthDay(DateTime.Today.Month, DateTime.Today.Day);
-            PetsFilterChipsPanel.Children.Add(backBtn);
-        }
-
-        if (allMemories.Count == 0)
-            return;
 
         int currentYear = DateTime.Now.Year;
         var yearGroups = allMemories
@@ -2302,7 +2360,25 @@ public partial class MainWindow : FluentWindow
     private string BuildCurrentTimelineCacheKey()
     {
         string q = string.IsNullOrWhiteSpace(SearchBox.Text) ? string.Empty : SearchBox.Text.Trim();
-        string mapKey = _selectedMapMediaIds is { Count: > 0 } ? $"map:{_selectedMapMediaIds.Count}" : string.Empty;
+        string mapKey = string.Empty;
+        if (_selectedMapMediaIds is { Count: > 0 })
+        {
+            // LV-023: Hash actual selected IDs (order-independent) so distinct clusters with the same count never collide.
+            ulong xorHash = 0;
+            ulong sumHash = 0;
+            long minId = long.MaxValue;
+            long maxId = long.MinValue;
+            foreach (long id in _selectedMapMediaIds)
+            {
+                ulong mix = (ulong)id * 0x9E3779B97F4A7C15UL;
+                mix ^= mix >> 30;
+                xorHash ^= mix;
+                sumHash += mix;
+                if (id < minId) minId = id;
+                if (id > maxId) maxId = id;
+            }
+            mapKey = $"map:{_selectedMapMediaIds.Count}:{minId}:{maxId}:{xorHash:x16}:{sumHash:x16}";
+        }
         string memKey = _currentSection == "memories"
             ? $"mem:{_selectedMemoryDate:yyyyMMdd}:{_memoriesWholeMonthMode}:{_selectedMemoryYear}"
             : string.Empty;
@@ -2420,6 +2496,9 @@ public partial class MainWindow : FluentWindow
         BtnAlbumSort.Visibility = Visibility.Collapsed;
         BtnAddFromLibrary.Visibility = Visibility.Collapsed;
         MemoriesDatePickerHost.Visibility = _currentSection == "memories" ? Visibility.Visible : Visibility.Collapsed;
+        BtnMemoriesBackToday.Visibility = (_currentSection == "memories" && (_memoriesWholeMonthMode || _selectedMemoryDate.Date != DateTime.Today))
+            ? Visibility.Visible
+            : Visibility.Collapsed;
         MemoriesEmptyStatePanel.Visibility = Visibility.Collapsed;
         if (!isTimelineView)
             QuickFilterBar.Visibility = Visibility.Collapsed;
@@ -8901,6 +8980,11 @@ public partial class MainWindow : FluentWindow
             BtnMemoriesDatePicker.Focus();
             e.Handled = true;
         }
+        else if (e.Key == Key.Enter)
+        {
+            OnMemoriesPickerConfirmClick(sender, e);
+            e.Handled = true;
+        }
     }
 
     private void InfoDescriptionBox_LostFocus(object sender, RoutedEventArgs e) => SaveViewerDescription();
@@ -10122,20 +10206,33 @@ public partial class MainWindow : FluentWindow
 
     private void DisposeVlcOnClosing()
     {
-        var p = _vlcPlayer;
-        _vlcPlayer = null;
-        var vlc = _libVlc;
-        _libVlc = null;
+        // LV-023: Synchronize with _vlcOpLock (bounded wait) so background Stop/Play tasks cannot race native Dispose().
+        bool acquired = false;
+        try { acquired = _vlcOpLock.Wait(TimeSpan.FromSeconds(2)); } catch (ObjectDisposedException) { }
+        try
+        {
+            var p = _vlcPlayer;
+            _vlcPlayer = null;
+            var vlc = _libVlc;
+            _libVlc = null;
 
-        if (p is not null)
-        {
-            try { p.Stop(); } catch { }
-            try { p.Hwnd = IntPtr.Zero; } catch { }
-            try { p.Dispose(); } catch { }
+            if (p is not null)
+            {
+                try { p.Stop(); } catch { }
+                try { p.Hwnd = IntPtr.Zero; } catch { }
+                try { p.Dispose(); } catch { }
+            }
+            if (vlc is not null)
+            {
+                try { vlc.Dispose(); } catch { }
+            }
         }
-        if (vlc is not null)
+        finally
         {
-            try { vlc.Dispose(); } catch { }
+            if (acquired)
+            {
+                try { _vlcOpLock.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
@@ -10439,7 +10536,9 @@ public partial class MainWindow : FluentWindow
         try
         {
             var (beforeBytes, afterBytes, deleted, failed, backupBytes) = await Task.Run(() => _session.OptimizeDatabase());
-            long savedBytes = Math.Max(0, beforeBytes - afterBytes + backupBytes);
+            var (tempDeleted, tempFailed, tempBytes) = await Task.Run(() => _session.CleanupOrphanTempFiles(aggressive: true));
+            int totalFailed = failed + tempFailed;
+            long savedBytes = Math.Max(0, beforeBytes - afterBytes + backupBytes + tempBytes);
             string beforeStr = FormatStorageHuman(beforeBytes);
             string afterStr = FormatStorageHuman(afterBytes);
             string savedStr = FormatStorageHuman(savedBytes);
@@ -10455,9 +10554,9 @@ public partial class MainWindow : FluentWindow
             ModernMessageDialog.ShowInfo(
                 owner: this,
                 title: Strings.T("Tối ưu dữ liệu", "Optimize Data"),
-                headline: failed == 0
+                headline: totalFailed == 0
                     ? Strings.T("Tối ưu dữ liệu hoàn tất!", "Data optimization complete!")
-                    : Strings.T($"Không thể xóa {failed} bản sao cũ.", $"Could not delete {failed} old backups."),
+                    : Strings.T($"Không thể xóa {totalFailed} tệp cũ/tạm.", $"Could not delete {totalFailed} old/temp files."),
                 bullets: new[]
                 {
                     new ModernDialogBullet(SymbolRegular.Checkmark16, Color.FromRgb(22, 163, 74),
@@ -10466,9 +10565,12 @@ public partial class MainWindow : FluentWindow
                         Strings.T($"Tổng dung lượng đã giải phóng: {savedStr}", $"Total reclaimed: {savedStr}")),
                     new ModernDialogBullet(SymbolRegular.Database20, Color.FromRgb(109, 40, 217),
                         Strings.T($"Đã xóa {deleted} bản sao trước cập nhật ({FormatStorageHuman(backupBytes)}). Giữ tối đa 2 bản gần nhất.",
-                            $"Deleted {deleted} pre-upgrade backups ({FormatStorageHuman(backupBytes)}). Keeping up to 2 latest backups."))
+                            $"Deleted {deleted} pre-upgrade backups ({FormatStorageHuman(backupBytes)}). Keeping up to 2 latest backups.")),
+                    new ModernDialogBullet(SymbolRegular.Delete20, Color.FromRgb(234, 88, 12),
+                        Strings.T($"Đã dọn {tempDeleted} tệp tạm/staging thừa ({FormatStorageHuman(tempBytes)}).",
+                            $"Cleaned {tempDeleted} orphan temp/staging files ({FormatStorageHuman(tempBytes)})."))
                 },
-                kind: failed == 0 ? ModernDialogKind.Success : ModernDialogKind.Warning,
+                kind: totalFailed == 0 ? ModernDialogKind.Success : ModernDialogKind.Warning,
                 okText: Strings.T("Đóng", "Close"));
         }
         catch (Exception ex)

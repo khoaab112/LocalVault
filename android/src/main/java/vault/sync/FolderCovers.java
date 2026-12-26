@@ -33,17 +33,6 @@ final class FolderCovers {
         }
         return image;
     }
-    private static Bitmap lastSheet,lastPhoto;
-    static Bitmap singleImage(String id){
-        Bitmap sheet=image(id);
-        Cover cover=cache.get(id);
-        if(sheet==null||cover==null||cover.sources.size()!=4)return sheet;
-        if(lastSheet!=sheet){
-            lastSheet=sheet;
-            lastPhoto=Bitmap.createBitmap(sheet,0,0,78,78);
-        }
-        return lastPhoto;
-    }
     void cancel(){
         generation++;
         if(pending!=null)pending.cancel(true);
@@ -110,25 +99,38 @@ final class FolderCovers {
     }
     private static byte[] draw(ContentResolver resolver,List<Sample> samples){
         Bitmap sheet=Bitmap.createBitmap(160,160,Bitmap.Config.ARGB_8888);
-        Canvas canvas=new Canvas(sheet);
-        canvas.drawColor(Color.rgb(233,239,247));
-        Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
-        boolean any=false;
-        int n=samples.size()==4?78:160;
-        for(int i=0;i<samples.size();i++){
-            try{
-                Bitmap b=resolver.loadThumbnail(samples.get(i).uri,new Size(n,n),null);
-                if(b.getConfig()==Bitmap.Config.HARDWARE)b=b.copy(Bitmap.Config.ARGB_8888,false);
-                int side=Math.min(b.getWidth(),b.getHeight());
-                int x=(b.getWidth()-side)/2,y=(b.getHeight()-side)/2;
-                int left=(i%2)*82,top=(i/2)*82;
-                canvas.drawBitmap(b,new Rect(x,y,x+side,y+side),new Rect(left,top,left+n,top+n),paint);
-                any=true;
-            }catch(Exception ignored){}
+        try{
+            Canvas canvas=new Canvas(sheet);
+            canvas.drawColor(Color.rgb(233,239,247));
+            Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+            boolean any=false;
+            int n=samples.size()==4?78:160;
+            for(int i=0;i<samples.size();i++){
+                Bitmap b=null,copy=null;
+                try{
+                    b=resolver.loadThumbnail(samples.get(i).uri,new Size(n,n),null);
+                    Bitmap src=b;
+                    if(b.getConfig()==Bitmap.Config.HARDWARE){
+                        copy=b.copy(Bitmap.Config.ARGB_8888,false);
+                        src=copy;
+                    }
+                    int side=Math.min(src.getWidth(),src.getHeight());
+                    int x=(src.getWidth()-side)/2,y=(src.getHeight()-side)/2;
+                    int left=(i%2)*82,top=(i/2)*82;
+                    canvas.drawBitmap(src,new Rect(x,y,x+side,y+side),new Rect(left,top,left+n,top+n),paint);
+                    any=true;
+                }catch(Exception ignored){}
+                finally{
+                    if(copy!=null)copy.recycle();
+                    if(b!=null)b.recycle();
+                }
+            }
+            if(!any)return null;
+            ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+            sheet.compress(Bitmap.CompressFormat.JPEG,76,bytes);
+            return bytes.toByteArray();
+        }finally{
+            sheet.recycle();
         }
-        if(!any)return null;
-        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
-        sheet.compress(Bitmap.CompressFormat.JPEG,76,bytes);
-        return bytes.toByteArray();
     }
 }

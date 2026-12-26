@@ -76,12 +76,18 @@ final class LibraryClient {
     }
 
     ChunkResult fetchVideoChunk(long mediaId, long offset, int length, boolean liveVideo) throws Exception {
+        return fetchVideoChunk(mediaId, offset, length, liveVideo, null);
+    }
+
+    ChunkResult fetchVideoChunk(long mediaId, long offset, int length, boolean liveVideo, java.util.concurrent.atomic.AtomicReference<HttpsURLConnection> activeConn) throws Exception {
         JSONObject req = new JSONObject()
             .put("mediaId", mediaId)
             .put("offset", offset)
             .put("length", length)
             .put("liveVideo", liveVideo);
         HttpsURLConnection conn = requireLan().openStream("browse/stream", req);
+        if (activeConn != null) activeConn.set(conn);
+        boolean ok = false;
         try {
             String verHdr = conn.getHeaderField("X-Browse-Version");
             int ver = -1;
@@ -94,10 +100,15 @@ final class LibraryClient {
             if (totalHdr != null) {
                 try { total = Long.parseLong(totalHdr.trim()); } catch (NumberFormatException ignored) {}
             }
-            byte[] data = readAll(conn.getInputStream());
+            byte[] data;
+            try (InputStream in = conn.getInputStream()) {
+                data = readAll(in);
+            }
+            ok = true;
             return new ChunkResult(data, total, ver);
         } finally {
-            conn.disconnect();
+            if (activeConn != null) activeConn.compareAndSet(conn, null);
+            if (!ok) conn.disconnect();
         }
     }
 
@@ -115,6 +126,7 @@ final class LibraryClient {
 
     private byte[] fetchBinary(String path, JSONObject payload) throws Exception {
         HttpsURLConnection conn = requireLan().openStream(path, payload);
+        boolean ok = false;
         try {
             String verHdr = conn.getHeaderField("X-Browse-Version");
             if (verHdr != null) {
@@ -123,9 +135,14 @@ final class LibraryClient {
                     LibraryCache.ensureVersion(context, ver);
                 } catch (NumberFormatException ignored) {}
             }
-            return readAll(conn.getInputStream());
+            byte[] data;
+            try (InputStream in = conn.getInputStream()) {
+                data = readAll(in);
+            }
+            ok = true;
+            return data;
         } finally {
-            conn.disconnect();
+            if (!ok) conn.disconnect();
         }
     }
 

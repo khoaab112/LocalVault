@@ -194,9 +194,13 @@ final class UsbDownloadReceiver {
 
                     int nextDone = Math.min(totalItems, completedItems + 1);
                     long nextBytes = Math.min(totalBytes, completedBytes + size);
+                    DownloadWorker.cacheHash(androidMediaId + ":" + size + ":" + modifiedSec, sha256);
+                    DownloadWorker.completedDownloadHashes.add(sha256);
                     if (nextDone >= totalItems) {
                         DownloadWorker.live = null;
-                        service.event("Tải về điện thoại qua USB (Album LocalVault)", "done", 1, size, 0);
+                        DownloadWorker.lastDownloadCompletedAt = SystemClock.elapsedRealtime();
+                        DownloadWorker.lastDownloadCompletedCount = totalItems;
+                        service.event("Tải về điện thoại qua USB (Album LocalVault)", "done", totalItems, totalBytes, 0);
                     } else {
                         DownloadWorker.live = new DownloadWorker.LiveState(
                             jobId, "running", nextDone, totalItems, 0,

@@ -422,6 +422,22 @@ public sealed partial class PhoneStore
             string.IsNullOrEmpty(r[12]) ? null : r[12], r[13])).ToArray();
     }
 
+    public DownloadJobItem? GetDownloadJobItem(string jobId, int seq)
+    {
+        var row = Query("""
+            SELECT job_id,seq,media_id,sha256,name,relative_path,size,media_type,date_taken_ms,
+                   companion_of_media_id,state,error,android_uri,updated_utc
+            FROM phone_download_items WHERE job_id=$0 AND seq=$1 LIMIT 1
+            """, jobId, seq).FirstOrDefault();
+        if (row == null) return null;
+        return new DownloadJobItem(
+            row[0], int.Parse(row[1]), long.Parse(row[2]), row[3], row[4], row[5], long.Parse(row[6]),
+            (MediaKind)int.Parse(row[7]), long.Parse(row[8]),
+            string.IsNullOrEmpty(row[9]) ? null : long.Parse(row[9]),
+            row[10], string.IsNullOrEmpty(row[11]) ? null : row[11],
+            string.IsNullOrEmpty(row[12]) ? null : row[12], row[13]);
+    }
+
     public AuthorizedDownload AuthorizeDownloadFile(Phone phone, string jobId, int seq)
     {
         if (phone.Revoked) throw new UnauthorizedAccessException("Thiết bị đã bị thu hồi quyền.");
@@ -432,7 +448,8 @@ public sealed partial class PhoneStore
         if (jobRow[1] is not ("queued" or "running"))
             throw new InvalidOperationException($"Tác vụ đang ở trạng thái {jobRow[1]}.");
 
-        var item = GetDownloadJobItems(jobId, limit: 100000).FirstOrDefault(i => i.Seq == seq)
+        // LV-012: Direct PK lookup (O(log M)) instead of loading up to 100,000 rows per file
+        var item = GetDownloadJobItem(jobId, seq)
             ?? throw new FileNotFoundException("Không tìm thấy mục cần tải.");
         if (item.State is "cancelled" or "completed" or "skipped_existing")
             throw new InvalidOperationException($"Mục đang ở trạng thái {item.State}.");

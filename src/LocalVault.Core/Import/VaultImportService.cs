@@ -1277,6 +1277,10 @@ public sealed class VaultImportService
 
         string? movedVaultFile = null;
         long? insertedMediaId = null;
+        string? stagedAbsorbedVid = null;
+        string? absorbedOldVidFull = null;
+        string? absorbedNewLiveFull = null;
+        MediaItem? pendingAbsorbedThumbCleanup = null;
 
         try
         {
@@ -1524,9 +1528,17 @@ public sealed class VaultImportService
                         if (!string.IsNullOrEmpty(embeddedSha) &&
                             string.Equals(embeddedSha, matchedVideo.Sha256, StringComparison.OrdinalIgnoreCase))
                         {
-                            // Ảnh .jpg đã nhúng sẵn đúng đoạn MP4 (khớp SHA-256 100%) -> xóa bản .mp4 rời thừa + thumbnail dư + cập nhật import_items!
-                            SafeDeleteMediaFile(oldVidFull);
-                            SafeDeleteOrphanThumbnail(matchedVideo.ThumbnailRelativePath, matchedVideo.Id);
+                            // LV-008: Dời tạm bản .mp4 rời sang staging/purging trước commit DB; chỉ xóa thật sau khi commit xong!
+                            if (File.Exists(oldVidFull))
+                            {
+                                string purgingDir = Path.Combine(_paths.StagingDirectory, "purging");
+                                Directory.CreateDirectory(purgingDir);
+                                string staged = Path.Combine(purgingDir, $"abs_{matchedVideo.Id}_{Guid.NewGuid():N}{matchedVideo.Extension}");
+                                SafeMoveMediaFile(oldVidFull, staged);
+                                stagedAbsorbedVid = staged;
+                                absorbedOldVidFull = oldVidFull;
+                            }
+                            pendingAbsorbedThumbCleanup = matchedVideo;
                             _repo.RetargetImportItemPaths(matchedVideo.RelativePath, targetRelPath);
                             pairedLiveDurationMs = matchedVideo.DurationMs;
                             absorbedShortVideo = matchedVideo;
@@ -1537,7 +1549,9 @@ public sealed class VaultImportService
                             string newLiveStem = Path.GetFileNameWithoutExtension(targetFullPath);
                             string newLiveFull = EnsureUniquePath(Path.Combine(newLiveDir, $"{newLiveStem}_live{matchedVideo.Extension}"));
                             SafeMoveMediaFile(oldVidFull, newLiveFull);
-                            SafeDeleteOrphanThumbnail(matchedVideo.ThumbnailRelativePath, matchedVideo.Id);
+                            absorbedOldVidFull = oldVidFull;
+                            absorbedNewLiveFull = newLiveFull;
+                            pendingAbsorbedThumbCleanup = matchedVideo;
                             pairedLiveVideoRel = _paths.ToRelativePosixPath(newLiveFull);
                             _repo.RetargetImportItemPaths(matchedVideo.RelativePath, pairedLiveVideoRel);
                             pairedLiveDurationMs = matchedVideo.DurationMs;
@@ -1622,6 +1636,18 @@ public sealed class VaultImportService
                     report.DeferredMetadataMatchedCount++;
                 insertedMediaId = null;
                 movedVaultFile = null;
+                if (!string.IsNullOrEmpty(stagedAbsorbedVid))
+                {
+                    SafeDeleteMediaFile(stagedAbsorbedVid);
+                    stagedAbsorbedVid = null;
+                }
+                absorbedOldVidFull = null;
+                absorbedNewLiveFull = null;
+                if (pendingAbsorbedThumbCleanup is not null)
+                {
+                    SafeDeleteOrphanThumbnail(pendingAbsorbedThumbCleanup.ThumbnailRelativePath, pendingAbsorbedThumbCleanup.Id);
+                    pendingAbsorbedThumbCleanup = null;
+                }
                 report.ImportedCount++;
             }
             finally
@@ -1631,6 +1657,9 @@ public sealed class VaultImportService
         }
         catch (OperationCanceledException)
         {
+            RollbackAbsorbedLiveVideo(stagedAbsorbedVid, absorbedNewLiveFull, absorbedOldVidFull);
+            if (!string.IsNullOrEmpty(movedVaultFile) && File.Exists(movedVaultFile))
+                SafeDeleteMediaFile(movedVaultFile);
             if (tempPartFull is not null) TryDeleteFile(tempPartFull);
             throw;
         }
@@ -1643,6 +1672,7 @@ public sealed class VaultImportService
                 {
                     try { _repo.DeleteMediaRecordPermanently(insertedMediaId.Value); } catch { }
                 }
+                RollbackAbsorbedLiveVideo(stagedAbsorbedVid, absorbedNewLiveFull, absorbedOldVidFull);
                 if (!string.IsNullOrEmpty(movedVaultFile) && File.Exists(movedVaultFile))
                 {
                     try
@@ -1695,6 +1725,10 @@ public sealed class VaultImportService
         string tempPartFull = _paths.ToFullPath(tempPartRel);
         string? movedVaultFile = null;
         long? insertedMediaId = null;
+        string? stagedAbsorbedVid = null;
+        string? absorbedOldVidFull = null;
+        string? absorbedNewLiveFull = null;
+        MediaItem? pendingAbsorbedThumbCleanup = null;
 
         try
         {
@@ -1870,8 +1904,16 @@ public sealed class VaultImportService
                     if (!string.IsNullOrEmpty(embeddedSha) &&
                         string.Equals(embeddedSha, matchedVideo.Sha256, StringComparison.OrdinalIgnoreCase))
                     {
-                        SafeDeleteMediaFile(oldVidFull);
-                        SafeDeleteOrphanThumbnail(matchedVideo.ThumbnailRelativePath, matchedVideo.Id);
+                        if (File.Exists(oldVidFull))
+                        {
+                            string purgingDir = Path.Combine(_paths.StagingDirectory, "purging");
+                            Directory.CreateDirectory(purgingDir);
+                            string staged = Path.Combine(purgingDir, $"abs_{matchedVideo.Id}_{Guid.NewGuid():N}{matchedVideo.Extension}");
+                            SafeMoveMediaFile(oldVidFull, staged);
+                            stagedAbsorbedVid = staged;
+                            absorbedOldVidFull = oldVidFull;
+                        }
+                        pendingAbsorbedThumbCleanup = matchedVideo;
                         _repo.RetargetImportItemPaths(matchedVideo.RelativePath, targetRelPath);
                         pairedLiveDurationMs = matchedVideo.DurationMs;
                         absorbedShortVideo = matchedVideo;
@@ -1882,7 +1924,9 @@ public sealed class VaultImportService
                         string newLiveStem = Path.GetFileNameWithoutExtension(targetFullPath);
                         string newLiveFull = EnsureUniquePath(Path.Combine(newLiveDir, $"{newLiveStem}_live{matchedVideo.Extension}"));
                         SafeMoveMediaFile(oldVidFull, newLiveFull);
-                        SafeDeleteOrphanThumbnail(matchedVideo.ThumbnailRelativePath, matchedVideo.Id);
+                        absorbedOldVidFull = oldVidFull;
+                        absorbedNewLiveFull = newLiveFull;
+                        pendingAbsorbedThumbCleanup = matchedVideo;
                         pairedLiveVideoRel = _paths.ToRelativePosixPath(newLiveFull);
                         _repo.RetargetImportItemPaths(matchedVideo.RelativePath, pairedLiveVideoRel);
                         pairedLiveDurationMs = matchedVideo.DurationMs;
@@ -1978,15 +2022,28 @@ public sealed class VaultImportService
                 inBatchSourceDirs[mediaId] = sourceDirectory;
             insertedMediaId = null;
             movedVaultFile = null;
+            if (!string.IsNullOrEmpty(stagedAbsorbedVid))
+            {
+                SafeDeleteMediaFile(stagedAbsorbedVid);
+                stagedAbsorbedVid = null;
+            }
+            absorbedOldVidFull = null;
+            absorbedNewLiveFull = null;
+            if (pendingAbsorbedThumbCleanup is not null)
+            {
+                SafeDeleteOrphanThumbnail(pendingAbsorbedThumbCleanup.ThumbnailRelativePath, pendingAbsorbedThumbCleanup.Id);
+                pendingAbsorbedThumbCleanup = null;
+            }
             report.ImportedCount++;
         }
         catch (Exception ex)
         {
-            // TB-05: Rollback bản ghi DB & tệp vừa chuyển vào kho nếu bước gắn album sau InsertMedia gặp lỗi!
+            // TB-05 & LV-008: Rollback bản ghi DB, video hấp thụ & tệp vừa chuyển vào kho nếu lỗi!
             if (insertedMediaId.HasValue)
             {
                 try { _repo.DeleteMediaRecordPermanently(insertedMediaId.Value); } catch { }
             }
+            RollbackAbsorbedLiveVideo(stagedAbsorbedVid, absorbedNewLiveFull, absorbedOldVidFull);
             if (!string.IsNullOrEmpty(movedVaultFile) && File.Exists(movedVaultFile))
             {
                 try
@@ -2032,6 +2089,10 @@ public sealed class VaultImportService
         string ext = Path.GetExtension(originalFileName).ToLowerInvariant();
         string? movedTargetFullPath = null;
         long? insertedMediaId = null;
+        string? stagedAbsorbedVid = null;
+        string? absorbedOldVidFull = null;
+        string? absorbedNewLiveFull = null;
+        MediaItem? pendingAbsorbedThumbCleanup = null;
 
         try
         {
@@ -2160,8 +2221,16 @@ public sealed class VaultImportService
                     if (!string.IsNullOrEmpty(embeddedSha) &&
                         string.Equals(embeddedSha, matchedVideo.Sha256, StringComparison.OrdinalIgnoreCase))
                     {
-                        SafeDeleteMediaFile(oldVidFull);
-                        SafeDeleteOrphanThumbnail(matchedVideo.ThumbnailRelativePath, matchedVideo.Id);
+                        if (File.Exists(oldVidFull))
+                        {
+                            string purgingDir = Path.Combine(_paths.StagingDirectory, "purging");
+                            Directory.CreateDirectory(purgingDir);
+                            string staged = Path.Combine(purgingDir, $"abs_{matchedVideo.Id}_{Guid.NewGuid():N}{matchedVideo.Extension}");
+                            SafeMoveMediaFile(oldVidFull, staged);
+                            stagedAbsorbedVid = staged;
+                            absorbedOldVidFull = oldVidFull;
+                        }
+                        pendingAbsorbedThumbCleanup = matchedVideo;
                         _repo.RetargetImportItemPaths(matchedVideo.RelativePath, targetRelPath);
                         pairedLiveDurationMs = matchedVideo.DurationMs;
                         absorbedShortVideo = matchedVideo;
@@ -2172,7 +2241,9 @@ public sealed class VaultImportService
                         string newLiveStem = Path.GetFileNameWithoutExtension(targetFullPath);
                         string newLiveFull = EnsureUniquePath(Path.Combine(newLiveDir, $"{newLiveStem}_live{matchedVideo.Extension}"));
                         SafeMoveMediaFile(oldVidFull, newLiveFull);
-                        SafeDeleteOrphanThumbnail(matchedVideo.ThumbnailRelativePath, matchedVideo.Id);
+                        absorbedOldVidFull = oldVidFull;
+                        absorbedNewLiveFull = newLiveFull;
+                        pendingAbsorbedThumbCleanup = matchedVideo;
                         pairedLiveVideoRel = _paths.ToRelativePosixPath(newLiveFull);
                         _repo.RetargetImportItemPaths(matchedVideo.RelativePath, pairedLiveVideoRel);
                         pairedLiveDurationMs = matchedVideo.DurationMs;
@@ -2244,15 +2315,28 @@ public sealed class VaultImportService
                 tempPartRelativePath: SameVolumeMoveMarker, targetRelativePath: targetRelPath, sha256: sha256);
             insertedMediaId = null;
             movedTargetFullPath = null;
+            if (!string.IsNullOrEmpty(stagedAbsorbedVid))
+            {
+                SafeDeleteMediaFile(stagedAbsorbedVid);
+                stagedAbsorbedVid = null;
+            }
+            absorbedOldVidFull = null;
+            absorbedNewLiveFull = null;
+            if (pendingAbsorbedThumbCleanup is not null)
+            {
+                SafeDeleteOrphanThumbnail(pendingAbsorbedThumbCleanup.ThumbnailRelativePath, pendingAbsorbedThumbCleanup.Id);
+                pendingAbsorbedThumbCleanup = null;
+            }
             report.ImportedCount++;
         }
         catch (Exception ex)
         {
-            // TB-05: Rollback bản ghi DB nếu bước gắn album lỗi sau InsertMedia!
+            // TB-05 & LV-008: Rollback bản ghi DB & video hấp thụ nếu lỗi sau InsertMedia!
             if (insertedMediaId.HasValue)
             {
                 try { _repo.DeleteMediaRecordPermanently(insertedMediaId.Value); } catch { }
             }
+            RollbackAbsorbedLiveVideo(stagedAbsorbedVid, absorbedNewLiveFull, absorbedOldVidFull);
 
             // Nếu đã di chuyển tệp vào kho nhưng chưa commit DB -> lập tức trả tệp về đúng vị trí nguồn ban đầu!
             if (!string.IsNullOrEmpty(movedTargetFullPath) && File.Exists(movedTargetFullPath) && !File.Exists(sourceFullPath))
@@ -2669,6 +2753,30 @@ public sealed class VaultImportService
         if (File.Exists(path))
         {
             try { File.Delete(path); } catch { }
+        }
+    }
+
+    private void RollbackAbsorbedLiveVideo(string? stagedAbsorbedVid, string? absorbedNewLiveFull, string? absorbedOldVidFull)
+    {
+        if (string.IsNullOrEmpty(absorbedOldVidFull) || File.Exists(absorbedOldVidFull))
+            return;
+        if (!string.IsNullOrEmpty(stagedAbsorbedVid) && File.Exists(stagedAbsorbedVid))
+        {
+            try
+            {
+                SafeMoveMediaFile(stagedAbsorbedVid, absorbedOldVidFull);
+                ApplyReadOnlyProtectionIfEnabled(absorbedOldVidFull);
+            }
+            catch { }
+        }
+        else if (!string.IsNullOrEmpty(absorbedNewLiveFull) && File.Exists(absorbedNewLiveFull))
+        {
+            try
+            {
+                SafeMoveMediaFile(absorbedNewLiveFull, absorbedOldVidFull);
+                ApplyReadOnlyProtectionIfEnabled(absorbedOldVidFull);
+            }
+            catch { }
         }
     }
 

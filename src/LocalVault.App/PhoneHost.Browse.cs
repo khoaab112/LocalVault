@@ -174,22 +174,13 @@ internal sealed partial class PhoneHost
         var q = body.Deserialize<BrowseMediaRequest>(JsonSerializerOptions.Web)
             ?? throw new InvalidDataException();
 
-        AuthorizedBrowseMedia auth;
-        CancellationToken browseCt;
-        await gate.WaitAsync(ct);
-        try
-        {
-            p = Store.Get(p.Id);
-            auth = Store.AuthorizeBrowseMedia(p, q.MediaId);
-            browseCt = GetBrowseToken(p.Id);
-            Activity[p.Id] = Activity.TryGetValue(p.Id, out var prior)
-                ? prior with { Seen = DateTime.UtcNow }
-                : new(DateTime.UtcNow, "Đang duyệt thư viện");
-        }
-        finally
-        {
-            gate.Release();
-        }
+        // LV-018: AuthorizeBrowseMedia is read-only (SQLite WAL); no need to block on the global PhoneHost write gate.
+        p = Store.Get(p.Id);
+        AuthorizedBrowseMedia auth = Store.AuthorizeBrowseMedia(p, q.MediaId);
+        CancellationToken browseCt = GetBrowseToken(p.Id);
+        Activity[p.Id] = Activity.TryGetValue(p.Id, out var prior)
+            ? prior with { Seen = DateTime.UtcNow }
+            : new(DateTime.UtcNow, "Đang duyệt thư viện");
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, browseCt);
         string? thumbPath = auth.ThumbnailFullPath;
@@ -248,22 +239,13 @@ internal sealed partial class PhoneHost
         var q = body.Deserialize<BrowseMediaRequest>(JsonSerializerOptions.Web)
             ?? throw new InvalidDataException();
 
-        AuthorizedBrowseMedia auth;
-        CancellationToken browseCt;
-        await gate.WaitAsync(ct);
-        try
-        {
-            p = Store.Get(p.Id);
-            auth = Store.AuthorizeBrowseMedia(p, q.MediaId);
-            browseCt = GetBrowseToken(p.Id);
-            Activity[p.Id] = Activity.TryGetValue(p.Id, out var prior)
-                ? prior with { Seen = DateTime.UtcNow }
-                : new(DateTime.UtcNow, "Đang xem ảnh");
-        }
-        finally
-        {
-            gate.Release();
-        }
+        // LV-018: AuthorizeBrowseMedia is read-only (SQLite WAL); avoid blocking preview delivery on the global write gate.
+        p = Store.Get(p.Id);
+        AuthorizedBrowseMedia auth = Store.AuthorizeBrowseMedia(p, q.MediaId);
+        CancellationToken browseCt = GetBrowseToken(p.Id);
+        Activity[p.Id] = Activity.TryGetValue(p.Id, out var prior)
+            ? prior with { Seen = DateTime.UtcNow }
+            : new(DateTime.UtcNow, "Đang xem ảnh");
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, browseCt);
 
@@ -317,46 +299,36 @@ internal sealed partial class PhoneHost
         var q = body.Deserialize<BrowseStreamRequest>(JsonSerializerOptions.Web)
             ?? throw new InvalidDataException();
 
-        AuthorizedBrowseMedia auth;
-        string targetPath;
+        // LV-018: AuthorizeBrowseMedia is read-only (SQLite WAL); avoid stalling video range requests behind uploads.
+        p = Store.Get(p.Id);
+        AuthorizedBrowseMedia auth = Store.AuthorizeBrowseMedia(p, q.MediaId);
+        CancellationToken browseCt = GetBrowseToken(p.Id);
+        string targetPath = auth.FullPath;
         long baseOffset = 0;
-        CancellationToken browseCt;
-        await gate.WaitAsync(ct);
-        try
+        if (q.LiveVideo)
         {
-            p = Store.Get(p.Id);
-            auth = Store.AuthorizeBrowseMedia(p, q.MediaId);
-            browseCt = GetBrowseToken(p.Id);
-            targetPath = auth.FullPath;
-            if (q.LiveVideo)
+            bool foundLive = false;
+            if (!string.IsNullOrWhiteSpace(auth.Item.LiveVideoRelativePath))
             {
-                bool foundLive = false;
-                if (!string.IsNullOrWhiteSpace(auth.Item.LiveVideoRelativePath))
+                var candidate = vault.Paths.ToFullPath(auth.Item.LiveVideoRelativePath);
+                if (File.Exists(candidate))
                 {
-                    var candidate = vault.Paths.ToFullPath(auth.Item.LiveVideoRelativePath);
-                    if (File.Exists(candidate))
-                    {
-                        targetPath = candidate;
-                        foundLive = true;
-                    }
-                }
-                if (!foundLive)
-                {
-                    long? embeddedOffset = LocalVault.Core.Media.MotionPhotoExtractor.FindEmbeddedMp4Offset(targetPath);
-                    if (embeddedOffset is > 0)
-                        baseOffset = embeddedOffset.Value;
-                    else
-                        throw new FileNotFoundException("Ảnh động này không có luồng video.");
+                    targetPath = candidate;
+                    foundLive = true;
                 }
             }
-            Activity[p.Id] = Activity.TryGetValue(p.Id, out var prior)
-                ? prior with { Seen = DateTime.UtcNow }
-                : new(DateTime.UtcNow, "Đang phát video");
+            if (!foundLive)
+            {
+                long? embeddedOffset = LocalVault.Core.Media.MotionPhotoExtractor.FindEmbeddedMp4Offset(targetPath);
+                if (embeddedOffset is > 0)
+                    baseOffset = embeddedOffset.Value;
+                else
+                    throw new FileNotFoundException("Ảnh động này không có luồng video.");
+            }
         }
-        finally
-        {
-            gate.Release();
-        }
+        Activity[p.Id] = Activity.TryGetValue(p.Id, out var prior)
+            ? prior with { Seen = DateTime.UtcNow }
+            : new(DateTime.UtcNow, "Đang phát video");
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, browseCt);
         var fi = new FileInfo(targetPath);

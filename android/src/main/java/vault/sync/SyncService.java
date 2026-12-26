@@ -151,7 +151,14 @@ public class SyncService extends Service {
     }
     private int done,count,errors;
     private PowerManager.WakeLock wake;
-    private final byte[] buffer=new byte[4*1024*1024]; // PC /chunk limit
+    private byte[] buffer; // Lazy-allocated 4-8MB PC /chunk buffer; released when idle
+    private byte[] uploadBuffer(){
+        int want=Math.max(4*1024*1024,lan!=null?lan.chunkLimit:4*1024*1024);
+        if(buffer==null||buffer.length!=want)buffer=new byte[want];
+        return buffer;
+    }
+    private final ExecutorService prefetchExec=Executors.newSingleThreadExecutor();
+    private record Prefetched(Item item,String hash,byte[] data,int len){}
     private final LinkedHashMap<String,List<Item>> folders=new LinkedHashMap<>();
     record Item(Uri uri,JSONObject meta){}
     @Override public IBinder onBind(Intent intent){return null;}
@@ -168,11 +175,24 @@ public class SyncService extends Service {
         wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalVault:Sync");
         wake.setReferenceCounted(false);
         getContentResolver().registerContentObserver(MediaStore.Files.getContentUri("external"),true,observer);
+        prefetchExec.execute(()->{
+            deleteRecursive(new File(getCacheDir(),"direct_vault"));
+            downloader.cleanupStalePendingMedia();
+        });
+    }
+    private static void deleteRecursive(File f){
+        if(f==null||!f.exists())return;
+        if(f.isDirectory()){
+            File[] kids=f.listFiles();
+            if(kids!=null)for(File k:kids)deleteRecursive(k);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
     public synchronized int onStartCommand(Intent intent,int flags,int id){
         // Enter foreground while the Activity can still start a dataSync service.
         // A null intent is a system restart of an interrupted foreground service.
-        if(prefs.contains("token")||prefs.contains("invite")||prefs.contains("usbTree")){
+        if(prefs.contains("token")||prefs.contains("invite")||(prefs.contains("usbTree")&&UsbChannel.isCableAttached())){
             queued=true;
             if(!foreground)promote(intent==null?"Đang kết nối lại":status);
         }
@@ -187,7 +207,7 @@ public class SyncService extends Service {
         stopSelf();
     }
     public void onDestroy(){
-        channel.close();receipts.shutdownNow();transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();super.onDestroy();
+        channel.close();receipts.shutdownNow();prefetchExec.shutdownNow();transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();super.onDestroy();
     }
     synchronized void backgroundOff(){
         if(wake.isHeld())wake.release();
@@ -242,12 +262,14 @@ public class SyncService extends Service {
     boolean keepRunning(){
         boolean dlActive=DownloadWorker.currentJob!=null &&
             ("queued".equals(DownloadWorker.currentJob.optString("status")) || "running".equals(DownloadWorker.currentJob.optString("status")));
-        return queued||dlActive||prefs.contains("usbTree")||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
+        boolean usbActive=UsbChannel.isCableAttached() || !UsbChannel.session.isEmpty() || UsbProgress.recent();
+        return queued||dlActive||usbActive||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
     }
     private boolean localPreview;
     void refreshCovers(Map<String,List<Item>> source){
         if(allowed(this))covers.refresh(getContentResolver(),source,null);
     }
+    private long bgBackoffMs=2500;
     void loop(){
         while(!worker.isShutdown() && (visible || foreground && keepRunning())){
             try{
@@ -286,12 +308,14 @@ public class SyncService extends Service {
                 }
                 sync();
                 retryUntil=0;
+                bgBackoffMs=2500;
                 if(hasEdits()||dirty&&!config.optBoolean("paused")&&!config.optBoolean("usbPreferred"))queued=true;
             }catch(InterruptedIOException e){
                 if(transfer!=null)perf("interrupted");
                 dirty=true;
                 if(retryUntil==0)retryUntil=SystemClock.elapsedRealtime()+RETRY_WINDOW;
                 if(e instanceof java.net.SocketTimeoutException){contact=0;lan=null;activeLan=null;status="Chờ kết nối";}
+                if(!visible)bgBackoffMs=Math.min(30000,bgBackoffMs*2);
             }catch(Exception e){
                 dirty=true;
                 if(transfer!=null)perf(e.getClass().getSimpleName());
@@ -301,8 +325,10 @@ public class SyncService extends Service {
                 if(!msg.equals(status)||!prefs.contains("token"))history(msg);
                 if(transfer!=null)event("Gián đoạn khi sao lưu","pause",uploaded,sent,0);
                 status=msg;contact=0;lan=null;activeLan=null;
+                if(!visible)bgBackoffMs=Math.min(30000,bgBackoffMs*2);
             }finally{
                 transfer=null;
+                buffer=null;
                 count=0;done=0;
                 if(wake.isHeld())wake.release();
                 synchronized(this){
@@ -320,13 +346,16 @@ public class SyncService extends Service {
                     }
                 }
             }
-            long pauseMs=(queued||dirty||hasEdits()||prefs.contains("dlControl"))?200:(visible?1000:2500);
+            boolean urgent=queued||dirty||hasEdits()||prefs.contains("dlControl");
+            long pauseMs=urgent?200:(visible?1000:(lan==null?bgBackoffMs:12000));
             try{Thread.sleep(pauseMs);}catch(InterruptedException e){break;}
         }
         new Handler(Looper.getMainLooper()).post(()->{
-            running=false;
-            if((queued || (visible||foreground&&keepRunning()) && (prefs.contains("token")||prefs.contains("invite")))&&!worker.isShutdown())onStartCommand(null,0,0);
-            else stopSelf();
+            synchronized(SyncService.this){
+                running=false;
+                if((queued || (visible||foreground&&keepRunning()) && (prefs.contains("token")||prefs.contains("invite")))&&!worker.isShutdown())onStartCommand(null,0,0);
+                else stopSelf();
+            }
         });
     }
 
@@ -532,20 +561,41 @@ public class SyncService extends Service {
             if(visible)promote("Đang sao lưu");
         }
         if(!pending.isEmpty())reportTransfer();
-        for(Item item:pending){
-            if(interrupt())return;
-            try{
-                currentAlbum=item.meta.optString("album");
-                if(!upload(item))results.put(currentAlbum,"Đã bỏ qua tệp bị xóa trên PC");
-                done++;
-            }catch(FileNotFoundException|EOFException e){
-                if(errors==0)firstIssue="Không đọc được "+item.meta.optString("name");
-                errors++;results.put(item.meta.getString("album"),"Còn tệp lỗi");
-            }catch(IOException e){
-                if(e.getMessage()==null||!e.getMessage().startsWith("PC từ chối"))throw e;
-                if(errors==0)firstIssue=item.meta.optString("name")+" · "+e.getMessage();
-                errors++;results.put(item.meta.getString("album"),"Còn tệp lỗi");
+        Future<Prefetched> nextPrefetch=null;
+        try{
+            for(int idx=0;idx<pending.size();idx++){
+                if(interrupt())return;
+                Item item=pending.get(idx);
+                Prefetched ready=null;
+                if(nextPrefetch!=null){
+                    try{
+                        Prefetched pf=nextPrefetch.get();
+                        if(pf!=null&&pf.item==item)ready=pf;
+                    }catch(Exception ignored){}
+                    nextPrefetch=null;
+                }
+                if(idx+1<pending.size()){
+                    Item lookahead=pending.get(idx+1);
+                    long nextSize=lookahead.meta.optLong("size");
+                    if(nextSize>0 && nextSize<=4*1024*1024 && !prefetchExec.isShutdown()){
+                        nextPrefetch=prefetchExec.submit(()->prefetchSmall(lookahead));
+                    }
+                }
+                try{
+                    currentAlbum=item.meta.optString("album");
+                    if(!upload(item,ready))results.put(currentAlbum,"Đã bỏ qua tệp bị xóa trên PC");
+                    done++;
+                }catch(FileNotFoundException|EOFException e){
+                    if(errors==0)firstIssue="Không đọc được "+item.meta.optString("name");
+                    errors++;results.put(item.meta.getString("album"),"Còn tệp lỗi");
+                }catch(IOException e){
+                    if(e.getMessage()==null||!e.getMessage().startsWith("PC từ chối"))throw e;
+                    if(errors==0)firstIssue=item.meta.optString("name")+" · "+e.getMessage();
+                    errors++;results.put(item.meta.getString("album"),"Còn tệp lỗi");
+                }
             }
+        }finally{
+            if(nextPrefetch!=null)nextPrefetch.cancel(true);
         }
         if(!allowed(this)||missing){
             if(errors==0)firstIssue="Kiểm tra quyền truy cập ảnh và video trên điện thoại";
@@ -624,22 +674,90 @@ public class SyncService extends Service {
         configure(new JSONObject().put("status",text).put("progress",new JSONObject()
             .put("done",done).put("count",count).put("sent",sent).put("total",total).put("speed",speed)));
     }
-    boolean upload(Item item)throws Exception{
-        long mark=SystemClock.elapsedRealtime();
-        MessageDigest sha=MessageDigest.getInstance("SHA-256");
-        long size=item.meta.getLong("size");
-        // One buffer serves both passes. Keep small files intact until /begin replies.
-        try(InputStream in=open(item.uri)){
-            for(long read=0;read<size;){
-                if(interrupt())throw new InterruptedIOException();
-                int n=UploadBlock.read(in,buffer,size-read);
-                sha.update(buffer,0,n);read+=n;
-                if(SystemClock.elapsedRealtime()-lastReport>=3000)reportTransfer();
+    private Prefetched prefetchSmall(Item item){
+        try{
+            long size=item.meta.getLong("size");
+            if(size<=0||size>4*1024*1024)return null;
+            byte[] data=new byte[(int)size];
+            MessageDigest sha=MessageDigest.getInstance("SHA-256");
+            try(InputStream in=open(item.uri)){
+                int n=UploadBlock.read(in,data,size);
+                if(in.read()!=-1)return null;
+                sha.update(data,0,n);
+                String hash=Lan.hex(sha.digest());
+                String cacheKey=item.meta.optString("id")+":"+size+":"+item.meta.optLong("modified");
+                DownloadWorker.cacheHash(cacheKey,hash);
+                return new Prefetched(item,hash,data,n);
             }
-            if(in.read()!=-1)throw new EOFException();
+        }catch(Exception ignored){return null;}
+    }
+
+    boolean upload(Item item,Prefetched prefetched)throws Exception{
+        long size=item.meta.getLong("size");
+        if(prefetched!=null && prefetched.len==size && lan.singleShot && size<=4*1024*1024){
+            long mark=SystemClock.elapsedRealtime();
+            JSONObject res=lan.uploadSingleShot(item.meta.put("hash",prefetched.hash),prefetched.data,prefetched.len);
+            chunkMs+=SystemClock.elapsedRealtime()-mark;
+            chunks++;
+            String st=res.optString("state");
+            if("saved".equals(st)){
+                sent+=size;
+                uploaded++;
+                long now=SystemClock.elapsedRealtime();
+                if(now-lastReport>=1200)reportTransfer();
+                return true;
+            }
+            if("deleted".equals(st)){
+                total-=size;
+                return false;
+            }
+            throw new EOFException();
         }
-        String hash=Lan.hex(sha.digest());
+        byte[] buf=uploadBuffer();
+        long mark=SystemClock.elapsedRealtime();
+        String cacheKey=item.meta.optString("id")+":"+size+":"+item.meta.optLong("modified");
+        String hash=prefetched!=null?prefetched.hash:(size>buf.length?DownloadWorker.HASH_CACHE.get(cacheKey):null);
+        boolean bufferedInMemory=false;
+        byte[] smallBuf=buf;
+        if(prefetched!=null && prefetched.len==size){
+            smallBuf=prefetched.data;
+            bufferedInMemory=true;
+        }else if(hash==null){
+            MessageDigest sha=MessageDigest.getInstance("SHA-256");
+            // One buffer serves both passes. Keep small files intact until /begin replies.
+            try(InputStream in=open(item.uri)){
+                for(long read=0;read<size;){
+                    if(interrupt())throw new InterruptedIOException();
+                    int n=UploadBlock.read(in,buf,size-read);
+                    sha.update(buf,0,n);read+=n;
+                    if(SystemClock.elapsedRealtime()-lastReport>=3000)reportTransfer();
+                }
+                if(in.read()!=-1)throw new EOFException();
+            }
+            hash=Lan.hex(sha.digest());
+            DownloadWorker.cacheHash(cacheKey,hash);
+            bufferedInMemory=size<=buf.length;
+        }
         hashMs+=SystemClock.elapsedRealtime()-mark;
+        if(bufferedInMemory && lan.singleShot && size<=4*1024*1024){
+            mark=SystemClock.elapsedRealtime();
+            JSONObject res=lan.uploadSingleShot(item.meta.put("hash",hash),smallBuf,(int)size);
+            chunkMs+=SystemClock.elapsedRealtime()-mark;
+            chunks++;
+            String st=res.optString("state");
+            if("saved".equals(st)){
+                sent+=size;
+                uploaded++;
+                long now=SystemClock.elapsedRealtime();
+                if(now-lastReport>=1200)reportTransfer();
+                return true;
+            }
+            if("deleted".equals(st)){
+                total-=size;
+                return false;
+            }
+            throw new EOFException();
+        }
         mark=SystemClock.elapsedRealtime();
         JSONObject next=lan.post("begin",item.meta.put("hash",hash));
         beginMs+=SystemClock.elapsedRealtime()-mark;
@@ -650,9 +768,13 @@ public class SyncService extends Service {
         long offset=next.getLong("offset");
         if(offset<0||offset>=size)throw new IOException("PC từ chối vị trí tiếp tục");
         total-=offset;
-        try(InputStream in=size<=buffer.length
-                ?new ByteArrayInputStream(buffer,0,(int)size):open(item.uri)){
+        try(InputStream in=bufferedInMemory
+                ?new ByteArrayInputStream(smallBuf,0,(int)size):open(item.uri)){
             long skip=offset;
+            if(skip>0 && in instanceof FileInputStream fis){
+                try{fis.getChannel().position(fis.getChannel().position()+skip);skip=0;}
+                catch(IOException ignored){}
+            }
             while(skip>0){
                 long n=in.skip(skip);
                 if(n==0){if(in.read()<0)throw new EOFException();n=1;}
@@ -661,9 +783,9 @@ public class SyncService extends Service {
             while(offset<size){
 
                 if(interrupt())throw new InterruptedIOException();
-                int n=UploadBlock.read(in,buffer,size-offset);
+                int n=UploadBlock.read(in,buf,size-offset);
                 mark=SystemClock.elapsedRealtime();
-                next=lan.request("chunk",buffer,n,hash,offset);
+                next=lan.request("chunk",buf,n,hash,offset);
                 chunkMs+=SystemClock.elapsedRealtime()-mark;
                 chunks++;
                 sent+=n;offset+=n;

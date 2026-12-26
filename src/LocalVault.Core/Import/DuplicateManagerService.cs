@@ -352,9 +352,19 @@ public sealed class DuplicateManagerService
         bool carryOverUserMetadata,
         CancellationToken ct)
     {
+        // LV-014: Nếu bản trùng 100% khớp qua live_video_sha256 của Apple Live Photo thì copy từ tệp video đi kèm
+        // thay vì copy byte ảnh HEIC/JPG sang tệp .mov!
+        bool matchedCompanionVideo = string.IsNullOrWhiteSpace(candidate.StagingRelativePath)
+            && !string.IsNullOrWhiteSpace(existing.LiveVideoRelativePath)
+            && !string.IsNullOrWhiteSpace(existing.LiveVideoSha256)
+            && string.Equals(candidate.IncomingSha256, existing.LiveVideoSha256, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(candidate.IncomingSha256, existing.Sha256, StringComparison.OrdinalIgnoreCase);
+
         string sourceFull = !string.IsNullOrWhiteSpace(candidate.StagingRelativePath)
             ? _paths.ToFullPath(candidate.StagingRelativePath)
-            : _paths.ToFullPath(existing.RelativePath);
+            : (matchedCompanionVideo
+                ? _paths.ToFullPath(existing.LiveVideoRelativePath!)
+                : _paths.ToFullPath(existing.RelativePath));
 
         if (!File.Exists(sourceFull))
             throw new FileNotFoundException($"Không tìm thấy tệp nguồn để giữ lại: {sourceFull}");
@@ -363,7 +373,7 @@ public sealed class DuplicateManagerService
         string quarterFolder = VaultPaths.GetQuarterRelativeFolder(dateTaken);
         string ext = Path.GetExtension(candidate.IncomingOriginalName);
         if (string.IsNullOrWhiteSpace(ext))
-            ext = existing.Extension;
+            ext = matchedCompanionVideo ? Path.GetExtension(sourceFull) : existing.Extension;
 
         string baseName = VaultImportService.BuildVaultFileName(dateTaken, candidate.IncomingSha256, ext.ToLowerInvariant());
         string targetFull = EnsureUniqueCopyPath(_paths.ToFullPath($"{quarterFolder}/{baseName}"));
@@ -379,12 +389,13 @@ public sealed class DuplicateManagerService
         string? copiedLiveRel = null;
         string? copiedLiveSha = null;
         long? copiedLiveSize = null;
+        long? insertedNewId = null;
 
         try
         {
-            // DATA-009: Nếu bản cũ là Apple Live Photo có video đi kèm, sao chép riêng companion .mov cho bản mới
-            // để khi bản cũ vào Trash hoặc bị xóa vĩnh viễn thì bản mới vẫn giữ trọn vẹn Live Photo!
-            if (!string.IsNullOrWhiteSpace(existing.LiveVideoRelativePath))
+            // DATA-009: Nếu bản cũ là Apple Live Photo có video đi kèm (và không phải đang giữ riêng tệp video đi kèm),
+            // sao chép riêng companion .mov cho bản mới để khi bản cũ vào Trash vẫn giữ trọn Live Photo!
+            if (!matchedCompanionVideo && !string.IsNullOrWhiteSpace(existing.LiveVideoRelativePath))
             {
                 string oldLiveFull = _paths.ToFullPath(existing.LiveVideoRelativePath);
                 if (File.Exists(oldLiveFull))
@@ -403,9 +414,13 @@ public sealed class DuplicateManagerService
                 }
             }
 
-            string? thumbRel = await _thumbnails.GenerateThumbnailAsync(targetFull, candidate.IncomingSha256, existing.MediaType, ct)
+            var targetMediaKind = matchedCompanionVideo
+                ? MediaKind.Video
+                : ((existing.MediaType == MediaKind.LivePhoto && copiedLiveRel is null) ? MediaKind.Image : existing.MediaType);
+
+            string? thumbRel = await _thumbnails.GenerateThumbnailAsync(targetFull, candidate.IncomingSha256, targetMediaKind, ct)
                 .ConfigureAwait(false);
-            string? pHash = existing.MediaType != MediaKind.Video && !string.IsNullOrWhiteSpace(thumbRel)
+            string? pHash = targetMediaKind != MediaKind.Video && !string.IsNullOrWhiteSpace(thumbRel)
                 ? PerceptualHasher.ComputeDHashHex(_paths.ToFullPath(thumbRel))
                 : null;
 
@@ -417,9 +432,9 @@ public sealed class DuplicateManagerService
                 LiveVideoRelativePath = copiedLiveRel,
                 LiveVideoSha256 = copiedLiveSha,
                 LiveVideoFileSize = copiedLiveSize,
-                ThumbnailRelativePath = thumbRel ?? existing.ThumbnailRelativePath,
+                ThumbnailRelativePath = thumbRel ?? (matchedCompanionVideo ? null : existing.ThumbnailRelativePath),
                 OriginalFileName = candidate.IncomingOriginalName,
-                MediaType = (existing.MediaType == MediaKind.LivePhoto && copiedLiveRel is null) ? MediaKind.Image : existing.MediaType,
+                MediaType = targetMediaKind,
                 Extension = ext.ToLowerInvariant(),
                 FileSize = candidate.IncomingFileSize,
                 Width = candidate.IncomingWidth > 0 ? candidate.IncomingWidth : existing.Width,
@@ -437,6 +452,7 @@ public sealed class DuplicateManagerService
             };
 
             long newId = _repo.InsertMedia(copyItem);
+            insertedNewId = newId;
             if (carryOverUserMetadata)
             {
                 // TB-06: Khi Thay thế bản cũ -> kế thừa toàn bộ liên kết Album của ảnh cũ sang bản mới
@@ -455,6 +471,10 @@ public sealed class DuplicateManagerService
         }
         catch
         {
+            if (insertedNewId.HasValue)
+            {
+                try { _repo.DeleteMediaRecordPermanently(insertedNewId.Value); } catch { }
+            }
             TryDeleteFileSafe(targetFull);
             if (copiedLiveFull is not null)
                 TryDeleteFileSafe(copiedLiveFull);

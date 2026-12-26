@@ -348,13 +348,16 @@ public sealed class VaultRestoreService
 
         try
         {
-            // Bước 0: Tự động sao lưu nhanh DB hiện tại trước khi gộp để luôn quay xe được
+            // Bước 0 (LV-016): Sao lưu DB hiện tại với timestamp duy nhất trong backups/ để không bao giờ bị ghi đè khi chạy lại Restore
             progress?.Report(new VaultRestoreProgress(0, 1, 0, 1, "data/vault.db", "Đang tạo bản dự phòng cơ sở dữ liệu hiện tại..."));
-            string preRestorePath = Path.Combine(_paths.DataDirectory, "vault.db.pre_restore.bak");
+            Directory.CreateDirectory(_paths.BackupsDirectory);
+            string preRestorePath = Path.Combine(
+                _paths.BackupsDirectory,
+                $"pre_restore_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N")[..6]}.db");
             string preRestoreTmp = preRestorePath + ".tmp";
             TryDeleteFile(preRestoreTmp);
             _repo.BackupDatabaseTo(preRestoreTmp);
-            File.Move(preRestoreTmp, preRestorePath, overwrite: true);
+            File.Move(preRestoreTmp, preRestorePath, overwrite: false);
             result.PreRestoreDbBackupPath = preRestorePath;
 
             var validZips = plan.ValidZipsOldestFirst;
@@ -395,6 +398,7 @@ public sealed class VaultRestoreService
 
                 // Chuẩn bị map album (oldAlbumId -> newAlbumId), chặn xung đột Locked, và map named people dưới khóa ghi BEGIN IMMEDIATE
                 var albumIdMap = new Dictionary<long, long>();
+                var albumLockedMap = new Dictionary<long, bool>();
                 var blockedAlbumIds = new HashSet<long>();
                 var lockedConflictNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var personIdMap = new Dictionary<long, long>();
@@ -403,6 +407,7 @@ public sealed class VaultRestoreService
                 {
                     foreach (var alb in backupAlbums)
                     {
+                        albumLockedMap[alb.Id] = alb.IsLocked;
                         if (liveSnapshot.AlbumsByName.TryGetValue(alb.Name, out var existingAlb))
                         {
                             if (existingAlb.IsLocked != alb.IsLocked)
@@ -500,7 +505,10 @@ public sealed class VaultRestoreService
                         {
                             foreach (long oldAlbId in oldAlbIds)
                             {
-                                if (!blockedAlbumIds.Contains(oldAlbId) && albumIdMap.TryGetValue(oldAlbId, out long targetAlbId))
+                                // LV-004: Tuyệt đối không gắn ảnh Locked Folder vào Album công khai (hoặc ngược lại)
+                                if (!blockedAlbumIds.Contains(oldAlbId)
+                                    && albumIdMap.TryGetValue(oldAlbId, out long targetAlbId)
+                                    && (!albumLockedMap.TryGetValue(oldAlbId, out bool albIsLocked) || albIsLocked == liveRow.IsLocked))
                                 {
                                     mappedExistingAlbums ??= new List<long>();
                                     mappedExistingAlbums.Add(targetAlbId);
@@ -561,8 +569,8 @@ public sealed class VaultRestoreService
                             processedWork++;
                             continue;
                         }
-                        ClearReadOnlySafe(targetPrimaryFull);
-                        File.Move(tmpPrimary, targetPrimaryFull, overwrite: true);
+                        // LV-004: Tuyệt đối không overwrite tệp có sẵn (chống ghi đè tệp vừa nhập song song)
+                        MoveExtractedNoOverwrite(tmpPrimary, ref targetPrimaryRel, ref targetPrimaryFull, row.Sha256, usedRelPaths);
                     }
                     catch
                     {
@@ -598,8 +606,7 @@ public sealed class VaultRestoreService
                                 }
                                 else
                                 {
-                                    ClearReadOnlySafe(targetLiveFull);
-                                    File.Move(tmpLive, targetLiveFull, overwrite: true);
+                                    MoveExtractedNoOverwrite(tmpLive, ref targetLiveRel, ref targetLiveFull, row.LiveVideoSha256 ?? row.Sha256, reservedPaths);
                                     actualLiveSha = lSha;
                                     actualLiveSize = liveBytes;
                                     extractedLiveBytes = liveBytes;
@@ -662,7 +669,9 @@ public sealed class VaultRestoreService
                             {
                                 foreach (long oldAlbId in newOldAlbIds)
                                 {
-                                    if (!blockedAlbumIds.Contains(oldAlbId) && albumIdMap.TryGetValue(oldAlbId, out long targetAlbId))
+                                    if (!blockedAlbumIds.Contains(oldAlbId)
+                                        && albumIdMap.TryGetValue(oldAlbId, out long targetAlbId)
+                                        && (!albumLockedMap.TryGetValue(oldAlbId, out bool albIsLocked) || albIsLocked == row.IsLocked))
                                         InsertAlbumMediaIgnore(liveConn, tx, targetAlbId, mid);
                                 }
                             }
@@ -1008,9 +1017,37 @@ public sealed class VaultRestoreService
         || a.Longitude != b.Longitude
         || !string.Equals(a.OcrText ?? "", b.OcrText ?? "", StringComparison.Ordinal);
 
+    private void MoveExtractedNoOverwrite(
+        string tmpFile,
+        ref string targetRel,
+        ref string targetFull,
+        string sha256,
+        HashSet<string> usedRelPaths)
+    {
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            try
+            {
+                File.Move(tmpFile, targetFull, overwrite: false);
+                return;
+            }
+            catch (IOException) when (File.Exists(targetFull))
+            {
+                usedRelPaths.Add(targetRel);
+                targetRel = AllocateSafeRelativePath(targetRel, sha256, usedRelPaths);
+                targetFull = _paths.ToFullPath(targetRel);
+                EnsureParentDirectory(targetFull);
+            }
+        }
+        throw new IOException($"Không thể cấp phát đường dẫn không trùng cho '{targetRel}'.");
+    }
+
     private string AllocateSafeRelativePath(string preferredRelPath, string sha256, HashSet<string> usedRelPaths)
     {
         string norm = NormalizeZipKey(preferredRelPath);
+        // LV-004: Khóa cứng prefix media/ để backup.db độc hại không thể ghi vào app/ hoặc data/
+        if (!norm.StartsWith("media/", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"Đường dẫn media không hợp lệ trong bản sao lưu: '{preferredRelPath}'.");
         if (!usedRelPaths.Contains(norm) && !File.Exists(_paths.ToFullPath(norm)))
             return norm;
 
@@ -1543,7 +1580,7 @@ public sealed class VaultRestoreService
             cmd.Transaction = tx;
             cmd.CommandText = """
                 UPDATE media_items SET
-                    description = $desc,
+                    description = COALESCE(NULLIF($desc, ''), description),
                     is_favorite = $fav,
                     is_archived = $arc,
                     date_taken_utc = COALESCE($dt, date_taken_utc),

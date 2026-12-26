@@ -37,6 +37,8 @@ final class UsbChannel {
     static volatile long connectingSince;
     static volatile UsbChannel instance;
     static volatile String status="Chờ kết nối";
+    boolean isAttached(){return attached;}
+    static boolean isCableAttached(){var c=instance;return c!=null&&c.attached;}
     private final BroadcastReceiver cable=new BroadcastReceiver(){
         public void onReceive(Context context,Intent intent){
             boolean connected=intent.getBooleanExtra("connected",false);
@@ -234,14 +236,45 @@ final class UsbChannel {
     }
 
     private String lastTree;
+    private boolean cleanedStaleUsb;
+    private void cleanupStaleUsbFiles(Uri tree){
+        if(cleanedStaleUsb || !UsbProgress.validTree(tree))return;
+        cleanedStaleUsb=true;
+        try{
+            var resolver=service.getContentResolver();
+            Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,UsbProgress.TREE);
+            long cutoff=System.currentTimeMillis()-10*60_000L;
+            try(var c=resolver.query(children,new String[]{Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_LAST_MODIFIED},null,null,null)){
+                if(c==null)return;
+                while(c.moveToNext()){
+                    String docId=c.getString(0);
+                    String name=c.getString(1);
+                    long mod=c.getLong(2);
+                    if(name==null || !(UsbProgress.TREE+"/"+name).equals(docId))continue;
+                    boolean oneTimeProbe=name.startsWith("usb-control-probe-")||name.startsWith("usb-control-reply-");
+                    boolean staleProtocol=(name.startsWith("lv-request-")||name.startsWith("lv-progress-")
+                        ||name.startsWith("lv-dl-ack-")||name.startsWith("lv-dl-")) && mod>0 && mod<cutoff;
+                    if(oneTimeProbe || staleProtocol){
+                        try{DocumentsContract.deleteDocument(resolver,DocumentsContract.buildDocumentUriUsingTree(tree,docId));}
+                        catch(Exception ignored){}
+                    }
+                }
+            }
+        }catch(Exception ignored){}
+    }
     void tick() throws Exception {
         String tree=prefs.getString("usbTree","");
-        if(observed!=generation || !tree.equals(lastTree)){
+        boolean treeChanged=!tree.equals(lastTree);
+        if(observed!=generation || treeChanged){
             observed=generation;
             lastTree=tree;
             reset();
         }
-        if(!tree.isEmpty() && service.getContentResolver().getPersistedUriPermissions().stream()
+        if(!tree.isEmpty() && !cleanedStaleUsb){
+            try{cleanupStaleUsbFiles(Uri.parse(tree));}catch(Exception ignored){}
+        }
+        if(!attached && session.isEmpty() && !changed && !treeChanged)return;
+        if(!tree.isEmpty() && (attached || treeChanged) && service.getContentResolver().getPersistedUriPermissions().stream()
             .noneMatch(p->p.getUri().toString().equals(tree) && p.isReadPermission() && p.isWritePermission())){
             prefs.edit().remove("usbTree").apply();
             reset();

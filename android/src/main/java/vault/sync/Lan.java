@@ -14,9 +14,12 @@ final class Lan {
     private final SharedPreferences prefs;
     private final String pin;
     private final SSLSocketFactory factory;
+    private final HostnameVerifier verifier;
     private String address;
     volatile String previewSession="";
     boolean folderBatch;
+    boolean singleShot;
+    int chunkLimit=4*1024*1024;
     private static final int PORT=48672;
 
     static String hex(byte[] bytes){
@@ -42,6 +45,10 @@ final class Lan {
             }
         }},null);
         factory=tls.getSocketFactory();
+        verifier=(host,session)->{
+            try{return pin.equalsIgnoreCase(hex(MessageDigest.getInstance("SHA-256").digest(session.getPeerCertificates()[0].getEncoded())));}
+            catch(Exception e){return false;}
+        };
     }
 
     private boolean tryConnect(String ip,int connectTimeoutMs) {
@@ -67,12 +74,37 @@ final class Lan {
         if(hints!=null)for(int i=0;i<hints.length();i++)ips.add(hints.getString(i));
         try(DatagramSocket socket=new DatagramSocket()){
             socket.setBroadcast(true);
-            socket.setSoTimeout(500);
             byte[] query=("LV2 "+pin).getBytes(StandardCharsets.US_ASCII);
-            socket.send(new DatagramPacket(query,query.length,InetAddress.getByName("255.255.255.255"),PORT));
+            Set<InetAddress> targets=new LinkedHashSet<>();
+            targets.add(InetAddress.getByName("255.255.255.255"));
+            try{
+                Enumeration<NetworkInterface> ifaces=NetworkInterface.getNetworkInterfaces();
+                while(ifaces!=null&&ifaces.hasMoreElements()){
+                    NetworkInterface ni=ifaces.nextElement();
+                    if(!ni.isUp()||ni.isLoopback())continue;
+                    for(InterfaceAddress ia:ni.getInterfaceAddresses()){
+                        InetAddress bcast=ia.getBroadcast();
+                        if(bcast!=null)targets.add(bcast);
+                    }
+                }
+            }catch(Exception ignored){}
+            for(InetAddress target:targets){
+                try{socket.send(new DatagramPacket(query,query.length,target,PORT));}catch(IOException ignored){}
+            }
+            long deadline=android.os.SystemClock.elapsedRealtime()+550;
             DatagramPacket reply=new DatagramPacket(new byte[128],128);
-            socket.receive(reply);
-            if(Arrays.equals(query,Arrays.copyOf(reply.getData(),reply.getLength())))ips.add(reply.getAddress().getHostAddress());
+            while(true){
+                long left=deadline-android.os.SystemClock.elapsedRealtime();
+                if(left<=0)break;
+                socket.setSoTimeout((int)left);
+                try{
+                    socket.receive(reply);
+                    if(Arrays.equals(query,Arrays.copyOf(reply.getData(),reply.getLength()))){
+                        ips.add(reply.getAddress().getHostAddress());
+                        break;
+                    }
+                }catch(SocketTimeoutException e){break;}
+            }
         }catch(IOException ignored){}
         for(String ip:ips){
             if(ip.equals(cached))continue;
@@ -83,26 +115,35 @@ final class Lan {
 
     JSONObject post(String path,JSONObject data)throws Exception {
         byte[] bytes=data.toString().getBytes(StandardCharsets.UTF_8);
-        return request(path,bytes,bytes.length,null,0);
+        return request(path,bytes,bytes.length,null,0,null);
     }
 
     JSONObject request(String path,byte[] bytes,int n,String hash,long offset)throws Exception {
+        return request(path,bytes,n,hash,offset,null);
+    }
+
+    JSONObject uploadSingleShot(JSONObject meta,byte[] bytes,int n)throws Exception {
+        String metaB64=android.util.Base64.encodeToString(meta.toString().getBytes(StandardCharsets.UTF_8),android.util.Base64.NO_WRAP);
+        return request("upload",bytes,n,null,0,metaB64);
+    }
+
+    JSONObject request(String path,byte[] bytes,int n,String hash,long offset,String metaB64)throws Exception {
         HttpsURLConnection c=(HttpsURLConnection)new URL("https://"+address+":"+PORT+"/"+path).openConnection(Proxy.NO_PROXY);
         c.setSSLSocketFactory(factory);
-        c.setHostnameVerifier((host,session)->{
-            try{return pin.equalsIgnoreCase(hex(MessageDigest.getInstance("SHA-256").digest(session.getPeerCertificates()[0].getEncoded())));}
-            catch(Exception e){return false;}
-        });
+        c.setHostnameVerifier(verifier);
         c.setConnectTimeout(4000);
         c.setReadTimeout(185000);
         c.setInstanceFollowRedirects(false);
         c.setRequestMethod("POST");
         c.setDoOutput(true);
         if(!path.equals("pair"))c.setRequestProperty("Authorization","Bearer "+prefs.getString("token",""));
-        c.setRequestProperty("Content-Type",hash==null?"application/json":"application/octet-stream");
+        c.setRequestProperty("Content-Type",(hash==null&&metaB64==null)?"application/json":"application/octet-stream");
         if(hash!=null){
             c.setRequestProperty("X-Hash",hash);
             c.setRequestProperty("X-Offset",Long.toString(offset));
+        }
+        if(metaB64!=null){
+            c.setRequestProperty("X-Meta",metaB64);
         }
         c.setFixedLengthStreamingMode(n);
         boolean ok=false;
@@ -111,6 +152,12 @@ final class Lan {
             int code=c.getResponseCode();
             if(path.equals("config")){
                 folderBatch="1".equals(c.getHeaderField("X-Folder-Batch"));
+                singleShot="1".equals(c.getHeaderField("X-Single-Shot"));
+                String cl=c.getHeaderField("X-Chunk-Limit");
+                if(cl!=null){
+                    try{chunkLimit=Math.max(4*1024*1024,Math.min(8*1024*1024,Integer.parseInt(cl.trim())));}
+                    catch(NumberFormatException ignored){}
+                }
                 String session=c.getHeaderField("X-Preview-Session");
                 previewSession=session==null?"":session;
             }
@@ -132,10 +179,7 @@ final class Lan {
         byte[] bytes = data.toString().getBytes(StandardCharsets.UTF_8);
         HttpsURLConnection c = (HttpsURLConnection) new URL("https://" + address + ":" + PORT + "/" + path).openConnection(Proxy.NO_PROXY);
         c.setSSLSocketFactory(factory);
-        c.setHostnameVerifier((host, session) -> {
-            try { return pin.equalsIgnoreCase(hex(MessageDigest.getInstance("SHA-256").digest(session.getPeerCertificates()[0].getEncoded()))); }
-            catch (Exception e) { return false; }
-        });
+        c.setHostnameVerifier(verifier);
         c.setConnectTimeout(4000);
         c.setReadTimeout(185000);
         c.setInstanceFollowRedirects(false);

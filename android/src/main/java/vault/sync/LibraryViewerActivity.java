@@ -56,8 +56,15 @@ public class LibraryViewerActivity extends Activity {
     private int permVersion = -1;
     private LibraryClient client;
     private SharedPreferences prefs;
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService io = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final android.util.LruCache<Long, Bitmap> previewCache = new android.util.LruCache<Long, Bitmap>(24 * 1024 * 1024) {
+        @Override
+        protected int sizeOf(Long key, Bitmap value) {
+            return value == null ? 0 : value.getByteCount();
+        }
+    };
+    private final Set<Long> prefetchInFlight = ConcurrentHashMap.newKeySet();
 
     private ZoomImageView photoView;
     private SurfaceView videoSurface;
@@ -67,12 +74,15 @@ public class LibraryViewerActivity extends Activity {
     private Button livePlayBtn, playPauseBtn, downloadBtn;
     private SeekBar seekBar;
     private MediaPlayer mediaPlayer;
+    private LanMediaDataSource activeDataSource;
     private SurfaceHolder surfaceHolder;
     private boolean surfaceReady;
     private boolean userSeeking;
     private boolean videoCompleted;
     private boolean livePlaying;
     private boolean pendingLivePlay;
+    private int savedVideoPositionMs = 0;
+    private boolean resumeVideoAfterPause = false;
     private long activeMediaId = -1;
 
     private final Runnable videoTick = new Runnable() {
@@ -132,8 +142,13 @@ public class LibraryViewerActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
-            v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            } else {
+                v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            }
             return insets;
         });
 
@@ -408,6 +423,8 @@ public class LibraryViewerActivity extends Activity {
         int next = index + delta;
         if (next < 0 || next >= items.size()) return;
         index = next;
+        savedVideoPositionMs = 0;
+        resumeVideoAfterPause = false;
         showCurrent();
     }
 
@@ -469,19 +486,31 @@ public class LibraryViewerActivity extends Activity {
             videoControls.setVisibility(View.GONE);
             photoView.setVisibility(View.VISIBLE);
             photoView.resetZoom();
+            Bitmap fullCached = previewCache.get(item.id);
+            if (fullCached != null && !fullCached.isRecycled()) {
+                photoView.setImageBitmap(fullCached);
+                hideLoading();
+                prefetchAdjacent(index);
+                return;
+            }
             Bitmap cached = LibraryCache.get(this, item.id);
             if (cached != null) photoView.setImageBitmap(cached);
             else photoView.setImageDrawable(null);
             showLoading("Đang tải ảnh…");
             long reqId = item.id;
+            int reqIndex = index;
             io.execute(() -> {
                 try {
+                    if (activeMediaId != reqId || isFinishing()) return;
                     byte[] bytes = client.fetchPreview(reqId);
+                    if (activeMediaId != reqId || isFinishing()) return;
                     Bitmap bmp = LibraryCache.decodeBounded(bytes, 2048);
+                    if (bmp != null) previewCache.put(reqId, bmp);
                     ui.post(() -> {
                         if (activeMediaId != reqId || isFinishing()) return;
                         hideLoading();
                         if (bmp != null) photoView.setImageBitmap(bmp);
+                        prefetchAdjacent(reqIndex);
                     });
                 } catch (SecurityException sec) {
                     ui.post(this::handleAccessRevoked);
@@ -491,6 +520,28 @@ public class LibraryViewerActivity extends Activity {
                         hideLoading();
                         Toast.makeText(this, "Không tải được ảnh xem trước", Toast.LENGTH_SHORT).show();
                     });
+                }
+            });
+        }
+    }
+
+    private void prefetchAdjacent(int centerIdx) {
+        int[] neighbors = {centerIdx + 1, centerIdx - 1};
+        for (int ni : neighbors) {
+            if (ni < 0 || ni >= items.size()) continue;
+            Item neighbor = items.get(ni);
+            if (neighbor.mediaType == 1) continue;
+            long nid = neighbor.id;
+            if (previewCache.get(nid) != null || !prefetchInFlight.add(nid)) continue;
+            io.execute(() -> {
+                try {
+                    if (isFinishing() || Math.abs(index - ni) > 2) return;
+                    byte[] bytes = client.fetchPreview(nid);
+                    Bitmap bmp = LibraryCache.decodeBounded(bytes, 2048);
+                    if (bmp != null) previewCache.put(nid, bmp);
+                } catch (Exception ignored) {
+                } finally {
+                    prefetchInFlight.remove(nid);
                 }
             });
         }
@@ -553,6 +604,7 @@ public class LibraryViewerActivity extends Activity {
                         return;
                     }
                     try {
+                        activeDataSource = ds;
                         MediaPlayer mp = new MediaPlayer();
                         mediaPlayer = mp;
                         mp.setAudioAttributes(new AudioAttributes.Builder()
@@ -587,7 +639,16 @@ public class LibraryViewerActivity extends Activity {
                             if (!isLiveVideo) {
                                 int dur = Math.max(1, player.getDuration());
                                 seekBar.setMax(dur);
-                                videoCurTimeView.setText("0:00");
+                                int resumePos = Math.min(savedVideoPositionMs, Math.max(0, dur - 500));
+                                savedVideoPositionMs = 0;
+                                if (resumePos > 0) {
+                                    if (Build.VERSION.SDK_INT >= 26) player.seekTo(resumePos, MediaPlayer.SEEK_CLOSEST);
+                                    else player.seekTo(resumePos);
+                                    seekBar.setProgress(resumePos);
+                                    videoCurTimeView.setText(formatMs(resumePos));
+                                } else {
+                                    videoCurTimeView.setText("0:00");
+                                }
                                 videoDurTimeView.setText(formatMs(dur));
                                 playPauseBtn.setText("❚❚");
                             }
@@ -661,11 +722,45 @@ public class LibraryViewerActivity extends Activity {
     }
 
     private void releasePlayer() {
+        LanMediaDataSource ds = activeDataSource;
+        activeDataSource = null;
+        if (ds != null) {
+            try { ds.close(); } catch (Exception ignored) {}
+        }
         MediaPlayer mp = mediaPlayer;
         mediaPlayer = null;
         if (mp != null) {
             try { mp.stop(); } catch (Exception ignored) {}
             try { mp.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        MediaPlayer mp = mediaPlayer;
+        if (mp != null) {
+            try {
+                savedVideoPositionMs = mp.getCurrentPosition();
+                resumeVideoAfterPause = mp.isPlaying();
+                if (resumeVideoAfterPause) {
+                    mp.pause();
+                    if (playPauseBtn != null) playPauseBtn.setText("▶");
+                }
+            } catch (IllegalStateException ignored) {}
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        MediaPlayer mp = mediaPlayer;
+        if (mp != null && resumeVideoAfterPause) {
+            resumeVideoAfterPause = false;
+            try {
+                mp.start();
+                if (playPauseBtn != null) playPauseBtn.setText("❚❚");
+            } catch (IllegalStateException ignored) {}
         }
     }
 
@@ -943,7 +1038,12 @@ public class LibraryViewerActivity extends Activity {
     protected void onDestroy() {
         ui.removeCallbacks(videoTick);
         releasePlayer();
+        previewCache.evictAll();
         io.shutdownNow();
+        if (isFinishing()) {
+            handoffItems = Collections.emptyList();
+            handoffLocalHashes = Collections.emptySet();
+        }
         super.onDestroy();
     }
 
@@ -954,6 +1054,7 @@ public class LibraryViewerActivity extends Activity {
         private final long mediaId;
         private final long totalSize;
         private final boolean liveVideo;
+        private final java.util.concurrent.atomic.AtomicReference<javax.net.ssl.HttpsURLConnection> activeConn = new java.util.concurrent.atomic.AtomicReference<>();
         private final LinkedHashMap<Long, byte[]> blocks = new LinkedHashMap<>(16, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<Long, byte[]> eldest) {
@@ -984,11 +1085,12 @@ public class LibraryViewerActivity extends Activity {
             if (block == null) {
                 try {
                     int fetchLen = (int) Math.min(BLOCK_SIZE, totalSize - blockStart);
-                    LibraryClient.ChunkResult res = client.fetchVideoChunk(mediaId, blockStart, fetchLen, liveVideo);
-                    if (res.data() == null || res.data().length == 0) return -1;
+                    LibraryClient.ChunkResult res = client.fetchVideoChunk(mediaId, blockStart, fetchLen, liveVideo, activeConn);
+                    if (closed || res.data() == null || res.data().length == 0) return -1;
                     block = res.data();
                     blocks.put(blockIdx, block);
                 } catch (Exception e) {
+                    if (closed) return -1;
                     throw new IOException("Lỗi đọc luồng video LAN", e);
                 }
             }
@@ -1005,9 +1107,15 @@ public class LibraryViewerActivity extends Activity {
         }
 
         @Override
-        public synchronized void close() {
+        public void close() {
             closed = true;
-            blocks.clear();
+            javax.net.ssl.HttpsURLConnection conn = activeConn.getAndSet(null);
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+            synchronized (this) {
+                blocks.clear();
+            }
         }
     }
 
@@ -1018,6 +1126,7 @@ public class LibraryViewerActivity extends Activity {
         private float scale = 1f;
         private float tx = 0f, ty = 0f;
         private float lastX, lastY;
+        private int activePointerId = MotionEvent.INVALID_POINTER_ID;
         private boolean dragging;
 
         ZoomImageView(Context ctx, Runnable onSwipePrev, Runnable onSwipeNext) {
@@ -1026,9 +1135,18 @@ public class LibraryViewerActivity extends Activity {
             scaleDetector = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 @Override
                 public boolean onScale(ScaleGestureDetector d) {
+                    float prevScale = scale;
                     float next = Math.max(1f, Math.min(4.5f, scale * d.getScaleFactor()));
-                    scale = next;
-                    if (scale <= 1.02f) { scale = 1f; tx = 0; ty = 0; }
+                    if (next <= 1.02f) {
+                        scale = 1f; tx = 0; ty = 0;
+                    } else {
+                        float ratio = next / prevScale;
+                        float fx = d.getFocusX() - getWidth() / 2f;
+                        float fy = d.getFocusY() - getHeight() / 2f;
+                        tx = fx - (fx - tx) * ratio;
+                        ty = fy - (fy - ty) * ratio;
+                        scale = next;
+                    }
                     applyMatrix();
                     return true;
                 }
@@ -1036,8 +1154,17 @@ public class LibraryViewerActivity extends Activity {
             gestureDetector = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
                 @Override
                 public boolean onDoubleTap(MotionEvent e) {
-                    if (scale > 1.2f) { scale = 1f; tx = 0; ty = 0; }
-                    else { scale = 2.5f; }
+                    if (scale > 1.2f) {
+                        scale = 1f; tx = 0; ty = 0;
+                    } else {
+                        float prevScale = scale;
+                        scale = 2.5f;
+                        float ratio = scale / prevScale;
+                        float fx = e.getX() - getWidth() / 2f;
+                        float fy = e.getY() - getHeight() / 2f;
+                        tx = fx - (fx - tx) * ratio;
+                        ty = fy - (fy - ty) * ratio;
+                    }
                     applyMatrix();
                     return true;
                 }
@@ -1058,6 +1185,8 @@ public class LibraryViewerActivity extends Activity {
 
         void resetZoom() {
             scale = 1f; tx = 0f; ty = 0f;
+            activePointerId = MotionEvent.INVALID_POINTER_ID;
+            dragging = false;
             applyMatrix();
         }
 
@@ -1098,18 +1227,44 @@ public class LibraryViewerActivity extends Activity {
             gestureDetector.onTouchEvent(event);
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    lastX = event.getX(); lastY = event.getY(); dragging = true;
+                    activePointerId = event.getPointerId(0);
+                    lastX = event.getX(0);
+                    lastY = event.getY(0);
+                    dragging = true;
                     break;
-                case MotionEvent.ACTION_MOVE:
-                    if (dragging && scale > 1.05f && !scaleDetector.isInProgress()) {
-                        tx += event.getX() - lastX;
-                        ty += event.getY() - lastY;
-                        lastX = event.getX(); lastY = event.getY();
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    dragging = false;
+                    break;
+                case MotionEvent.ACTION_MOVE: {
+                    int idx = event.findPointerIndex(activePointerId);
+                    if (idx >= 0 && dragging && scale > 1.05f && !scaleDetector.isInProgress()) {
+                        float x = event.getX(idx);
+                        float y = event.getY(idx);
+                        tx += x - lastX;
+                        ty += y - lastY;
+                        lastX = x;
+                        lastY = y;
                         applyMatrix();
                     }
                     break;
+                }
+                case MotionEvent.ACTION_POINTER_UP: {
+                    int upIdx = event.getActionIndex();
+                    int upId = event.getPointerId(upIdx);
+                    if (upId == activePointerId) {
+                        int nextIdx = upIdx == 0 ? 1 : 0;
+                        if (nextIdx < event.getPointerCount()) {
+                            activePointerId = event.getPointerId(nextIdx);
+                            lastX = event.getX(nextIdx);
+                            lastY = event.getY(nextIdx);
+                            dragging = true;
+                        }
+                    }
+                    break;
+                }
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
+                    activePointerId = MotionEvent.INVALID_POINTER_ID;
                     dragging = false;
                     break;
             }

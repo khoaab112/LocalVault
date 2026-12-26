@@ -85,21 +85,43 @@ public sealed class VaultRepository
     public MediaItem? FindActiveBySha256(string sha256, bool? onlyLocked = null)
     {
         using var conn = _factory.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        string lockFilter = onlyLocked.HasValue ? " AND COALESCE(is_locked, 0) = $locked" : string.Empty;
-        cmd.CommandText = $"""
-            SELECT * FROM media_items
-            WHERE (sha256 = $sha256 OR live_video_sha256 = $sha256)
-              AND trashed_at_utc IS NULL{lockFilter}
-            ORDER BY id ASC
-            LIMIT 1;
-            """;
-        cmd.Parameters.AddWithValue("$sha256", sha256);
-        if (onlyLocked.HasValue)
-            cmd.Parameters.AddWithValue("$locked", onlyLocked.Value ? 1 : 0);
+        string lockFilter = onlyLocked.HasValue ? " AND is_locked = $locked" : string.Empty;
 
-        using var reader = cmd.ExecuteReader();
-        return reader.Read() ? MapMediaItem(reader) : null;
+        // LV-010: Split OR into 2 indexed lookups so SQLite uses idx_media_sha256 & idx_media_live_video_sha256 (O(log N))
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = $"""
+                SELECT * FROM media_items
+                WHERE sha256 = $sha256
+                  AND trashed_at_utc IS NULL{lockFilter}
+                ORDER BY id ASC
+                LIMIT 1;
+                """;
+            cmd.Parameters.AddWithValue("$sha256", sha256);
+            if (onlyLocked.HasValue)
+                cmd.Parameters.AddWithValue("$locked", onlyLocked.Value ? 1 : 0);
+
+            using var reader = cmd.ExecuteReader();
+            if (reader.Read())
+                return MapMediaItem(reader);
+        }
+
+        using (var liveCmd = conn.CreateCommand())
+        {
+            liveCmd.CommandText = $"""
+                SELECT * FROM media_items
+                WHERE live_video_sha256 = $sha256
+                  AND trashed_at_utc IS NULL{lockFilter}
+                ORDER BY id ASC
+                LIMIT 1;
+                """;
+            liveCmd.Parameters.AddWithValue("$sha256", sha256);
+            if (onlyLocked.HasValue)
+                liveCmd.Parameters.AddWithValue("$locked", onlyLocked.Value ? 1 : 0);
+
+            using var reader = liveCmd.ExecuteReader();
+            return reader.Read() ? MapMediaItem(reader) : null;
+        }
     }
 
     public List<MediaItem> FindActiveByFileSize(long fileSize, bool? onlyLocked = null)
@@ -778,22 +800,28 @@ public sealed class VaultRepository
         cmd.ExecuteNonQuery();
     });
 
-    public void DeleteMediaRecordPermanently(long mediaId) => _factory.ExecuteWriteTransaction((conn, tx) =>
+    public bool DeleteMediaRecordPermanently(long mediaId, bool requireTrashed = false) => _factory.ExecuteWriteTransaction((conn, tx) =>
     {
-        using (var delFts = conn.CreateCommand())
+        int deletedRows;
+        using (var cmd = conn.CreateCommand())
         {
+            cmd.Transaction = tx;
+            // LV-003: Atomic guard when purging from Trash so an item restored mid-purge is never deleted.
+            cmd.CommandText = requireTrashed
+                ? "DELETE FROM media_items WHERE id = $id AND trashed_at_utc IS NOT NULL;"
+                : "DELETE FROM media_items WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", mediaId);
+            deletedRows = cmd.ExecuteNonQuery();
+        }
+        if (deletedRows > 0)
+        {
+            using var delFts = conn.CreateCommand();
             delFts.Transaction = tx;
             delFts.CommandText = "DELETE FROM media_ocr_fts WHERE media_id = $id;";
             delFts.Parameters.AddWithValue("$id", mediaId);
             try { delFts.ExecuteNonQuery(); } catch { }
         }
-        using (var cmd = conn.CreateCommand())
-        {
-            cmd.Transaction = tx;
-            cmd.CommandText = "DELETE FROM media_items WHERE id = $id;";
-            cmd.Parameters.AddWithValue("$id", mediaId);
-            cmd.ExecuteNonQuery();
-        }
+        return deletedRows > 0;
     });
 
     public int CountMediaUsingThumbnail(string thumbnailRelativePath)
@@ -1502,10 +1530,21 @@ public sealed class VaultRepository
     public bool MediaExistsByRelativePath(string relativePath)
     {
         using var conn = _factory.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(1) FROM media_items WHERE relative_path = $path;";
-        cmd.Parameters.AddWithValue("$path", relativePath);
-        return Convert.ToInt32(cmd.ExecuteScalar()) > 0;
+        // LV-002: Check both relative_path (UNIQUE) and live_video_relative_path (indexed) so StartupRecoveryService
+        // never deletes or rolls back a committed Live Photo companion video.
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT 1 FROM media_items WHERE relative_path = $path LIMIT 1;";
+            cmd.Parameters.AddWithValue("$path", relativePath);
+            if (cmd.ExecuteScalar() is not null)
+                return true;
+        }
+        using (var liveCmd = conn.CreateCommand())
+        {
+            liveCmd.CommandText = "SELECT 1 FROM media_items WHERE live_video_relative_path = $path LIMIT 1;";
+            liveCmd.Parameters.AddWithValue("$path", relativePath);
+            return liveCmd.ExecuteScalar() is not null;
+        }
     }
 
     // --- Duplicates ---
@@ -1668,14 +1707,31 @@ public sealed class VaultRepository
             ? rawList
             : rawList.Where(d => !DuplicateManagerService.TryParseVaultMediaSourceId(d.IncomingSourceDisplay, out long secId) || !blockedSecIds.Contains(secId)).ToList();
 
-        var mediaCache = new Dictionary<long, MediaItem?>();
+        // LV-012: Batch-fetch ExistingMedia in chunks of 400 instead of N+1 GetMediaById() queries
+        var mediaCache = new Dictionary<long, MediaItem>();
+        var distinctExistingIds = list.Select(d => d.ExistingMediaId).Distinct().ToList();
+        const int batchSize = 400;
+        for (int offset = 0; offset < distinctExistingIds.Count; offset += batchSize)
+        {
+            var chunk = distinctExistingIds.GetRange(offset, Math.Min(batchSize, distinctExistingIds.Count - offset));
+            using var batchCmd = conn.CreateCommand();
+            var paramNames = new string[chunk.Count];
+            for (int i = 0; i < chunk.Count; i++)
+            {
+                paramNames[i] = $"$id{i}";
+                batchCmd.Parameters.AddWithValue(paramNames[i], chunk[i]);
+            }
+            batchCmd.CommandText = $"SELECT * FROM media_items WHERE id IN ({string.Join(",", paramNames)});";
+            using var mr = batchCmd.ExecuteReader();
+            while (mr.Read())
+            {
+                var item = MapMediaItem(mr);
+                mediaCache[item.Id] = item;
+            }
+        }
         foreach (var dup in list)
         {
-            if (!mediaCache.TryGetValue(dup.ExistingMediaId, out var cached))
-            {
-                cached = GetMediaById(dup.ExistingMediaId);
-                mediaCache[dup.ExistingMediaId] = cached;
-            }
+            mediaCache.TryGetValue(dup.ExistingMediaId, out var cached);
             dup.ExistingMedia = cached;
         }
 
@@ -2384,10 +2440,41 @@ public sealed class VaultRepository
             }
         }
 
-        // TB-10: Đồng bộ 100% điều kiện đếm duplicate giữa trang Dung lượng và danh sách Trùng lặp
-        var activePendingDups = GetPendingDuplicates();
-        stats.PendingDuplicateCount = activePendingDups.Count;
-        stats.PendingDuplicateGroupCount = activePendingDups.Select(d => d.ExistingMediaId).Distinct().Count();
+        // LV-012 & TB-10: Lightweight duplicate count matching GetPendingDuplicates without hydrating MediaItem rows
+        var dupPairs = new List<(long ExistingId, string SourceDisplay)>();
+        var secIds = new List<long>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT d.existing_media_id, d.incoming_source_display
+                FROM duplicate_candidates d
+                INNER JOIN media_items m ON m.id = d.existing_media_id
+                WHERE d.status = 'pending'
+                  AND m.is_locked = 0
+                  AND m.trashed_at_utc IS NULL;
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                long exId = r.GetInt64(0);
+                string src = r.GetString(1);
+                dupPairs.Add((exId, src));
+                if (DuplicateManagerService.TryParseVaultMediaSourceId(src, out long secId))
+                    secIds.Add(secId);
+            }
+        }
+        var blockedSecs = FindLockedOrTrashedIds(conn, secIds);
+        int pendingDupCount = 0;
+        var pendingDupGroups = new HashSet<long>();
+        foreach (var (exId, src) in dupPairs)
+        {
+            if (blockedSecs.Count > 0 && DuplicateManagerService.TryParseVaultMediaSourceId(src, out long secId) && blockedSecs.Contains(secId))
+                continue;
+            pendingDupCount++;
+            pendingDupGroups.Add(exId);
+        }
+        stats.PendingDuplicateCount = pendingDupCount;
+        stats.PendingDuplicateGroupCount = pendingDupGroups.Count;
 
         using (var cmd = conn.CreateCommand())
         {

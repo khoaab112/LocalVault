@@ -22,6 +22,7 @@ public class BackupStateTests
         var other=Folder with { Id="other" };
         Assert.Equal(BackupState.Waiting,Profile(Done,other).State(false));
         Assert.Equal(BackupState.Review,Profile(Done,other with { Status="Cần đối chiếu lại" }).State(false));
+        Assert.Equal(BackupState.Complete,Profile(Done,other with { Status="Đã bỏ qua tệp bị xóa trên PC" }).State(false));
         Assert.Equal(BackupState.Complete,Profile(Done,other with {Selected=false}).State(false));
         Assert.Equal(BackupState.Running,Profile(Done).State(true));
         Assert.Equal(BackupState.Paused,(Profile(Done) with { Paused=true }).State(false));
