@@ -4,6 +4,7 @@ import android.app.*;
 import android.content.*;
 import android.database.*;
 import android.net.*;
+import android.net.wifi.WifiManager;
 import android.os.*;
 import android.provider.MediaStore;
 import org.json.*;
@@ -151,6 +152,16 @@ public class SyncService extends Service {
     }
     private int done,count,errors;
     private PowerManager.WakeLock wake;
+    private WifiManager.WifiLock wifiLock;
+
+    private void acquireLocks(){
+        try{ if(wake!=null && !wake.isHeld()) wake.acquire(6*3600000L); }catch(Exception ignored){}
+        try{ if(wifiLock!=null && !wifiLock.isHeld()) wifiLock.acquire(); }catch(Exception ignored){}
+    }
+    private void releaseLocks(){
+        try{ if(wake!=null && wake.isHeld()) wake.release(); }catch(Exception ignored){}
+        try{ if(wifiLock!=null && wifiLock.isHeld()) wifiLock.release(); }catch(Exception ignored){}
+    }
     private byte[] buffer; // Lazy-allocated 4-8MB PC /chunk buffer; released when idle
     private byte[] uploadBuffer(){
         int want=Math.max(4*1024*1024,lan!=null?lan.chunkLimit:4*1024*1024);
@@ -174,6 +185,13 @@ public class SyncService extends Service {
             new NotificationChannel("sync","Sao lưu",NotificationManager.IMPORTANCE_LOW));
         wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalVault:Sync");
         wake.setReferenceCounted(false);
+        try{
+            var wm=(WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if(wm!=null){
+                wifiLock=wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY,"LocalVault:WifiSync");
+                wifiLock.setReferenceCounted(false);
+            }
+        }catch(Exception ignored){}
         getContentResolver().registerContentObserver(MediaStore.Files.getContentUri("external"),true,observer);
         prefetchExec.execute(()->{
             deleteRecursive(new File(getCacheDir(),"direct_vault"));
@@ -210,7 +228,7 @@ public class SyncService extends Service {
         channel.close();receipts.shutdownNow();prefetchExec.shutdownNow();transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();super.onDestroy();
     }
     synchronized void backgroundOff(){
-        if(wake.isHeld())wake.release();
+        releaseLocks();
         if(foreground)stopForeground(STOP_FOREGROUND_REMOVE);
         foreground=false;
     }
@@ -330,7 +348,7 @@ public class SyncService extends Service {
                 transfer=null;
                 buffer=null;
                 count=0;done=0;
-                if(wake.isHeld())wake.release();
+                releaseLocks();
                 synchronized(this){
                     if(!keepRunning())backgroundOff();
                     else if(!UsbProgress.recent()){
@@ -415,7 +433,7 @@ public class SyncService extends Service {
                 boolean phoneInit="browse".equals(dlSource)||"shared".equals(dlSource);
                 if(phoneInit || DownloadWorker.isReceiveAllowed(prefs)){
                     if(visible)promote("Đang tải về điện thoại");
-                    if(foreground)wake.acquire(6*3600000L);
+                    if(foreground)acquireLocks();
                 }
                 downloader.runDownloads(lan);
             }else if(!usbPreferred){
@@ -500,7 +518,7 @@ public class SyncService extends Service {
         count=done=errors=0;
         if(!paused&&!needsCharge){
             if(visible)promote("Đang đối chiếu");
-            if(foreground)wake.acquire(6*3600000L);
+            if(foreground)acquireLocks();
         }
         report("Đang đối chiếu",false);
         JSONArray catalog=catalog();
