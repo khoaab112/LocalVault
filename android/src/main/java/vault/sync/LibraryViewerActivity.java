@@ -1085,7 +1085,17 @@ public class LibraryViewerActivity extends Activity {
                         Intent viewIntent = new Intent(Intent.ACTION_VIEW);
                         viewIntent.setDataAndType(localMatch.uri(), localMatch.mimeType());
                         viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                        act.startActivity(Intent.createChooser(viewIntent, "Mở bằng ứng dụng"));
+                        Intent chooser = Intent.createChooser(viewIntent, "Mở bằng ứng dụng");
+                        if (localMatch.mimeType().startsWith("video/")) {
+                            Intent miGallery = new Intent("com.android.camera.action.REVIEW");
+                            miGallery.setDataAndType(localMatch.uri(), localMatch.mimeType());
+                            miGallery.setPackage("com.miui.gallery");
+                            miGallery.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            if (miGallery.resolveActivity(act.getPackageManager()) != null) {
+                                chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{miGallery});
+                            }
+                        }
+                        act.startActivity(chooser);
                     } catch (Exception ex) {
                         Toast.makeText(act, "Không tìm thấy ứng dụng phù hợp để mở tệp này", Toast.LENGTH_SHORT).show();
                     }
