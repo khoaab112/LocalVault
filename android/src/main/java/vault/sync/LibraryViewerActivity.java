@@ -971,6 +971,55 @@ public class LibraryViewerActivity extends Activity {
                 div.setBackgroundColor(0xFFF1F5F9);
                 infoCard.addView(div, new LinearLayout.LayoutParams(-1, px.applyAsInt(1)));
             }
+            if (rows[i][3] != null) {
+                LinearLayout block = new LinearLayout(act);
+                block.setOrientation(LinearLayout.VERTICAL);
+                block.setPadding(0, px.applyAsInt(10), 0, px.applyAsInt(10));
+
+                LinearLayout topRow = new LinearLayout(act);
+                topRow.setOrientation(LinearLayout.HORIZONTAL);
+                topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                TextView ric = new TextView(act);
+                ric.setText(rows[i][0]);
+                ric.setTextSize(14);
+                ric.setPadding(0, 0, px.applyAsInt(8), 0);
+                topRow.addView(ric);
+
+                TextView rlbl = new TextView(act);
+                rlbl.setText(rows[i][1]);
+                rlbl.setTextSize(13.5f);
+                rlbl.setTextColor(0xFF64748B);
+                rlbl.setSingleLine(true);
+                topRow.addView(rlbl, new LinearLayout.LayoutParams(0, -2, 1));
+
+                TextView rval = new TextView(act);
+                rval.setText(rows[i][2]);
+                rval.setTextSize(14);
+                rval.setTypeface(Typeface.DEFAULT_BOLD);
+                rval.setTextColor(0xFF0F172A);
+                rval.setSingleLine(true);
+                rval.setEllipsize(TextUtils.TruncateAt.END);
+                rval.setPadding(px.applyAsInt(8), 0, 0, 0);
+                topRow.addView(rval);
+                block.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
+
+                TextView rsub = new TextView(act);
+                rsub.setText(rows[i][3]);
+                rsub.setTextSize(11.5f);
+                rsub.setTextColor(0xFF475569);
+                rsub.setBackground(box.apply(0xFFF8FAFC, 8));
+                rsub.setPadding(px.applyAsInt(10), px.applyAsInt(6), px.applyAsInt(10), px.applyAsInt(6));
+                rsub.setMaxLines(2);
+                rsub.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-1, -2);
+                subLp.topMargin = px.applyAsInt(6);
+                block.addView(rsub, subLp);
+
+                infoCard.addView(block, new LinearLayout.LayoutParams(-1, -2));
+                continue;
+            }
+
             LinearLayout r = new LinearLayout(act);
             r.setOrientation(LinearLayout.HORIZONTAL);
             r.setGravity(Gravity.CENTER_VERTICAL);
@@ -988,25 +1037,13 @@ public class LibraryViewerActivity extends Activity {
             rlbl.setTextColor(0xFF64748B);
             r.addView(rlbl, new LinearLayout.LayoutParams(0, -2, 1));
 
-            LinearLayout valCol = new LinearLayout(act);
-            valCol.setOrientation(LinearLayout.VERTICAL);
-            valCol.setGravity(Gravity.END);
             TextView rval = new TextView(act);
             rval.setText(rows[i][2]);
             rval.setTextSize(14);
             rval.setTypeface(Typeface.DEFAULT_BOLD);
             rval.setTextColor(0xFF0F172A);
             rval.setGravity(Gravity.END);
-            valCol.addView(rval);
-            if (rows[i][3] != null) {
-                TextView rsub = new TextView(act);
-                rsub.setText(rows[i][3]);
-                rsub.setTextSize(11.5f);
-                rsub.setTextColor(0xFF64748B);
-                rsub.setGravity(Gravity.END);
-                valCol.addView(rsub);
-            }
-            r.addView(valCol);
+            r.addView(rval);
             infoCard.addView(r, new LinearLayout.LayoutParams(-1, -2));
         }
         LinearLayout.LayoutParams icardLp = new LinearLayout.LayoutParams(-1, -2);
