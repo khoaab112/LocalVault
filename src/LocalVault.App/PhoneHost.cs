@@ -51,6 +51,9 @@ internal sealed partial class PhoneHost : IDisposable
         Volatile.Write(ref attachedUsb,attached.ToImmutableHashSet());
         foreach (var (id,cancel) in usbCopies)
             if (!attached.Contains(id)) try { cancel.Cancel(); } catch (ObjectDisposedException) { }
+        if (attached.Count == 0 && Error != null &&
+            (Error.StartsWith("USB ·", StringComparison.Ordinal) || Error.StartsWith("Không gửi được tiến độ USB", StringComparison.Ordinal)))
+            Error = null;
     }
 
     public Live Current(string id) => usbRuns.TryGetValue(id, out var live)

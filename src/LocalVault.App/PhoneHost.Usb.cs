@@ -130,7 +130,7 @@ internal sealed partial class PhoneHost
         {
             const string prefix = "lv-progress-";
             var entries = PortableShellDemo.ListChildren(candidate.ContainerFolder);
-            if (entries.Count >= 256 || entries.Count(e => e.Name.StartsWith(prefix)) >= 8)
+            if (entries.Count >= 256 || entries.Count(e => e.Name.StartsWith(prefix)) >= 24)
             {
                 Error="USB · Hãy mở LocalVault Sync để nhận cấu hình.";
                 return false;

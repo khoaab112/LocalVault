@@ -243,18 +243,22 @@ public sealed class PortableDeployerService
         // 1. Đảm bảo toàn bộ cấu trúc thư mục kho tồn tại (không bao giờ xóa media/, data/, thumbnails/...)
         targetPaths.EnsureDirectoriesExist();
 
-        // 2. Nếu là nâng cấp trên kho đã có dữ liệu -> tự động sao lưu vault.db trước
+        // 2. Nếu là nâng cấp trên kho đã có dữ liệu -> tự động sao lưu vault.db trước trên luồng nền (tránh đơ UI Setup với DB lớn)
         if (isUpgrade)
         {
             progress?.Report((0, 100, "Đang sao lưu cơ sở dữ liệu trước khi nâng cấp..."));
-            var factory = new SqliteConnectionFactory(targetPaths.DatabasePath);
-            var repo = new VaultRepository(factory);
-            backupPath = repo.BackupBeforeUpgrade(targetPaths.BackupsDirectory);
-            SqliteConnectionFactory.ClearAllPools();
+            backupPath = await Task.Run(() =>
+            {
+                var factory = new SqliteConnectionFactory(targetPaths.DatabasePath);
+                var repo = new VaultRepository(factory);
+                string bp = repo.BackupBeforeUpgrade(targetPaths.BackupsDirectory);
+                SqliteConnectionFactory.ClearAllPools();
+                return bp;
+            }, ct);
         }
 
         // 3. Sao chép mới thư mục app/ một cách an toàn (dùng thư mục tạm app_updating rồi swap để giảm rủi ro nửa chừng)
-        var sourceFiles = Directory.GetFiles(payloadAppDirectory, "*", SearchOption.AllDirectories);
+        var sourceFiles = await Task.Run(() => Directory.GetFiles(payloadAppDirectory, "*", SearchOption.AllDirectories), ct);
 
         // Kiểm tra thêm thư mục payload/models/ (AI Local People/Pets + GeoNames v2 Địa điểm offline)
         string? payloadRoot = Directory.GetParent(payloadAppDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))?.FullName;
