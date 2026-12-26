@@ -999,7 +999,7 @@ public class LibraryViewerActivity extends Activity {
                 rval.setTypeface(Typeface.DEFAULT_BOLD);
                 rval.setTextColor(0xFF0F172A);
                 rval.setSingleLine(true);
-                rval.setEllipsize(TextUtils.TruncateAt.END);
+                rval.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 rval.setPadding(px.applyAsInt(8), 0, 0, 0);
                 topRow.addView(rval);
                 block.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
@@ -1011,7 +1011,7 @@ public class LibraryViewerActivity extends Activity {
                 rsub.setBackground(box.apply(0xFFF8FAFC, 8));
                 rsub.setPadding(px.applyAsInt(10), px.applyAsInt(6), px.applyAsInt(10), px.applyAsInt(6));
                 rsub.setMaxLines(2);
-                rsub.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                rsub.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
                 LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-1, -2);
                 subLp.topMargin = px.applyAsInt(6);
                 block.addView(rsub, subLp);
