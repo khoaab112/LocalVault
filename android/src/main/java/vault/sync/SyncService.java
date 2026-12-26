@@ -151,6 +151,7 @@ public class SyncService extends Service {
             state,done,count,uploaded,errors,sent,SystemClock.elapsedRealtime()-started,hashMs,beginMs,chunkMs,chunks));
     }
     private int done,count,errors;
+    private long speedWindowTime,speedWindowSent;
     private volatile boolean hasPendingBackup;
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifiLock;
@@ -577,6 +578,7 @@ public class SyncService extends Service {
             }
         }
         uploaded=0;currentAlbum="";started=SystemClock.elapsedRealtime();
+        speedWindowTime=started;speedWindowSent=0;
         hashMs=beginMs=chunkMs=chunks=0;
         hasPendingBackup=!pending.isEmpty();
         if(!pending.isEmpty()&&(visible||foreground)){
@@ -631,7 +633,8 @@ public class SyncService extends Service {
             if(interrupt())return;
             progress(result);
             configure(new JSONObject().put("results",results).put("revision",revision).put("status",result).put("error",errors>0));
-            if(config.getInt("revision")!=revision)dirty=true;
+            if(uploaded==0 && errors==0)revision=config.getInt("revision");
+            else if(config.getInt("revision")!=revision)dirty=true;
             if(!pending.isEmpty()||errors>0){
                 perf("finished");
                 event("Sao lưu lên "+prefs.getString("vault","PC")+(firstIssue.isEmpty()?"":" · "+firstIssue),errors>0?"error":"done",uploaded,sent,errors);
@@ -684,8 +687,14 @@ public class SyncService extends Service {
     }
     void reportTransfer()throws Exception{
         perf("progress");
-        lastReport=SystemClock.elapsedRealtime();
-        double speed=sent*1000d/Math.max(1,lastReport-started);
+        long now=SystemClock.elapsedRealtime();
+        lastReport=now;
+        long winMs=Math.max(1,now-speedWindowTime);
+        long winBytes=Math.max(0,sent-speedWindowSent);
+        double speed=winBytes>0 && winMs>=300
+            ? (winBytes*1000d/winMs)
+            : (sent*1000d/Math.max(1,now-started));
+        if(winMs>=3500){speedWindowTime=now;speedWindowSent=sent;}
         int left=Math.max(0,count-done);
         transfer=new Transfer(done,count,sent,left,(int)(100d*done/Math.max(1,count)),speed,currentAlbum,System.currentTimeMillis()-lastReport+started);
         String text=String.format(Locale.forLanguageTag("vi-VN"),"Đang sao lưu · Còn %,d tệp (%,d/%,d) · %.1f MB",left,done,count,sent/1048576d);

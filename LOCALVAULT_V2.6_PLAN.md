@@ -52,6 +52,10 @@
 
 ---
 
-## 4. Ghi chú các bản vá đã hoàn thành trong cuối đợt v2.5 (đã push lên `origin/v2.5`)
-- `4abe3d9`: Sửa crash native `0xc0000005` trong `OnnxSessionFactory.Create`, đẩy sao lưu DB của `LocalVault.Setup.exe` ra luồng nền (hết `(Not Responding)`), và sửa dòng đỏ giả `USB · Hãy mở LocalVault Sync để nhận cấu hình.`.
-- `b502c3f`: Bổ sung `WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY`) trên Android `SyncService`.
+## 4. Ghi chú các bản vá đã hoàn thành
+- **Cuối đợt v2.5 (`origin/v2.5`):**
+  - `4abe3d9`: Sửa crash native `0xc0000005` trong `OnnxSessionFactory.Create`, đẩy sao lưu DB của `LocalVault.Setup.exe` ra luồng nền (hết `(Not Responding)`), và sửa dòng đỏ giả `USB · Hãy mở LocalVault Sync để nhận cấu hình.`.
+  - `b502c3f`: Bổ sung `WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY`) trên Android `SyncService`.
+- **Đã hoàn thành trên nhánh `v2.6`:**
+  - `ad77dd1`: Nâng `KeepAliveTimeout = 10 phút` + bỏ `MinRequestBodyDataRate` (`PhoneHost.cs`), thêm retry socket keep-alive cũ (`Lan.java`), thêm `HashIndexStore` lưu `SHA-256` bền vững trên Android và `hasPendingBackup` giữ nền.
+  - Sửa vòng lặp spam `Đang đối chiếu` → `Không có sự thay đổi` mỗi 12 giây sau khi rảnh (đồng bộ `revision` khi `uploaded == 0 && errors == 0`) và đổi hiển thị tốc độ sang cửa sổ tức thời ~3,5 giây (`SyncService.java`).
