@@ -68,10 +68,11 @@ public class LibraryViewerActivity extends Activity {
 
     private ZoomImageView photoView;
     private SurfaceView videoSurface;
-    private LinearLayout loadingBox, bottomWrap;
+    private LinearLayout loadingBox, topBar, bottomWrap;
     private TextView loadingText, titleView, metaView, statusBadge, videoCurTimeView, videoDurTimeView;
     private LinearLayout videoControls;
-    private Button livePlayBtn, playPauseBtn, downloadBtn;
+    private Button livePlayBtn, playPauseBtn, fullscreenBtn, downloadBtn;
+    private boolean chromeHidden;
     private SeekBar seekBar;
     private MediaPlayer mediaPlayer;
     private LanMediaDataSource activeDataSource;
@@ -152,7 +153,9 @@ public class LibraryViewerActivity extends Activity {
             return insets;
         });
 
-        photoView = new ZoomImageView(this, () -> navigate(-1), () -> navigate(1));
+        photoView = new ZoomImageView(this, () -> navigate(-1), () -> navigate(1), () -> {
+            if (chromeHidden) setChromeHidden(false);
+        });
         root.addView(photoView, new FrameLayout.LayoutParams(-1, -1));
 
         videoSurface = new SurfaceView(this);
@@ -196,6 +199,10 @@ public class LibraryViewerActivity extends Activity {
             }
             @Override
             public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (chromeHidden) {
+                    setChromeHidden(false);
+                    return true;
+                }
                 if (!items.isEmpty() && items.get(index).mediaType == 1) togglePlayPause();
                 return true;
             }
@@ -225,7 +232,7 @@ public class LibraryViewerActivity extends Activity {
         root.addView(loadingBox, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
         // Top bar (clean & spacious: only back button + full-width filename/metadata)
-        LinearLayout topBar = new LinearLayout(this);
+        topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(0xCC111827);
@@ -397,6 +404,20 @@ public class LibraryViewerActivity extends Activity {
         sbBadgeLp.rightMargin = dp(8);
         actionRow.addView(statusBadge, sbBadgeLp);
 
+        fullscreenBtn = new Button(this);
+        fullscreenBtn.setText("⛶");
+        fullscreenBtn.setTextSize(17);
+        fullscreenBtn.setTextColor(Color.WHITE);
+        fullscreenBtn.setBackground(pill(0xFF283345, 20));
+        fullscreenBtn.setElevation(0);
+        fullscreenBtn.setStateListAnimator(null);
+        fullscreenBtn.setPadding(0, 0, 0, 0);
+        fullscreenBtn.setContentDescription("Ẩn thanh trên và dưới để xem toàn màn hình");
+        fullscreenBtn.setOnClickListener(v -> setChromeHidden(true));
+        LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        fsLp.rightMargin = dp(8);
+        actionRow.addView(fullscreenBtn, fsLp);
+
         downloadBtn = new Button(this);
         downloadBtn.setText("↓  Tải");
         downloadBtn.setAllCaps(false);
@@ -417,6 +438,29 @@ public class LibraryViewerActivity extends Activity {
         root.addView(bottomWrap, bwLp);
 
         setContentView(root);
+    }
+
+    private void setChromeHidden(boolean hidden) {
+        chromeHidden = hidden;
+        int vis = hidden ? View.GONE : View.VISIBLE;
+        if (topBar != null) topBar.setVisibility(vis);
+        if (bottomWrap != null) bottomWrap.setVisibility(vis);
+        if (Build.VERSION.SDK_INT >= 30) {
+            var ctrl = getWindow().getInsetsController();
+            if (ctrl != null) {
+                if (hidden) {
+                    ctrl.hide(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                    ctrl.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                } else {
+                    ctrl.show(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                }
+            }
+        } else {
+            int flags = hidden
+                ? (View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
+                : View.SYSTEM_UI_FLAG_VISIBLE;
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        }
     }
 
     private void navigate(int delta) {
@@ -1129,7 +1173,7 @@ public class LibraryViewerActivity extends Activity {
         private int activePointerId = MotionEvent.INVALID_POINTER_ID;
         private boolean dragging;
 
-        ZoomImageView(Context ctx, Runnable onSwipePrev, Runnable onSwipeNext) {
+        ZoomImageView(Context ctx, Runnable onSwipePrev, Runnable onSwipeNext, Runnable onSingleTap) {
             super(ctx);
             setScaleType(ScaleType.MATRIX);
             scaleDetector = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -1152,6 +1196,11 @@ public class LibraryViewerActivity extends Activity {
                 }
             });
             gestureDetector = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
+                @Override
+                public boolean onSingleTapConfirmed(MotionEvent e) {
+                    if (onSingleTap != null) onSingleTap.run();
+                    return true;
+                }
                 @Override
                 public boolean onDoubleTap(MotionEvent e) {
                     if (scale > 1.2f) {
