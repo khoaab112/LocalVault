@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Numerics.Tensors;
 using System.Runtime.InteropServices;
 using ImageMagick;
@@ -253,7 +254,7 @@ public sealed class SiglipSemanticSearchService : IDisposable
         }
     }
 
-    public static float[]? EncodeImage(InferenceSession visionSession, string imagePath)
+    public static float[]? PrepareImageTensor(string imagePath)
     {
         if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
             return null;
@@ -283,11 +284,31 @@ public sealed class SiglipSemanticSearchService : IDisposable
                 chw[gOff + i] = rgb[src + 1] * inv - 1.0f;
                 chw[bOff + i] = rgb[src + 2] * inv - 1.0f;
             }
+            return chw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
-            string inputName = visionSession.InputMetadata.ContainsKey("pixel_values")
-                ? "pixel_values"
-                : visionSession.InputMetadata.Keys.First();
+    public static float[]? EncodeImage(InferenceSession visionSession, string imagePath)
+    {
+        float[]? chw = PrepareImageTensor(imagePath);
+        if (chw is null)
+            return null;
 
+        string inputName = visionSession.InputMetadata.ContainsKey("pixel_values")
+            ? "pixel_values"
+            : visionSession.InputMetadata.Keys.First();
+
+        return EncodeImageTensor(visionSession, inputName, chw);
+    }
+
+    private static float[]? EncodeImageTensor(InferenceSession visionSession, string inputName, float[] chw)
+    {
+        try
+        {
             var tensor = new DenseTensor<float>(chw, new[] { 1, 3, ImageSize, ImageSize });
             using var results = visionSession.Run(new[] { NamedOnnxValue.CreateFromTensor(inputName, tensor) });
             float[]? raw = ExtractEmbeddingOutput(results, preferName: "image_embeds");
@@ -331,46 +352,117 @@ public sealed class SiglipSemanticSearchService : IDisposable
             var (visionSession, _) = OnnxSessionFactory.Create(_paths.SemanticVisionModelPath, preferGpu: false);
             using (visionSession)
             {
-                for (int i = 0; i < total; i++)
-                {
-                    while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
-                        Thread.Sleep(120);
+                string inputName = visionSession.InputMetadata.ContainsKey("pixel_values")
+                    ? "pixel_values"
+                    : visionSession.InputMetadata.Keys.First();
 
-                    if (ct.IsCancellationRequested)
+                var pendingDbBatch = new List<(long MediaId, string ModelId, float[] Embedding)>(40);
+                void FlushSemanticBatch()
+                {
+                    if (pendingDbBatch.Count == 0)
+                        return;
+                    _repo.SaveSemanticEmbeddingsBatch(pendingDbBatch);
+                    pendingDbBatch.Clear();
+                }
+
+                // Hàng đợi Prefetch giới hạn 8 ảnh (~4.8 MB RAM) để giải mã thumbnail song song với suy luận ONNX
+                using var prefetch = new BlockingCollection<(MediaItem Item, float[]? Tensor)>(boundedCapacity: 8);
+                var producerTask = Task.Factory.StartNew(() =>
+                {
+                    try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; } catch { }
+                    try
                     {
+                        foreach (var item in targets)
+                        {
+                            if (ct.IsCancellationRequested)
+                                break;
+                            while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
+                                Thread.Sleep(150);
+                            if (ct.IsCancellationRequested)
+                                break;
+
+                            string? imgPath = ResolveIndexImagePath(item);
+                            float[]? tensor = string.IsNullOrEmpty(imgPath) ? null : PrepareImageTensor(imgPath);
+                            prefetch.Add((item, tensor), ct);
+                        }
+                    }
+                    catch (OperationCanceledException) { }
+                    finally
+                    {
+                        prefetch.CompleteAdding();
+                    }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+                int processed = 0;
+                try
+                {
+                    foreach (var (item, tensor) in prefetch.GetConsumingEnumerable(ct))
+                    {
+                        while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
+                        {
+                            FlushSemanticBatch();
+                            Thread.Sleep(150);
+                        }
+
+                        if (ct.IsCancellationRequested)
+                            break;
+
+                        processed++;
                         PublishProgress(new SemanticIndexProgress
                         {
-                            IsRunning = false,
-                            StageName = "Cancelled",
-                            Processed = i,
+                            IsRunning = true,
+                            StageName = "Indexing",
+                            Processed = processed,
                             Total = total,
-                            IndexedCount = indexed
-                        }, completed: true);
-                        return;
-                    }
+                            IndexedCount = indexed,
+                            CurrentItemName = item.OriginalFileName
+                        });
 
-                    var item = targets[i];
+                        if (tensor is null)
+                            continue;
+
+                        float[]? vec = EncodeImageTensor(visionSession, inputName, tensor);
+                        if (vec is null)
+                            continue;
+
+                        pendingDbBatch.Add((item.Id, ModelId, vec));
+                        UpsertCacheEntry(item.Id, item.IsLocked, vec);
+                        indexed++;
+
+                        if (pendingDbBatch.Count >= 32)
+                            FlushSemanticBatch();
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    try { FlushSemanticBatch(); } catch { }
                     PublishProgress(new SemanticIndexProgress
                     {
-                        IsRunning = true,
-                        StageName = "Indexing",
-                        Processed = i + 1,
+                        IsRunning = false,
+                        StageName = "Cancelled",
+                        Processed = processed,
                         Total = total,
-                        IndexedCount = indexed,
-                        CurrentItemName = item.OriginalFileName
-                    });
+                        IndexedCount = indexed
+                    }, completed: true);
+                    return;
+                }
+                finally
+                {
+                    try { FlushSemanticBatch(); } catch { }
+                    try { producerTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+                }
 
-                    string? imgPath = ResolveIndexImagePath(item);
-                    if (string.IsNullOrEmpty(imgPath))
-                        continue;
-
-                    float[]? vec = EncodeImage(visionSession, imgPath);
-                    if (vec is null)
-                        continue;
-
-                    _repo.SaveSemanticEmbedding(item.Id, ModelId, vec);
-                    UpsertCacheEntry(item.Id, item.IsLocked, vec);
-                    indexed++;
+                if (ct.IsCancellationRequested)
+                {
+                    PublishProgress(new SemanticIndexProgress
+                    {
+                        IsRunning = false,
+                        StageName = "Cancelled",
+                        Processed = processed,
+                        Total = total,
+                        IndexedCount = indexed
+                    }, completed: true);
+                    return;
                 }
             }
 

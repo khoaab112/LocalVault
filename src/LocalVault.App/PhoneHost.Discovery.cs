@@ -260,8 +260,8 @@ internal sealed partial class PhoneHost
         if (choice=="ignore") { Ports[port]=new(d.Name,"Đã bỏ qua",Ignored:true); return; }
         bool sameOffer = old.Offer && old.Hello?.Installation == d.Installation && old.Hello?.PublicKeyDigest == d.PublicKeyDigest;
         bool resume = !sameOffer && phone != null && d.TrustedPc == pc && Store.KnowsUsbIdentity(phone.Id, d);
-        bool restore = !resume && !sameOffer && phone != null && d.TrustedPc == null && Store.CanAutoRestoreUsb(phone.Id, d);
-        if (!resume && !restore && choice != d.Challenge)
+        // LV-006: Never silently auto-restore an unknown installation/public key without explicit user approval.
+        if (!resume && choice != d.Challenge)
         {
             if (!old.Offer || old.Hello?.Challenge!=d.Challenge || old.Hello?.PublicKeyDigest!=d.PublicKeyDigest ||
                 old.Hello?.Installation!=d.Installation || old.Name!=d.Name)
@@ -269,8 +269,8 @@ internal sealed partial class PhoneHost
             return;
         }
         link=new UsbHandshake(d,pc,Now);
-        string kind = resume ? "resume" : restore ? "restore" : "pair";
-        string label = restore ? "Đang khôi phục kết nối USB…" : Waiting;
+        string kind = resume ? "resume" : "pair";
+        string label = Waiting;
         if (!Ports.TryUpdate(port,new(d.Name,label,d,link),old)) { link.Dispose(); return; }
         try { Send(c,link,kind); }
         catch

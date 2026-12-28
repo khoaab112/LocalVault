@@ -190,8 +190,11 @@ final class DownloadWorker {
         }
         if ("pause".equals(action)) {
             service.event("Tạm dừng tải về điện thoại", "pause", 0, 0, 0);
+            service.notifyDownload("LocalVault Sync · Đã tạm dừng tải về", "Nhấn để tiếp tục tải tệp vào Album LocalVault", 0, 0, false, false, false);
         } else if ("cancel".equals(action)) {
             service.event("Đã hủy tải về điện thoại", "info", 0, 0, 0);
+            prefs.edit().remove("hasPendingDownload").apply();
+            service.cancelDownloadNotification();
             live = null;
         }
         SyncService.dirty = true;
@@ -301,6 +304,93 @@ final class DownloadWorker {
         return matched;
     }
 
+    record LocalMediaMatch(Uri uri, String displayName, String relativePath, String mimeType) {
+        String folderLabel() {
+            String p = relativePath == null ? "" : relativePath.trim();
+            while (p.endsWith("/")) p = p.substring(0, p.length() - 1);
+            int slash = p.lastIndexOf('/');
+            return slash >= 0 ? p.substring(slash + 1) : (p.isEmpty() ? "Bộ nhớ máy" : p);
+        }
+    }
+
+    static LocalMediaMatch findLocalMediaOnDevice(Context ctx, long expectedSize, String expectedSha256) {
+        if (ctx == null || expectedSize <= 0 || expectedSha256 == null || expectedSha256.isEmpty()) return null;
+        if (!SyncService.allowed(ctx)) return null;
+        String wanted = expectedSha256.toLowerCase(Locale.ROOT);
+        ContentResolver resolver = ctx.getContentResolver();
+        String[] cols = {
+            _ID, DISPLAY_NAME, RELATIVE_PATH, MIME_TYPE, DATE_MODIFIED, VOLUME_NAME,
+            MediaStore.Files.FileColumns.MEDIA_TYPE
+        };
+        HashIndexStore idxStore = null;
+        try (Cursor c = resolver.query(
+                MediaStore.Files.getContentUri("external"),
+                cols,
+                "media_type IN (1,3) AND is_pending=0 AND _size=?",
+                new String[]{Long.toString(expectedSize)},
+                DATE_MODIFIED + " DESC")) {
+            if (c == null) return null;
+            while (c.moveToNext()) {
+                long id = c.getLong(0);
+                String name = c.getString(1);
+                String relPath = c.getString(2);
+                String mime = c.getString(3);
+                long mod = c.getLong(4);
+                String vol = c.getString(5);
+                int mt = c.getInt(6);
+                String sourceId = vol + "/" + id;
+                String cacheKey = sourceId + ":" + expectedSize + ":" + mod;
+                String hash = HASH_CACHE.get(cacheKey);
+                if (hash == null) {
+                    if (idxStore == null) idxStore = new HashIndexStore(ctx);
+                    hash = idxStore.get(sourceId, expectedSize, mod);
+                }
+                Uri base = mt == 1
+                    ? MediaStore.Images.Media.getContentUri(vol)
+                    : MediaStore.Video.Media.getContentUri(vol);
+                Uri contentUri = ContentUris.withAppendedId(base, id);
+                if (hash == null) {
+                    Uri origUri = MediaStore.setRequireOriginal(contentUri);
+                    hash = computeUriSha256Static(resolver, origUri, expectedSize);
+                    if (hash != null) {
+                        cacheHash(cacheKey, hash);
+                        if (idxStore != null) idxStore.put(sourceId, expectedSize, mod, hash);
+                    }
+                }
+                if (wanted.equals(hash)) {
+                    String safeMime = (mime != null && !mime.isEmpty()) ? mime : (mt == 3 ? "video/*" : "image/*");
+                    // Dùng URI chuẩn content://media/external/... cho external_primary để Thư viện Xiaomi & mọi trình phát video đều nhận
+                    Uri viewUri = "external_primary".equals(vol)
+                        ? ContentUris.withAppendedId(mt == 1 ? MediaStore.Images.Media.EXTERNAL_CONTENT_URI : MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                        : contentUri;
+                    return new LocalMediaMatch(viewUri, name == null ? "" : name, relPath == null ? "" : relPath, safeMime);
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (idxStore != null) try { idxStore.close(); } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private static String computeUriSha256Static(ContentResolver resolver, Uri uri, long expectedSize) {
+        try (InputStream in = resolver.openInputStream(uri)) {
+            if (in == null) return null;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[128 * 1024];
+            long total = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                md.update(buf, 0, n);
+                total += n;
+            }
+            if (expectedSize > 0 && total != expectedSize) return null;
+            return Lan.hex(md.digest());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     boolean existsOnDevice(long expectedSize, String expectedSha256) {
         Set<Long> sizes = Collections.singleton(expectedSize);
         Set<String> hashes = Collections.singleton(expectedSha256.toLowerCase(Locale.ROOT));
@@ -392,6 +482,7 @@ final class DownloadWorker {
             currentJob = null;
             live = null;
             activeDownloadHashes.clear();
+            prefs.edit().remove("hasPendingDownload").apply();
             return;
         }
         JSONObject job = resp.getJSONObject("job");
@@ -412,8 +503,11 @@ final class DownloadWorker {
             live = new LiveState(jobId, status, completedItems + skippedItems, totalItems, failedItems,
                 completedBytes, totalBytes, 0, "", job.optString("lastError", ""));
             activeDownloadHashes.clear();
+            if (!"paused".equals(status)) prefs.edit().remove("hasPendingDownload").apply();
             return;
         }
+
+        prefs.edit().putBoolean("hasPendingDownload", true).apply();
 
         if (!phoneInitiated && !isReceiveAllowed(prefs)) {
             live = new LiveState(jobId, "awaiting_permission", completedItems + skippedItems, totalItems, failedItems,
@@ -468,7 +562,7 @@ final class DownloadWorker {
             double speedNow = sessionBytes * 1000d / Math.max(1, SystemClock.elapsedRealtime() - startedAt);
             live = new LiveState(jobId, "running", doneNow, totalItems, failedItems,
                 completedBytes, totalBytes, speedNow, name, "");
-            updateNotification(doneNow, totalItems, speedNow, name);
+            updateNotification(doneNow, totalItems, completedBytes, totalBytes, speedNow, name);
 
             // 1. Check if identical copy already exists anywhere readable on device (unless user chose to redownload)
             if (!forceRedownload && existsOnDevice(size, sha256)) {
@@ -542,13 +636,13 @@ final class DownloadWorker {
                         written += n;
                         sessionBytes += n;
                         long now = SystemClock.elapsedRealtime();
-                        if (now - lastHeartbeat >= 1200) {
+                        if (now - lastHeartbeat >= 900) {
                             lastHeartbeat = now;
                             double spd = sessionBytes * 1000d / Math.max(1, now - startedAt);
                             long curBytes = completedBytes + written;
                             live = new LiveState(jobId, "running", completedItems + skippedItems, totalItems, failedItems,
                                 curBytes, totalBytes, spd, name, "");
-                            updateNotification(completedItems + skippedItems, totalItems, spd, name);
+                            updateNotification(completedItems + skippedItems, totalItems, curBytes, totalBytes, spd, name);
                             try {
                                 service.configure(new JSONObject().put("downloadProgress", new JSONObject()
                                     .put("jobId", jobId)
@@ -566,7 +660,8 @@ final class DownloadWorker {
                 keepAliveOk = true;
 
                 if (written != size) {
-                    throw new IOException("Thiếu dữ liệu (" + written + "/" + size + " byte)");
+                    // Truncated stream (e.g., Wi-Fi drop mid-video) -> EOFException so SyncService auto-resumes on reconnect
+                    throw new EOFException("Thiếu dữ liệu (" + written + "/" + size + " byte)");
                 }
                 String actualHash = Lan.hex(md.digest());
                 if (!actualHash.equalsIgnoreCase(sha256)) {
@@ -638,6 +733,15 @@ final class DownloadWorker {
                     || ioEx instanceof java.net.UnknownHostException
                     || ioEx instanceof java.net.ProtocolException
                     || ioEx instanceof EOFException) {
+                    int remainingFiles = Math.max(1, totalItems - (completedItems + skippedItems));
+                    service.notifyDownload(
+                        "LocalVault Sync · Chờ kết nối lại để tải tiếp",
+                        String.format(Locale.forLanguageTag("vi-VN"), "Còn %,d/%,d tệp đang chờ · Tự tiếp tục khi có Wi-Fi/USB", remainingFiles, totalItems),
+                        1000,
+                        totalBytes > 0 ? (int) Math.min(1000L, (completedBytes * 1000L) / totalBytes) : 0,
+                        true,
+                        false,
+                        true);
                     throw ioEx;
                 }
                 activeDownloadHashes.remove(sha256);
@@ -660,9 +764,16 @@ final class DownloadWorker {
             currentJob = null;
             live = null;
             activeDownloadHashes.clear();
+            prefs.edit().remove("hasPendingDownload").apply();
             if (sessionDownloaded > 0) {
                 lastDownloadCompletedAt = SystemClock.elapsedRealtime();
                 lastDownloadCompletedCount = sessionDownloaded;
+                service.notifyDownload(
+                    "LocalVault Sync · Tải về hoàn tất",
+                    String.format(Locale.forLanguageTag("vi-VN"), "Đã tải xong %,d tệp vào Album LocalVault", sessionDownloaded),
+                    0, 0, false, false, false);
+            } else {
+                service.cancelDownloadNotification();
             }
             if (sessionDownloaded > 0 || sessionErrors > 0) {
                 service.event(
@@ -715,12 +826,34 @@ final class DownloadWorker {
         }
     }
 
-    private void updateNotification(int done, int total, double speed, String currentName) {
-        String text = String.format(Locale.forLanguageTag("vi-VN"),
-            "Đã tải %,d/%,d mục · Album LocalVault", done, total);
-        if (speed > 1024) {
-            text += String.format(Locale.getDefault(), " · %.1f MB/s", speed / 1048576d);
+    private void updateNotification(int done, int total, long receivedBytes, long totalBytes, double speed, String currentName) {
+        int permille = totalBytes > 0
+            ? (int) Math.min(1000L, Math.max(0L, (receivedBytes * 1000L) / totalBytes))
+            : (total > 0 ? (int) Math.min(1000L, (done * 1000L) / total) : 0);
+        int pct = permille / 10;
+        int waiting = Math.max(0, total - done - 1);
+        String title = totalBytes > 0
+            ? String.format(Locale.forLanguageTag("vi-VN"), "LocalVault Sync · Đang tải về (%d%%)", pct)
+            : "LocalVault Sync · Đang tải về điện thoại";
+
+        StringBuilder sb = new StringBuilder();
+        if (totalBytes > 0) {
+            sb.append(String.format(Locale.getDefault(), "%.1f / %.1f MB",
+                receivedBytes / 1048576d, totalBytes / 1048576d));
+        } else {
+            sb.append(String.format(Locale.forLanguageTag("vi-VN"), "%,d/%,d tệp", done, total));
         }
-        service.notifyState("LocalVault Sync · Tải về điện thoại", text, total, done, true, total == 0);
+        if (speed > 1024) {
+            sb.append(String.format(Locale.getDefault(), " · %.1f MB/s", speed / 1048576d));
+        }
+        if (waiting > 0) {
+            sb.append(String.format(Locale.forLanguageTag("vi-VN"), " · Còn %,d tệp chờ", waiting));
+        } else if (total > 1) {
+            sb.append(String.format(Locale.forLanguageTag("vi-VN"), " (%,d/%,d)", done + 1, total));
+        }
+        if (currentName != null && !currentName.isEmpty()) {
+            sb.append(" · ").append(currentName);
+        }
+        service.notifyDownload(title, sb.toString(), 1000, permille, true, totalBytes <= 0 && total <= 0, true);
     }
 }

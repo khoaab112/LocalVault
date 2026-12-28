@@ -70,6 +70,12 @@ final class LibraryTabView {
     private RecyclerView mediaRecycler;
     private GridLayoutManager gridLayoutManager;
     private MediaGridAdapter mediaAdapter;
+    private TimelineScrubberView timelineScrubber;
+    private LinearLayout densityBar;
+    private View btnDensityLarge, btnDensityMedium, btnDensityCompact;
+    private DensityIconView iconDensityLarge, iconDensityMedium, iconDensityCompact;
+    private String gridDensityMode = "medium";
+    private int gridSpanCount = 3;
     private int mediaTileHeight;
 
     // Floating Google Photos-style bottom pill menu: (←) [ Thư viện | Khám phá ] (🔍)
@@ -104,9 +110,16 @@ final class LibraryTabView {
 
     private String nextCursorDate = null;
     private Long nextCursorId = null;
+    private String firstCursorDate = null;
+    private Long firstCursorId = null;
     private boolean hasMore = false;
+    private boolean hasMorePrev = false;
     private int totalCount = 0;
+    private int windowStartOffset = 0;
+    private int timelineSeq = 0;
+    private int thumbGen = 0;
     private boolean loadingPage = false;
+    private boolean loadingPrevPage = false;
     private int lastPermVersion = -1;
     private boolean lastBrowseEnabled = false;
     private boolean lastOnline = false;
@@ -337,6 +350,34 @@ final class LibraryTabView {
         drillHeaderRow.addView(drillCountPill, dcpLp);
         contentContainer.addView(drillHeaderRow);
 
+        // 3-mode Grid Density Switcher (matches PC: Large 2-col | Medium 3-col | Compact 4-col, persisted in prefs)
+        gridDensityMode = normalizeDensityMode(prefs.getString("lib_grid_density", "medium"));
+        gridSpanCount = spanCountForDensity(gridDensityMode);
+        densityBar = new LinearLayout(activity);
+        densityBar.setOrientation(LinearLayout.HORIZONTAL);
+        densityBar.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        densityBar.setPadding(dp(12), dp(0), dp(12), dp(6));
+
+        LinearLayout densityPill = new LinearLayout(activity);
+        densityPill.setOrientation(LinearLayout.HORIZONTAL);
+        densityPill.setGravity(Gravity.CENTER_VERTICAL);
+        densityPill.setBackground(round(Color.WHITE, 0xffdfe5ec, 1, 14));
+        densityPill.setPadding(dp(3), dp(3), dp(3), dp(3));
+
+        iconDensityLarge = new DensityIconView(activity, 0);
+        btnDensityLarge = wrapDensityBtn(iconDensityLarge, "Hiển thị lớn", "large");
+        iconDensityMedium = new DensityIconView(activity, 1);
+        btnDensityMedium = wrapDensityBtn(iconDensityMedium, "Hiển thị vừa", "medium");
+        iconDensityCompact = new DensityIconView(activity, 2);
+        btnDensityCompact = wrapDensityBtn(iconDensityCompact, "Hiển thị gọn", "compact");
+
+        densityPill.addView(btnDensityLarge, new LinearLayout.LayoutParams(dp(34), dp(28)));
+        densityPill.addView(btnDensityMedium, new LinearLayout.LayoutParams(dp(34), dp(28)));
+        densityPill.addView(btnDensityCompact, new LinearLayout.LayoutParams(dp(34), dp(28)));
+        densityBar.addView(densityPill, new LinearLayout.LayoutParams(-2, -2));
+        contentContainer.addView(densityBar, new LinearLayout.LayoutParams(-1, -2));
+        updateDensityButtonsUi();
+
         // Info count & busy bar (hidden when empty to avoid blank gaps)
         infoRow = new LinearLayout(activity);
         infoRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -429,18 +470,18 @@ final class LibraryTabView {
         bodyHost.addView(scrollView, new FrameLayout.LayoutParams(-1, -1));
 
         // High-performance RecyclerView for Media Grids (supports 10,000+ photos at 60-120fps without OOM)
-        mediaTileHeight = Math.max(dp(106), (activity.getResources().getDisplayMetrics().widthPixels - dp(42)) / 3);
+        mediaTileHeight = computeTileHeightForSpan(gridSpanCount);
         mediaRecycler = new RecyclerView(activity);
-        mediaRecycler.setPadding(dp(9), 0, dp(9), dp(84));
+        applyRecyclerGridPadding();
         mediaRecycler.setClipToPadding(false);
         mediaRecycler.setHasFixedSize(false);
         mediaRecycler.setItemAnimator(null);
-        gridLayoutManager = new GridLayoutManager(activity, 3);
+        gridLayoutManager = new GridLayoutManager(activity, gridSpanCount);
         gridLayoutManager.setSpanSizeLookup(new GridLayoutManager.SpanSizeLookup() {
             @Override
             public int getSpanSize(int position) {
-                if (position < 0 || position >= gridEntries.size()) return 3;
-                return gridEntries.get(position).type == TYPE_MEDIA_TILE ? 1 : 3;
+                if (position < 0 || position >= gridEntries.size()) return gridSpanCount;
+                return gridEntries.get(position).type == TYPE_MEDIA_TILE ? 1 : gridSpanCount;
             }
         });
         mediaRecycler.setLayoutManager(gridLayoutManager);
@@ -463,6 +504,26 @@ final class LibraryTabView {
                     if (lastVis >= gridEntries.size() - 18) {
                         loadNextPage();
                     }
+                }
+                if (hasMorePrev && !loadingPrevPage && !loadingPage && isShowingMediaGrid()) {
+                    int firstVis = gridLayoutManager.findFirstVisibleItemPosition();
+                    if (firstVis >= 0 && firstVis <= 10) {
+                        loadPreviousPage();
+                    }
+                }
+                if (timelineScrubber != null && isShowingMediaGrid() && totalCount > 0) {
+                    int firstVis = gridLayoutManager.findFirstVisibleItemPosition();
+                    int mediaIdx = 0;
+                    if (firstVis >= 0 && firstVis < gridEntries.size()) {
+                        for (int k = firstVis; k < Math.min(gridEntries.size(), firstVis + 6); k++) {
+                            GridEntry ge = gridEntries.get(k);
+                            if (ge.type == TYPE_MEDIA_TILE) {
+                                mediaIdx = Math.max(0, ge.itemIndex);
+                                break;
+                            }
+                        }
+                    }
+                    timelineScrubber.onGridScrolled(windowStartOffset + mediaIdx, totalCount);
                 }
             }
         });
@@ -506,6 +567,11 @@ final class LibraryTabView {
             }
         });
         bodyHost.addView(mediaRecycler, new FrameLayout.LayoutParams(-1, -1));
+
+        // Google Photos-style right-edge timeline scrubber overlay (only visible on Media Grids)
+        timelineScrubber = new TimelineScrubberView(activity, this::jumpToTimelineBucket);
+        timelineScrubber.setVisibility(View.GONE);
+        bodyHost.addView(timelineScrubber, new FrameLayout.LayoutParams(-1, -1));
 
         // Legacy loadMoreBtn kept as hidden placeholder (RecyclerView renders footer natively)
         loadMoreBtn = new Button(activity);
@@ -1138,6 +1204,7 @@ final class LibraryTabView {
         ++requestSeq;
         loadingPage = false;
         busyBar.setVisibility(View.GONE);
+        ++thumbGen;
         thumbRequested.clear();
         thumbExec.getQueue().clear();
         items.clear();
@@ -1149,8 +1216,13 @@ final class LibraryTabView {
         gridHost.removeAllViews();
         nextCursorDate = null;
         nextCursorId = null;
+        firstCursorDate = null;
+        firstCursorId = null;
         hasMore = false;
+        hasMorePrev = false;
+        loadingPrevPage = false;
         totalCount = 0;
+        windowStartOffset = 0;
         drillCountPill.setVisibility(View.GONE);
         if (subTab != 0 || drillTitle != null || showingAllAlbums) {
             mainCountPill.setVisibility(View.GONE);
@@ -1158,6 +1230,11 @@ final class LibraryTabView {
         boolean mediaMode = isShowingMediaGrid();
         mediaRecycler.setVisibility(mediaMode ? View.VISIBLE : View.GONE);
         scrollView.setVisibility(mediaMode ? View.GONE : View.VISIBLE);
+        if (densityBar != null) densityBar.setVisibility(mediaMode ? View.VISIBLE : View.GONE);
+        if (timelineScrubber != null) {
+            timelineScrubber.setVisibility(mediaMode ? View.VISIBLE : View.GONE);
+            timelineScrubber.clearTimeline();
+        }
         if (!mediaMode && pendingRestoreScrollY <= 0) {
             scrollView.scrollTo(0, 0);
         } else if (mediaMode && pendingRestoreRecyclerPos <= 0 && gridLayoutManager != null) {
@@ -1185,7 +1262,279 @@ final class LibraryTabView {
             loadExplore();
         } else {
             loadNextPage();
+            loadTimelineIndex();
         }
+    }
+
+    private static String normalizeDensityMode(String mode) {
+        if ("large".equalsIgnoreCase(mode)) return "large";
+        if ("compact".equalsIgnoreCase(mode)) return "compact";
+        return "medium";
+    }
+
+    private static int spanCountForDensity(String mode) {
+        if ("large".equals(mode)) return 3;
+        if ("compact".equals(mode)) return 5;
+        return 4;
+    }
+
+    private int tileMarginPx() {
+        if (gridSpanCount >= 5) return dp(1);
+        if (gridSpanCount == 4) return dp(2);
+        return dp(3);
+    }
+
+    private int tileCornerDp() {
+        if (gridSpanCount >= 5) return 2;
+        if (gridSpanCount == 4) return 4;
+        return 10;
+    }
+
+    private void applyRecyclerGridPadding() {
+        if (mediaRecycler == null) return;
+        int hPad = gridSpanCount >= 5 ? dp(2) : (gridSpanCount == 4 ? dp(4) : dp(9));
+        mediaRecycler.setPadding(hPad, 0, hPad, dp(84));
+    }
+
+    private int computeTileHeightForSpan(int span) {
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int hPad = span >= 5 ? dp(4) : (span == 4 ? dp(8) : dp(18));
+        int m = span >= 5 ? dp(2) : (span == 4 ? dp(4) : dp(6));
+        int cell = Math.max(dp(64), (screenW - hPad - span * m) / Math.max(1, span));
+        return cell;
+    }
+
+    private FrameLayout wrapDensityBtn(DensityIconView icon, String desc, String mode) {
+        FrameLayout f = new FrameLayout(activity);
+        f.setClickable(true);
+        f.setFocusable(true);
+        f.setContentDescription(desc);
+        f.addView(icon, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
+        f.setOnClickListener(v -> setGridDensityMode(mode));
+        return f;
+    }
+
+    private void setGridDensityMode(String mode) {
+        String norm = normalizeDensityMode(mode);
+        if (norm.equals(gridDensityMode)) return;
+        gridDensityMode = norm;
+        gridSpanCount = spanCountForDensity(norm);
+        mediaTileHeight = computeTileHeightForSpan(gridSpanCount);
+        prefs.edit().putString("lib_grid_density", norm).apply();
+        updateDensityButtonsUi();
+
+        if (gridLayoutManager != null && mediaRecycler != null && mediaAdapter != null) {
+            int anchorPos = gridLayoutManager.findFirstVisibleItemPosition();
+            applyRecyclerGridPadding();
+            gridLayoutManager.setSpanCount(gridSpanCount);
+            mediaRecycler.getRecycledViewPool().clear();
+            mediaAdapter.notifyDataSetChanged();
+            if (anchorPos > 0 && anchorPos < gridEntries.size()) {
+                gridLayoutManager.scrollToPositionWithOffset(anchorPos, 0);
+            }
+        }
+    }
+
+    private void updateDensityButtonsUi() {
+        applyDensityBtnStyle(btnDensityLarge, iconDensityLarge, "large".equals(gridDensityMode));
+        applyDensityBtnStyle(btnDensityMedium, iconDensityMedium, "medium".equals(gridDensityMode));
+        applyDensityBtnStyle(btnDensityCompact, iconDensityCompact, "compact".equals(gridDensityMode));
+    }
+
+    private void applyDensityBtnStyle(View btn, DensityIconView icon, boolean active) {
+        if (btn == null || icon == null) return;
+        btn.setBackground(active ? round(0xffdbeafe, 0xff93c5fd, 1, 10) : null);
+        icon.setColor(active ? 0xff1a73e8 : 0xff64748b);
+    }
+
+    private static final class DensityIconView extends View {
+        private final int mode; // 0=large (1 box), 1=medium (2x2), 2=compact (3x3)
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+
+        DensityIconView(Context ctx, int mode) {
+            super(ctx);
+            this.mode = mode;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * 1.4f);
+            paint.setColor(0xff64748b);
+        }
+
+        void setColor(int c) {
+            paint.setColor(c);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth(), h = getHeight();
+            float pad = w * 0.1f;
+            if (mode == 0) {
+                float r = w * 0.14f;
+                rect.set(pad, pad, w - pad, h - pad);
+                canvas.drawRoundRect(rect, r, r, paint);
+            } else if (mode == 1) {
+                float gap = w * 0.12f;
+                float cell = (w - pad * 2 - gap) / 2f;
+                float r = cell * 0.22f;
+                for (int row = 0; row < 2; row++) {
+                    for (int col = 0; col < 2; col++) {
+                        float l = pad + col * (cell + gap);
+                        float t = pad + row * (cell + gap);
+                        rect.set(l, t, l + cell, t + cell);
+                        canvas.drawRoundRect(rect, r, r, paint);
+                    }
+                }
+            } else {
+                float gap = w * 0.08f;
+                float cell = (w - pad * 2 - gap * 2) / 3f;
+                float r = cell * 0.2f;
+                for (int row = 0; row < 3; row++) {
+                    for (int col = 0; col < 3; col++) {
+                        float l = pad + col * (cell + gap);
+                        float t = pad + row * (cell + gap);
+                        rect.set(l, t, l + cell, t + cell);
+                        canvas.drawRoundRect(rect, r, r, paint);
+                    }
+                }
+            }
+        }
+    }
+
+    private void loadTimelineIndex() {
+        if (timelineScrubber == null || !isShowingMediaGrid()) return;
+        final int tSeq = ++timelineSeq;
+        final String filterToSend = drillTitle != null ? drillFilter : "all";
+        final Long albId = drillTitle != null ? drillAlbumId : null;
+        final Long pId = drillTitle != null ? drillPersonId : null;
+        final String plName = drillTitle != null ? drillPlaceName : null;
+        final String sQuery = drillTitle != null ? drillSearch : null;
+
+        apiExec.execute(() -> {
+            try {
+                JSONObject res = client.fetchTimeline(filterToSend, albId, sQuery, pId, plName);
+                int total = res.optInt("totalCount", 0);
+                JSONArray arr = res.optJSONArray("buckets");
+                List<TimelineScrubberView.Bucket> list = new ArrayList<>();
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject b = arr.getJSONObject(i);
+                        String jCursor = b.isNull("jumpCursorDate") ? null : b.optString("jumpCursorDate", null);
+                        list.add(new TimelineScrubberView.Bucket(
+                            b.optInt("year", 0),
+                            b.optInt("month", 0),
+                            b.optInt("day", 0),
+                            b.optInt("count", 0),
+                            b.optInt("offset", 0),
+                            jCursor));
+                    }
+                }
+                ui.post(() -> {
+                    if (tSeq != timelineSeq || timelineScrubber == null || !isShowingMediaGrid()) return;
+                    timelineScrubber.setTimeline(total, list);
+                });
+            } catch (Exception ignored) {
+                // Older PC server without /browse/timeline gracefully falls back to no scrubber
+            }
+        });
+    }
+
+    private void jumpToTimelineBucket(TimelineScrubberView.Bucket bucket) {
+        if (!isShowingMediaGrid() || bucket == null) return;
+        ++requestSeq; // Cancel any in-flight page load
+        ++thumbGen;
+        loadingPage = false;
+        loadingPrevPage = false;
+        thumbRequested.clear();
+        thumbExec.getQueue().clear();
+        items.clear();
+        gridEntries.clear();
+        activeTileHolders.clear();
+        dayItemIds.clear();
+        if (mediaAdapter != null) mediaAdapter.notifyDataSetChanged();
+
+        windowStartOffset = Math.max(0, bucket.offset);
+        nextCursorDate = bucket.jumpCursorDate;
+        nextCursorId = bucket.jumpCursorDate == null ? null : Long.MAX_VALUE;
+        firstCursorDate = null;
+        firstCursorId = null;
+        hasMore = true;
+        hasMorePrev = bucket.offset > 0 && bucket.jumpCursorDate != null;
+        if (gridLayoutManager != null) gridLayoutManager.scrollToPositionWithOffset(0, 0);
+        loadNextPage();
+    }
+
+    private void loadPreviousPage() {
+        if (loadingPrevPage || !hasMorePrev || firstCursorDate == null || firstCursorId == null) return;
+        final int seq = requestSeq;
+        loadingPrevPage = true;
+        final String filterToSend = drillTitle != null ? drillFilter : "all";
+        final Long albId = drillTitle != null ? drillAlbumId : null;
+        final Long pId = drillTitle != null ? drillPersonId : null;
+        final String plName = drillTitle != null ? drillPlaceName : null;
+        final String sQuery = drillTitle != null ? drillSearch : null;
+        final String cDate = firstCursorDate;
+        final Long cId = firstCursorId;
+
+        apiExec.execute(() -> {
+            try {
+                JSONObject res = client.fetchItems(filterToSend, albId, sQuery, cDate, cId, 60, pId, plName, "prev");
+                boolean morePrev = res.optBoolean("hasMore", false);
+                String fDate = res.isNull("firstCursorDate") ? null : res.optString("firstCursorDate", null);
+                Long fId = res.isNull("firstCursorId") ? null : res.optLong("firstCursorId");
+                JSONArray arr = res.optJSONArray("items");
+                List<LibraryViewerActivity.Item> batch = new ArrayList<>();
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        batch.add(new LibraryViewerActivity.Item(arr.getJSONObject(i)));
+                    }
+                }
+                ui.post(() -> {
+                    loadingPrevPage = false;
+                    if (seq != requestSeq) return;
+                    hasMorePrev = morePrev && !batch.isEmpty();
+                    if (batch.isEmpty()) return;
+                    if (fDate != null && fId != null) {
+                        firstCursorDate = fDate;
+                        firstCursorId = fId;
+                    }
+                    // Anchor current top visible item so prepending newer items never jerks scroll!
+                    long anchorMediaId = -1;
+                    int anchorTop = 0;
+                    int firstVis = gridLayoutManager != null ? gridLayoutManager.findFirstVisibleItemPosition() : 0;
+                    if (firstVis >= 0 && firstVis < gridEntries.size()) {
+                        for (int k = firstVis; k < Math.min(gridEntries.size(), firstVis + 8); k++) {
+                            GridEntry ge = gridEntries.get(k);
+                            if (ge.type == TYPE_MEDIA_TILE && ge.item != null) {
+                                anchorMediaId = ge.item.id;
+                                View v = gridLayoutManager.findViewByPosition(k);
+                                anchorTop = v != null ? v.getTop() : 0;
+                                break;
+                            }
+                        }
+                    }
+
+                    items.addAll(0, batch);
+                    windowStartOffset = Math.max(0, windowStartOffset - batch.size());
+                    dayItemIds.clear();
+                    appendMediaTiles(items, 0);
+
+                    if (anchorMediaId > 0 && gridLayoutManager != null) {
+                        for (int k = 0; k < gridEntries.size(); k++) {
+                            GridEntry ge = gridEntries.get(k);
+                            if (ge.type == TYPE_MEDIA_TILE && ge.item != null && ge.item.id == anchorMediaId) {
+                                gridLayoutManager.scrollToPositionWithOffset(k, anchorTop);
+                                break;
+                            }
+                        }
+                    }
+                    runLocalExistenceCheck(batch);
+                });
+            } catch (Exception ignored) {
+                ui.post(() -> loadingPrevPage = false);
+            }
+        });
     }
 
     private void registerThumbView(long mediaId, ImageView iv) {
@@ -1723,6 +2072,8 @@ final class LibraryTabView {
                 boolean more = res.optBoolean("hasMore", false);
                 String nDate = res.isNull("nextCursorDate") ? null : res.optString("nextCursorDate", null);
                 Long nId = res.isNull("nextCursorId") ? null : res.optLong("nextCursorId");
+                String fDate = res.isNull("firstCursorDate") ? null : res.optString("firstCursorDate", null);
+                Long fId = res.isNull("firstCursorId") ? null : res.optLong("firstCursorId");
                 JSONArray arr = res.optJSONArray("items");
                 List<LibraryViewerActivity.Item> batch = new ArrayList<>();
                 if (arr != null) {
@@ -1739,6 +2090,10 @@ final class LibraryTabView {
                     nextCursorDate = nDate;
                     nextCursorId = nId;
                     int startIdx = items.size();
+                    if (startIdx == 0 && fDate != null && fId != null) {
+                        firstCursorDate = fDate;
+                        firstCursorId = fId;
+                    }
                     items.addAll(batch);
                     appendMediaTiles(batch, startIdx);
                     if (drillTitle != null) {
@@ -1852,17 +2207,17 @@ final class LibraryTabView {
         }
         holder.img.setImageDrawable(null);
         if (!thumbRequested.add(mediaId)) return;
-        final int thumbSeq = requestSeq;
+        final int myGen = thumbGen;
         thumbExec.execute(() -> {
             try {
-                // Skip LAN fetch if user already flung past this tile
-                if (thumbSeq != requestSeq || !activeTileHolders.containsKey(mediaId)) {
+                // Skip LAN fetch if view changed or user already scrolled past this tile
+                if (myGen != thumbGen || !activeTileHolders.containsKey(mediaId)) {
                     thumbRequested.remove(mediaId);
                     return;
                 }
                 Bitmap cached = LibraryCache.get(activity, mediaId);
                 if (cached == null) {
-                    if (thumbSeq != requestSeq || !activeTileHolders.containsKey(mediaId)) {
+                    if (myGen != thumbGen || !activeTileHolders.containsKey(mediaId)) {
                         thumbRequested.remove(mediaId);
                         return;
                     }
@@ -1872,7 +2227,7 @@ final class LibraryTabView {
                 Bitmap finalBmp = cached;
                 ui.post(() -> {
                     thumbRequested.remove(mediaId);
-                    if (thumbSeq != requestSeq || finalBmp == null) return;
+                    if (myGen != thumbGen || finalBmp == null) return;
                     TileViewHolder active = activeTileHolders.get(mediaId);
                     if (active != null && active.boundMediaId == mediaId) {
                         active.img.setImageBitmap(finalBmp);
@@ -2004,10 +2359,11 @@ final class LibraryTabView {
             }
 
             FrameLayout tile = new FrameLayout(activity);
-            tile.setBackground(round(0xffe2e8f0, 0, 0, 12));
+            tile.setBackground(round(0xffe2e8f0, 0, 0, tileCornerDp()));
             tile.setClipToOutline(true);
             RecyclerView.LayoutParams tLp = new RecyclerView.LayoutParams(-1, mediaTileHeight);
-            tLp.setMargins(dp(3), dp(3), dp(3), dp(3));
+            int m = tileMarginPx();
+            tLp.setMargins(m, m, m, m);
             tile.setLayoutParams(tLp);
 
             ImageView img = new ImageView(activity);
@@ -2106,6 +2462,57 @@ final class LibraryTabView {
                 tvh.boundMediaId = it.id;
                 tvh.boundItemIndex = e.itemIndex;
                 activeTileHolders.put(it.id, tvh);
+
+                ViewGroup.LayoutParams curLp = tvh.itemView.getLayoutParams();
+                if (curLp != null && curLp.height != mediaTileHeight) {
+                    curLp.height = mediaTileHeight;
+                    tvh.itemView.setLayoutParams(curLp);
+                }
+                boolean compactTile = gridSpanCount >= 4;
+                int circleSz = compactTile ? dp(19) : dp(26);
+                int circleMargin = compactTile ? dp(3) : dp(5);
+                FrameLayout.LayoutParams pcCur = (FrameLayout.LayoutParams) tvh.playCircle.getLayoutParams();
+                if (pcCur != null && pcCur.width != circleSz) {
+                    pcCur.width = circleSz;
+                    pcCur.height = circleSz;
+                    pcCur.setMargins(0, circleMargin, circleMargin, 0);
+                    tvh.playCircle.setLayoutParams(pcCur);
+                    if (tvh.playCircle.getChildCount() > 0) {
+                        View ic = tvh.playCircle.getChildAt(0);
+                        int icSz = compactTile ? dp(9) : dp(13);
+                        ic.setLayoutParams(new FrameLayout.LayoutParams(icSz, icSz, Gravity.CENTER));
+                    }
+                }
+                FrameLayout.LayoutParams lcCur = (FrameLayout.LayoutParams) tvh.liveCircle.getLayoutParams();
+                if (lcCur != null && lcCur.width != circleSz) {
+                    lcCur.width = circleSz;
+                    lcCur.height = circleSz;
+                    lcCur.setMargins(0, circleMargin, circleMargin, 0);
+                    tvh.liveCircle.setLayoutParams(lcCur);
+                    if (tvh.liveCircle.getChildCount() > 0) {
+                        View ic = tvh.liveCircle.getChildAt(0);
+                        int icSz = compactTile ? dp(11) : dp(15);
+                        ic.setLayoutParams(new FrameLayout.LayoutParams(icSz, icSz, Gravity.CENTER));
+                    }
+                }
+                tvh.dur.setTextSize(compactTile ? 8.5f : 10f);
+                tvh.dur.setPadding(compactTile ? dp(4) : dp(6), dp(1), compactTile ? dp(4) : dp(6), dp(1));
+                FrameLayout.LayoutParams durLp = (FrameLayout.LayoutParams) tvh.dur.getLayoutParams();
+                if (durLp != null) {
+                    int dm = compactTile ? dp(3) : dp(6);
+                    if (durLp.leftMargin != dm || durLp.bottomMargin != dm) {
+                        durLp.setMargins(dm, 0, 0, dm);
+                        tvh.dur.setLayoutParams(durLp);
+                    }
+                }
+                FrameLayout.LayoutParams pillLp = (FrameLayout.LayoutParams) tvh.pill.getLayoutParams();
+                if (pillLp != null) {
+                    int pm = compactTile ? dp(3) : dp(6);
+                    if (pillLp.rightMargin != pm || pillLp.bottomMargin != pm) {
+                        pillLp.setMargins(0, 0, pm, pm);
+                        tvh.pill.setLayoutParams(pillLp);
+                    }
+                }
 
                 if (it.mediaType == 1) {
                     tvh.dur.setText("▶ " + formatDuration(it.durationMs));
@@ -2261,41 +2668,59 @@ final class LibraryTabView {
     }
 
     private void setPillWithIcon(TextView pill, int drawableRes, String text, int bgColor, int textColor) {
-        pill.setText(text);
+        boolean iconOnly = drawableRes != 0 && (text == null || text.isEmpty());
+        pill.setText(text == null ? "" : text);
         pill.setTextColor(textColor);
-        pill.setBackground(round(bgColor, 0, 0, 13));
-        pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setPadding(dp(7), dp(2), dp(8), dp(2));
+        pill.setIncludeFontPadding(false);
+        pill.setBackground(round(bgColor, 0, 0, iconOnly ? 9 : 13));
+        pill.setGravity(Gravity.CENTER);
+        if (iconOnly) {
+            pill.setPadding(dp(4), dp(3), dp(4), dp(3));
+            pill.setMinWidth(0);
+            pill.setMinHeight(0);
+        } else {
+            pill.setPadding(dp(7), dp(2), dp(8), dp(2));
+        }
         if (drawableRes != 0) {
             android.graphics.drawable.Drawable d = activity.getDrawable(drawableRes);
             if (d != null) {
                 d = d.mutate();
                 d.setTint(textColor);
-                int sz = dp(12);
+                int sz = iconOnly ? dp(10) : dp(12);
                 d.setBounds(0, 0, sz, sz);
                 pill.setCompoundDrawables(d, null, null, null);
-                pill.setCompoundDrawablePadding(dp(4));
+                pill.setCompoundDrawablePadding(iconOnly ? 0 : dp(4));
                 return;
             }
         }
         pill.setCompoundDrawables(null, null, null, null);
+        pill.setCompoundDrawablePadding(0);
     }
 
     private void applyStatusPill(TextView pill, LibraryViewerActivity.Item it) {
         String st = statusFor(it);
-        if (st.equals(pill.getTag())) return;
-        pill.setTag(st);
+        boolean compact = gridSpanCount >= 4;
+        String tagKey = st + (compact ? ":c" : ":n");
+        if (tagKey.equals(pill.getTag())) return;
+        pill.setTag(tagKey);
+        if (compact) {
+            pill.setPadding(dp(4), dp(2), dp(4), dp(2));
+            pill.setTextSize(9f);
+        } else {
+            pill.setPadding(dp(7), dp(2), dp(7), dp(2));
+            pill.setTextSize(10f);
+        }
         switch (st) {
             case "Đã có trên điện thoại" ->
-                setPillWithIcon(pill, R.drawable.ic_badge_cloud, "Đã có", 0xEB16A34A, Color.WHITE);
+                setPillWithIcon(pill, R.drawable.ic_badge_cloud, compact ? "" : "Đã có", 0xD916A34A, Color.WHITE);
             case "Đang tải" ->
-                setPillWithIcon(pill, 0, "↓ Đang tải", 0xE02563EB, Color.WHITE);
+                setPillWithIcon(pill, 0, compact ? "↓" : "↓ Đang tải", 0xE02563EB, Color.WHITE);
             case "Lỗi" ->
-                setPillWithIcon(pill, 0, "! Lỗi", 0xE0DC2626, Color.WHITE);
+                setPillWithIcon(pill, 0, compact ? "!" : "! Lỗi", 0xE0DC2626, Color.WHITE);
             case "Chưa kiểm tra" ->
-                setPillWithIcon(pill, 0, "? Chưa KT", 0xCC475569, Color.WHITE);
+                setPillWithIcon(pill, 0, compact ? "?" : "? Chưa KT", 0xCC475569, Color.WHITE);
             default ->
-                setPillWithIcon(pill, R.drawable.lv_pc, "PC", 0xEB16A34A, Color.WHITE);
+                setPillWithIcon(pill, R.drawable.lv_pc, compact ? "" : "PC", 0xB80F172A, Color.WHITE);
         }
     }
 

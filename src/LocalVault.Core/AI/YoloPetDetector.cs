@@ -35,6 +35,7 @@ public sealed class YoloPetDetector : IDisposable
 
     private readonly InferenceSession _session;
     private readonly string _inputName;
+    private readonly float[] _tensorBuffer = new float[3 * InputSize * InputSize];
     public string ProviderLabel { get; }
 
     public YoloPetDetector(string modelPath, bool preferGpu = true)
@@ -43,37 +44,60 @@ public sealed class YoloPetDetector : IDisposable
         _inputName = _session.InputMetadata.Keys.First();
     }
 
-    public List<DetectedPet> Detect(byte[] rgbPixels, int imgW, int imgH, float confidenceThreshold = 0.42f, float nmsThreshold = 0.45f)
+    public List<DetectedPet> Detect(byte[] rgbPixels, int imgW, int imgH, float confidenceThreshold = 0.58f, float nmsThreshold = 0.45f)
     {
         if (imgW <= 0 || imgH <= 0 || rgbPixels.Length < imgW * imgH * 3)
             return new List<DetectedPet>();
 
-        // Letterbox resize vào 640x640 (nền xám chuẩn Ultralytics 114/255)
+        // Letterbox resize vào 640x640 (nền xám chuẩn Ultralytics 114/255) với nội suy Bilinear
         float scale = Math.Min((float)InputSize / imgW, (float)InputSize / imgH);
         int newW = Math.Max(1, (int)Math.Round(imgW * scale));
         int newH = Math.Max(1, (int)Math.Round(imgH * scale));
         int padX = (InputSize - newW) / 2;
         int padY = (InputSize - newH) / 2;
 
-        var tensorData = new float[3 * InputSize * InputSize];
+        var tensorData = _tensorBuffer;
         int planeSize = InputSize * InputSize;
         Array.Fill(tensorData, 114.0f / 255.0f);
 
         for (int y = 0; y < newH; y++)
         {
-            int srcY = Math.Clamp((int)Math.Floor(y / scale), 0, imgH - 1);
+            float srcYf = (y + 0.5f) / scale - 0.5f;
+            int y0 = Math.Clamp((int)MathF.Floor(srcYf), 0, imgH - 1);
+            int y1 = Math.Clamp(y0 + 1, 0, imgH - 1);
+            float fy = Math.Clamp(srcYf - y0, 0f, 1f);
+            float wy0 = 1f - fy;
+
             int dstRow = (y + padY) * InputSize;
-            int srcRow = srcY * imgW;
+            int srcRow0 = y0 * imgW;
+            int srcRow1 = y1 * imgW;
 
             for (int x = 0; x < newW; x++)
             {
-                int srcX = Math.Clamp((int)Math.Floor(x / scale), 0, imgW - 1);
-                int srcIdx = (srcRow + srcX) * 3;
-                int dstIdx = dstRow + (x + padX);
+                float srcXf = (x + 0.5f) / scale - 0.5f;
+                int x0 = Math.Clamp((int)MathF.Floor(srcXf), 0, imgW - 1);
+                int x1 = Math.Clamp(x0 + 1, 0, imgW - 1);
+                float fx = Math.Clamp(srcXf - x0, 0f, 1f);
+                float wx0 = 1f - fx;
 
-                tensorData[dstIdx] = rgbPixels[srcIdx] / 255.0f;
-                tensorData[planeSize + dstIdx] = rgbPixels[srcIdx + 1] / 255.0f;
-                tensorData[2 * planeSize + dstIdx] = rgbPixels[srcIdx + 2] / 255.0f;
+                float w00 = wx0 * wy0;
+                float w10 = fx * wy0;
+                float w01 = wx0 * fy;
+                float w11 = fx * fy;
+
+                int i00 = (srcRow0 + x0) * 3;
+                int i10 = (srcRow0 + x1) * 3;
+                int i01 = (srcRow1 + x0) * 3;
+                int i11 = (srcRow1 + x1) * 3;
+
+                float r = rgbPixels[i00] * w00 + rgbPixels[i10] * w10 + rgbPixels[i01] * w01 + rgbPixels[i11] * w11;
+                float g = rgbPixels[i00 + 1] * w00 + rgbPixels[i10 + 1] * w10 + rgbPixels[i01 + 1] * w01 + rgbPixels[i11 + 1] * w11;
+                float b = rgbPixels[i00 + 2] * w00 + rgbPixels[i10 + 2] * w10 + rgbPixels[i01 + 2] * w01 + rgbPixels[i11 + 2] * w11;
+
+                int dstIdx = dstRow + (x + padX);
+                tensorData[dstIdx] = r / 255.0f;
+                tensorData[planeSize + dstIdx] = g / 255.0f;
+                tensorData[2 * planeSize + dstIdx] = b / 255.0f;
             }
         }
 
@@ -93,10 +117,14 @@ public sealed class YoloPetDetector : IDisposable
         float[] data = output.ToArray();
         var candidates = new List<DetectedPet>();
 
+        float secondaryThreshold = MathF.Max(confidenceThreshold, 0.65f);
+        int numClasses = numAttrs - 4;
+
         for (int i = 0; i < numAnchors; i++)
         {
             float bestScore = 0;
             string? bestKind = null;
+            int bestClassIdx = -1;
 
             foreach (var kv in PetClassMap)
             {
@@ -107,10 +135,33 @@ public sealed class YoloPetDetector : IDisposable
                 {
                     bestScore = prob;
                     bestKind = kv.Value;
+                    bestClassIdx = kv.Key;
                 }
             }
 
-            if (bestKind is null || bestScore < confidenceThreshold)
+            if (bestKind is null)
+                continue;
+
+            float requiredScore = bestKind is "dog" or "cat" ? confidenceThreshold : secondaryThreshold;
+            if (bestScore < requiredScore)
+                continue;
+
+            // Kiểm tra toàn bộ 80 lớp COCO: nếu 1 lớp không phải thú cưng (ví dụ teddy bear=77, person=0, couch=57)
+            // có xác suất cao hơn -> loại bỏ để chống nhận nhầm gấu bông / người / đồ vật!
+            bool dominatedByNonPet = false;
+            for (int cls = 0; cls < numClasses; cls++)
+            {
+                if (cls == bestClassIdx || PetClassMap.ContainsKey(cls))
+                    continue;
+                int attrIdx = 4 + cls;
+                float otherProb = transposed ? data[attrIdx * numAnchors + i] : data[i * numAttrs + attrIdx];
+                if (otherProb >= bestScore)
+                {
+                    dominatedByNonPet = true;
+                    break;
+                }
+            }
+            if (dominatedByNonPet)
                 continue;
 
             float cx = transposed ? data[0 * numAnchors + i] : data[i * numAttrs + 0];
@@ -123,7 +174,14 @@ public sealed class YoloPetDetector : IDisposable
             float x2 = Math.Clamp((cx + bw / 2f - padX) / scale, 0, imgW);
             float y2 = Math.Clamp((cy + bh / 2f - padY) / scale, 0, imgH);
 
-            if (x2 - x1 < 12 || y2 - y1 < 12)
+            float boxW = x2 - x1;
+            float boxH = y2 - y1;
+            if (boxW < 24 || boxH < 24)
+                continue;
+
+            float relArea = (boxW / imgW) * (boxH / imgH);
+            float aspect = MathF.Max(boxW, boxH) / MathF.Max(1f, MathF.Min(boxW, boxH));
+            if (relArea < 0.012f || aspect > 5.0f)
                 continue;
 
             candidates.Add(new DetectedPet

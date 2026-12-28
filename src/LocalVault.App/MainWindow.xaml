@@ -409,6 +409,19 @@
                                 </DockPanel>
                             </ui:Button>
 
+                            <ui:Button x:Name="BtnNavShares" Style="{StaticResource SidebarNavButtonStyle}" HorizontalContentAlignment="Stretch" Click="OnNavClick" Tag="shares">
+                                <DockPanel>
+                                    <Border x:Name="BadgeSharesBorder" DockPanel.Dock="Right" Visibility="Collapsed"
+                                            Padding="7,1" CornerRadius="10" Background="#2210B981" VerticalAlignment="Center">
+                                        <TextBlock x:Name="BadgeSharesText" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="#10B981" />
+                                    </Border>
+                                    <StackPanel Orientation="Horizontal">
+                                        <ui:SymbolIcon Symbol="Share20" FontSize="17" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtNavShares" Text="Chia sẻ" FontSize="13" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </ui:Button>
+
                             <ui:Button x:Name="BtnNavDuplicates" Style="{StaticResource SidebarNavButtonStyle}" HorizontalContentAlignment="Stretch" Click="OnNavClick" Tag="duplicates">
                                 <DockPanel>
                                     <Border x:Name="BadgeDupBorder" DockPanel.Dock="Right" Visibility="Collapsed"
@@ -681,6 +694,17 @@
                                     </ui:Button.Icon>
                                 </ui:Button>
 
+                                <ui:Button x:Name="BtnBulkShareLan"
+                                           Background="#ECFDF5" MouseOverBackground="#D1FAE5"
+                                           BorderBrush="#6EE7B7" Foreground="#047857"
+                                           Padding="8,5" CornerRadius="8"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,5,0"
+                                           ToolTip="Chia sẻ LAN (tạo mới hoặc thêm vào link đang chia sẻ)"
+                                           Click="OnBulkShareLanClick">
+                                    <ui:SymbolIcon Symbol="Share20" FontSize="16" Foreground="#059669" />
+                                </ui:Button>
+
                                 <ui:Button x:Name="BtnBulkAddAlbum" Content="Thêm album"
                                            Icon="{ui:SymbolIcon BookAdd20}"
                                            Background="#DBEAFE" MouseOverBackground="#BFDBFE"
@@ -790,9 +814,17 @@
 
                             <StackPanel x:Name="AiHeaderControls" Orientation="Horizontal" VerticalAlignment="Center"
                                         Visibility="Collapsed" Margin="0,0,8,0">
+                                <CheckBox x:Name="ChkShowSingleFacePeople" Content="Hiện nhóm 1 ảnh" Visibility="Collapsed"
+                                          VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12"
+                                          ToolTip="Hiển thị cả những khuôn mặt mới xuất hiện 1 lần trong thư viện"
+                                          Checked="OnShowSingleFacePeopleChanged" Unchecked="OnShowSingleFacePeopleChanged" />
                                 <CheckBox x:Name="ChkShowHiddenPeople" Content="Hiện người ẩn" Visibility="Collapsed"
                                           VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12"
                                           Checked="OnShowHiddenPeopleChanged" Unchecked="OnShowHiddenPeopleChanged" />
+                                <ui:Button x:Name="BtnPeopleRecluster" Content="Gom nhóm lại" Icon="{ui:SymbolIcon PeopleTeam20}"
+                                           Visibility="Collapsed" Padding="10,5" CornerRadius="8" Margin="0,0,6,0"
+                                           ToolTip="Chạy lại thuật toán gom nhóm khuôn mặt (~1 giây, không quét lại ảnh; giữ nguyên người đã đặt tên và chỉnh sửa thủ công)"
+                                           Click="OnPeopleReclusterClick" />
                                 <ui:Button x:Name="BtnAiRescan" Content="Quét lại" Icon="{ui:SymbolIcon ArrowClockwise16}"
                                            Padding="10,5" CornerRadius="8" Margin="0,0,6,0"
                                            ToolTip="Quét lại toàn bộ thư viện (giữ nguyên các chỉnh sửa thủ công)"
@@ -880,15 +912,15 @@
                             </Border>
 
                             <!-- Contextual Memories Date Picker Pill (shown only in Memories view) -->
-                            <Grid x:Name="MemoriesDatePickerHost" Margin="10,1,0,0" Visibility="Collapsed" VerticalAlignment="Center">
+                            <Grid x:Name="MemoriesDatePickerHost" Margin="12,1,0,0" Visibility="Collapsed" VerticalAlignment="Center">
                                 <ui:Button x:Name="BtnMemoriesDatePicker"
-                                           Padding="10,5" CornerRadius="8"
+                                           Height="38" Padding="15,0" CornerRadius="10"
                                            ToolTip="Chọn ngày hoặc tháng khác để xem kỷ niệm"
                                            Click="OnMemoriesDatePickerClick">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <ui:SymbolIcon Symbol="CalendarLtr20" FontSize="14" Margin="0,0,6,0" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="TxtMemoriesDatePicker" Text="22/12" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                        <ui:SymbolIcon Symbol="ChevronDown12" FontSize="11" Opacity="0.72" Margin="5,1,0,0" VerticalAlignment="Center" />
+                                        <ui:SymbolIcon Symbol="CalendarLtr20" FontSize="17" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtMemoriesDatePicker" Text="22/12" FontSize="14.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <ui:SymbolIcon Symbol="ChevronDown12" FontSize="13" Opacity="0.78" Margin="7,1,0,0" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </ui:Button>
 
@@ -974,6 +1006,12 @@
                                        Padding="11,5" CornerRadius="8" Margin="12,1,0,0"
                                        ToolTip="Chọn ảnh/video đang có trong Thư viện"
                                        Visibility="Collapsed" Click="OnAddFromLibraryClick" />
+
+                            <ui:Button x:Name="BtnShareAlbumLan" Content="Chia sẻ LAN"
+                                       Icon="{ui:SymbolIcon Share20}"
+                                       Padding="11,5" CornerRadius="8" Margin="8,1,0,0"
+                                       ToolTip="Tạo mã QR &amp; liên kết tạm thời có PIN để xem/tải album qua trình duyệt trong mạng LAN"
+                                       Visibility="Collapsed" Click="OnShareAlbumLanClick" />
 
                             <!-- Contextual Person Detail Actions (Đổi tên / Gộp người / Ẩn) -->
                             <StackPanel x:Name="PersonDetailActionsBar" Orientation="Horizontal" VerticalAlignment="Center"
@@ -1112,7 +1150,7 @@
                 <StackPanel x:Name="SectionLoadingOverlay" Grid.Row="2" Visibility="Collapsed"
                             Panel.ZIndex="40"
                             HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-30,0,0">
-                    <ui:ProgressRing IsIndeterminate="True" Width="36" Height="36" Margin="0,0,0,12" />
+                    <ui:ProgressRing IsIndeterminate="{Binding IsVisible, RelativeSource={RelativeSource Self}}" Width="36" Height="36" Margin="0,0,0,12" />
                     <TextBlock x:Name="SectionLoadingText" Text="Đang tải dữ liệu..."
                                FontSize="13.5" FontWeight="Medium" Opacity="0.78" HorizontalAlignment="Center" />
                 </StackPanel>
@@ -1121,9 +1159,37 @@
                 <ScrollViewer x:Name="PeopleOverviewPanel" Grid.Row="2" Visibility="Collapsed"
                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                               PreviewMouseWheel="CardGridScrollViewer_PreviewMouseWheel"
+                              PreviewMouseMove="PeopleOverviewPanel_PreviewMouseMove"
+                              PreviewMouseLeftButtonUp="PeopleOverviewPanel_PreviewMouseLeftButtonUp"
+                              LostMouseCapture="PeopleOverviewPanel_LostMouseCapture"
                               Padding="4,10,8,16">
                     <WrapPanel x:Name="PeopleCardsWrap" Orientation="Horizontal" />
                 </ScrollViewer>
+
+                <!-- dnd-kit style DragOverlay floating card for People drag-to-merge -->
+                <Canvas x:Name="PersonDragOverlayCanvas" Grid.Row="2" Panel.ZIndex="95"
+                        IsHitTestVisible="False" Visibility="Collapsed" ClipToBounds="False">
+                    <Border x:Name="PersonDragOverlayCard" Width="148" Padding="12,14,12,12"
+                            CornerRadius="12" BorderThickness="1.8" BorderBrush="#2563EB"
+                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                            RenderTransformOrigin="0.5,0.5">
+                        <Border.RenderTransform>
+                            <ScaleTransform ScaleX="1.05" ScaleY="1.05" />
+                        </Border.RenderTransform>
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="26" ShadowDepth="8" Direction="270" Opacity="0.28" Color="#0F172A" />
+                        </Border.Effect>
+                        <StackPanel HorizontalAlignment="Center">
+                            <Ellipse x:Name="PersonDragOverlayAvatar" Width="104" Height="104"
+                                     Stroke="#2563EB" StrokeThickness="2" />
+                            <TextBlock x:Name="PersonDragOverlayName" FontSize="13" FontWeight="SemiBold"
+                                       HorizontalAlignment="Center" TextAlignment="Center"
+                                       TextTrimming="CharacterEllipsis" MaxWidth="124" Margin="0,10,0,2" />
+                            <TextBlock x:Name="PersonDragOverlayCount" FontSize="11.5" Opacity="0.65"
+                                       HorizontalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+                </Canvas>
 
                 <!-- View 1d: Google Photos-style Places Square Tile Grid (matching Ảnh 2) -->
                 <ScrollViewer x:Name="PlacesOverviewPanel" Grid.Row="2" Visibility="Collapsed"
@@ -1352,6 +1418,12 @@
                                                             </Grid>
                                                         </controls:ThumbnailFrame>
 
+                                                        <!-- Last-Viewed Highlight Border (green frame when returning from Lightbox Viewer) -->
+                                                        <Border BorderBrush="#22C55E" BorderThickness="3"
+                                                                CornerRadius="{DynamicResource ThumbnailRadius}"
+                                                                Visibility="{Binding LastViewedBorderVisibility}"
+                                                                IsHitTestVisible="False" />
+
                                                         <!-- Top-Left Selection Checkmark Hit Area (Ảnh 5 hover + Ảnh 6 hollow ring + Ảnh 2/6 solid blue selected!) -->
                                                         <Grid HorizontalAlignment="Left" VerticalAlignment="Top"
                                                               Width="30" Height="30" Background="Transparent" Cursor="Hand"
@@ -1457,7 +1529,7 @@
                     <!-- Hiệu ứng đang tải thư viện (tránh màn hình trắng trống 0 mục khi đang đọc DB lớn) -->
                     <StackPanel x:Name="MediaLoadingOverlay" Grid.ColumnSpan="2" Visibility="Collapsed"
                                 HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-30,0,0">
-                        <ui:ProgressRing IsIndeterminate="True" Width="36" Height="36" Margin="0,0,0,12" />
+                        <ui:ProgressRing IsIndeterminate="{Binding IsVisible, RelativeSource={RelativeSource Self}}" Width="36" Height="36" Margin="0,0,0,12" />
                         <TextBlock x:Name="MediaLoadingText" Text="Đang tải thư viện..."
                                    FontSize="13.5" FontWeight="Medium" Opacity="0.78" HorizontalAlignment="Center" />
                     </StackPanel>
@@ -1826,7 +1898,7 @@
                             <!-- Scanning Similar Photos State -->
                             <StackPanel x:Name="DupScanningPanel" Visibility="Collapsed"
                                         HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="420">
-                                <ui:ProgressRing IsIndeterminate="True" Width="48" Height="48" Margin="0,0,0,16" />
+                                <ui:ProgressRing IsIndeterminate="{Binding IsVisible, RelativeSource={RelativeSource Self}}" Width="48" Height="48" Margin="0,0,0,16" />
                                 <TextBlock x:Name="DupScanningTitle" Text="Đang quét ảnh tương tự..." FontSize="18" FontWeight="Bold"
                                            HorizontalAlignment="Center" Margin="0,0,0,6" />
                                 <TextBlock x:Name="DupScanningProgressText" Text="Đang phân tích hình ảnh trong kho, vui lòng chờ..."
@@ -2422,6 +2494,40 @@
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
+
+                <!-- View 5b: LAN Shares Management Center -->
+                <Grid x:Name="LanSharesPanel" Grid.Row="2" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0" Margin="0,4,0,14">
+                        <ui:Button x:Name="BtnStopAllLanShares" DockPanel.Dock="Right"
+                                   Content="Dừng tất cả" Icon="{ui:SymbolIcon Stop20}"
+                                   Appearance="Danger" Padding="13,7" CornerRadius="8"
+                                   Visibility="Collapsed" Click="OnStopAllLanSharesClick" />
+                        <TextBlock x:Name="TxtLanSharesSummary" Text="Chưa có phiên chia sẻ LAN nào đang hoạt động."
+                                   FontSize="13" Opacity="0.72" VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <Border x:Name="LanSharesEmptyCard" Grid.Row="1" VerticalAlignment="Top"
+                            Padding="28,32" CornerRadius="14"
+                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                        <StackPanel HorizontalAlignment="Center" MaxWidth="440">
+                            <ui:SymbolIcon Symbol="Share24" FontSize="36" Foreground="#10B981" Margin="0,0,0,12" />
+                            <TextBlock Text="Chưa có album nào đang chia sẻ LAN" FontSize="16" FontWeight="SemiBold"
+                                       HorizontalAlignment="Center" Margin="0,0,0,6" />
+                            <TextBlock Text="Vào mục Album → bấm nút ⋯ trên thẻ album (hoặc mở album rồi bấm Chia sẻ LAN) để tạo mã QR và mã PIN 6 số cho người thân cùng Wi-Fi xem và tải ảnh gốc."
+                                       FontSize="13" Opacity="0.72" TextWrapping="Wrap" TextAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+
+                    <ScrollViewer x:Name="LanSharesScroll" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="LanSharesItemsPanel" Margin="0,0,6,18" />
+                    </ScrollViewer>
+                </Grid>
 
                 <!-- View 5: Modern Import Queue Control Center (KPIs + Target Selector + History Tab + Dashed Dropzone) -->
                 <Grid x:Name="QueuePanel" Grid.Row="2" Visibility="Collapsed">
@@ -3078,13 +3184,23 @@
                                                    FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </DockPanel>
-                                <DockPanel Margin="0,2,0,0">
+                                <DockPanel Margin="0,2,0,10">
                                     <ui:ToggleSwitch x:Name="RoundThumbnailCornersSwitch" DockPanel.Dock="Right" VerticalAlignment="Center"
                                                      AutomationProperties.LabeledBy="{Binding ElementName=TxtRoundThumbnailCorners}"
                                                      Click="RoundThumbnailCorners_Click" />
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
                                         <ui:SymbolIcon Symbol="Image20" FontSize="17" Foreground="#14B8A6" Margin="0,0,11,0" VerticalAlignment="Center" />
                                         <TextBlock x:Name="TxtRoundThumbnailCorners" Text="Bo góc ảnh thu nhỏ"
+                                                   FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <DockPanel Margin="0,2,0,0">
+                                    <ui:ToggleSwitch x:Name="LanShareWithoutPinSwitch" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                                     AutomationProperties.LabeledBy="{Binding ElementName=TxtLanShareWithoutPin}"
+                                                     Click="LanShareWithoutPin_Click" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <ui:SymbolIcon Symbol="Share20" FontSize="17" Foreground="#10B981" Margin="0,0,11,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="TxtLanShareWithoutPin" Text="Chia sẻ LAN không cần mã PIN"
                                                    FontSize="13.5" TextWrapping="Wrap" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </DockPanel>
@@ -3345,6 +3461,9 @@
                 <!-- Left: Idle StatusText OR Rich Active Import Telemetry -->
                 <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
                     <StackPanel x:Name="StatusIdlePanel" Orientation="Horizontal" VerticalAlignment="Center">
+                        <ui:ProgressRing x:Name="StatusBusySpinner" Width="14" Height="14" Margin="0,0,8,0"
+                                         Visibility="Collapsed" VerticalAlignment="Center"
+                                         IsIndeterminate="{Binding IsVisible, RelativeSource={RelativeSource Self}}" />
                         <ui:SymbolIcon x:Name="StatusIcon" Symbol="CheckmarkCircle20" FontSize="15" Foreground="#22C55E"
                                        Margin="0,0,8,0" VerticalAlignment="Center" />
                         <TextBlock x:Name="StatusText" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Text="Sẵn sàng." />
@@ -3375,7 +3494,7 @@
                                     Visibility="Collapsed" VerticalAlignment="Center">
                             <Border Width="1" Height="14" Background="{DynamicResource ControlElevationBorderBrush}"
                                     Margin="11,0" VerticalAlignment="Center" />
-                            <ui:ProgressRing Width="13" Height="13" IsIndeterminate="True" Margin="0,0,7,0" VerticalAlignment="Center" />
+                            <ui:ProgressRing Width="13" Height="13" IsIndeterminate="{Binding IsVisible, RelativeSource={RelativeSource Self}}" Margin="0,0,7,0" VerticalAlignment="Center" />
                             <TextBlock x:Name="StatusBackingUpText" Text="Đang sao lưu..." FontSize="12" Opacity="0.78" VerticalAlignment="Center" />
                         </StackPanel>
                     </DockPanel>
@@ -3450,12 +3569,14 @@
                     </Grid.ColumnDefinitions>
 
                     <!-- Left: Back button + File Name & Date/Time -->
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Stretch" Margin="0">
                         <ui:Button x:Name="BtnCloseViewer"
                                    Style="{StaticResource ViewerTopIconButtonStyle}"
-                                   Icon="{ui:SymbolIcon ArrowLeft20}"
+                                   Width="78" Height="56" Padding="0" CornerRadius="0,10,10,0"
+                                   HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                                   Icon="{ui:SymbolIcon ArrowLeft24, FontSize=22}"
                                    ToolTip="Quay lại (Esc)" Click="OnCloseViewerClick" />
-                        <StackPanel VerticalAlignment="Center" Margin="8,0,0,0" MaxWidth="460">
+                        <StackPanel VerticalAlignment="Center" Margin="10,0,0,0" MaxWidth="460">
                             <TextBlock x:Name="ViewerHeaderTitle" Text="Media" Foreground="White"
                                        FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                             <TextBlock x:Name="ViewerHeaderSubtitle" Text="" Foreground="#9CA3AF"
@@ -3474,7 +3595,7 @@
 
                         <Border x:Name="ViewerTopLoadingPill" Visibility="Collapsed" CornerRadius="16" Background="#33FFFFFF" Padding="12,5" Margin="0,0,8,0">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <ui:ProgressRing Width="15" Height="15" IsIndeterminate="True" Foreground="#38BDF8" Margin="0,0,8,0" />
+                                <ui:ProgressRing Width="15" Height="15" IsIndeterminate="{Binding IsVisible, RelativeSource={RelativeSource Self}}" Foreground="#38BDF8" Margin="0,0,8,0" />
                                 <TextBlock x:Name="ViewerTopLoadingText" Text="Đang tải video..." Foreground="White" FontSize="12" VerticalAlignment="Center" />
                             </StackPanel>
                         </Border>
@@ -3503,6 +3624,16 @@
                         <ui:Button x:Name="BtnViewerZoomToggle" Style="{StaticResource ViewerTopIconButtonStyle}"
                                    ToolTip="Phóng to / Vừa khung hình" Click="OnViewerZoomToggleClick">
                             <ui:SymbolIcon x:Name="IconViewerZoom" Symbol="ZoomIn20" FontSize="19" Foreground="White" />
+                        </ui:Button>
+
+                        <ui:Button x:Name="BtnViewerRotate" Style="{StaticResource ViewerTopIconButtonStyle}"
+                                   ToolTip="Xoay 90° (R)" Click="OnViewerRotateClick">
+                            <ui:SymbolIcon x:Name="IconViewerRotate" Symbol="ArrowRotateClockwise20" FontSize="19" Foreground="White" />
+                        </ui:Button>
+
+                        <ui:Button x:Name="BtnViewerPlaylistToggle" Style="{StaticResource ViewerTopIconButtonStyle}"
+                                   ToolTip="Danh sách ảnh &amp; video (L)" Click="OnViewerPlaylistToggleClick">
+                            <ui:SymbolIcon x:Name="IconViewerPlaylist" Symbol="TextBulletListLtr20" FontSize="19" Foreground="White" />
                         </ui:Button>
 
                         <ui:Button x:Name="BtnViewerFav" Style="{StaticResource ViewerTopIconButtonStyle}"
@@ -3583,6 +3714,13 @@
                                             </StackPanel>
                                         </Button>
 
+                                        <Button x:Name="BtnViewerShareLan" Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnViewerShareLanClick">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="Share20" FontSize="18" Foreground="#1F2937" Margin="4,0,12,0" />
+                                                <TextBlock x:Name="TxtMenuShareLan" Text="Chia sẻ qua LAN" FontSize="14" Foreground="#111827" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+
                                         <Border Height="1" Background="#E5E7EB" Margin="8,5" />
 
                                         <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnViewerRevealFileClick">
@@ -3629,7 +3767,7 @@
                             HorizontalAlignment="Center" VerticalAlignment="Center"
                             Padding="20,14" CornerRadius="12" Background="#CC18181B" IsHitTestVisible="False">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <ui:ProgressRing Width="24" Height="24" IsIndeterminate="True" Foreground="#38BDF8" Margin="0,0,12,0" />
+                            <ui:ProgressRing Width="24" Height="24" IsIndeterminate="{Binding IsVisible, RelativeSource={RelativeSource Self}}" Foreground="#38BDF8" Margin="0,0,12,0" />
                             <TextBlock x:Name="ViewerLoadingText" Text="Đang tải..." Foreground="White" FontSize="13.5" VerticalAlignment="Center" />
                         </StackPanel>
                     </Border>
@@ -3662,12 +3800,21 @@
                               MouseLeftButtonDown="CustomSeekBar_MouseDown"
                               MouseMove="CustomSeekBar_MouseMove"
                               MouseLeftButtonUp="CustomSeekBar_MouseUp"
+                              MouseLeave="CustomSeekBar_MouseLeave"
                               SizeChanged="CustomSeekBar_SizeChanged">
                             <!-- Full subtle background track -->
                             <Border Height="3.5" CornerRadius="1.75" Background="#40FFFFFF" VerticalAlignment="Center" />
                             <!-- Crisp Blue elapsed bar -->
                             <Border x:Name="CustomSeekBarFill" Height="3.5" Width="0" HorizontalAlignment="Left"
                                     CornerRadius="1.75" Background="#3B82F6" VerticalAlignment="Center" />
+                            <!-- Subtle vertical hover indicator on track -->
+                            <Border x:Name="CustomSeekHoverIndicator" Width="4" Height="12" CornerRadius="2"
+                                    Background="#88FFFFFF" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                    Visibility="Collapsed" IsHitTestVisible="False">
+                                <Border.RenderTransform>
+                                    <TranslateTransform x:Name="CustomSeekHoverIndicatorTranslate" X="0" />
+                                </Border.RenderTransform>
+                            </Border>
                             <!-- Clean Blue thumb dot -->
                             <Ellipse x:Name="CustomSeekBarThumb" Width="12" Height="12" Fill="#3B82F6"
                                      Stroke="#93C5FD" StrokeThickness="1.2"
@@ -3676,6 +3823,23 @@
                                     <TranslateTransform x:Name="CustomSeekThumbTranslate" X="-6" />
                                 </Ellipse.RenderTransform>
                             </Ellipse>
+                            <!-- Floating hover timestamp tooltip (Popup avoids Win32 HwndHost airspace clipping) -->
+                            <Popup x:Name="SeekHoverTimePopup"
+                                   Placement="Relative"
+                                   PlacementTarget="{Binding ElementName=CustomSeekBarTrack}"
+                                   AllowsTransparency="True"
+                                   StaysOpen="True"
+                                   IsHitTestVisible="False">
+                                <StackPanel x:Name="SeekHoverTooltipContent" IsHitTestVisible="False">
+                                    <Border Background="#EB23252A" BorderBrush="#33FFFFFF" BorderThickness="1"
+                                            CornerRadius="6" Padding="8,3">
+                                        <TextBlock x:Name="SeekHoverTimeText" Text="00:00"
+                                                   Foreground="White" FontSize="12" FontWeight="SemiBold" />
+                                    </Border>
+                                    <Polygon Points="0,0 8,0 4,5" Fill="#EB23252A"
+                                             HorizontalAlignment="Center" Margin="0,-1,0,0" />
+                                </StackPanel>
+                            </Popup>
                         </Grid>
 
                         <Grid>
@@ -3724,25 +3888,45 @@
                                            Foreground="#E5E7EB" FontSize="12" FontWeight="Medium"
                                            VerticalAlignment="Center" />
 
-                                <!-- Seek -5s / +5s buttons -->
+                                <!-- Seek -5s / +5s circular icon buttons -->
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
                                     <ui:Button x:Name="BtnVideoSeekBack5" Appearance="Transparent" BorderThickness="0"
-                                               MouseOverBackground="#26FFFFFF" PressedBackground="#40FFFFFF"
-                                               Height="30" Padding="8,0" CornerRadius="15" Cursor="Hand"
+                                               Background="#1FFFFFFF" MouseOverBackground="#36FFFFFF" PressedBackground="#4DFFFFFF"
+                                               Width="34" Height="34" Padding="0" CornerRadius="17" Cursor="Hand"
                                                ToolTip="Tua lùi 5 giây (A)" Click="OnVideoSeekBack5Click">
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                            <TextBlock Text="5s" Foreground="#E5E7EB" FontSize="11.5" FontWeight="SemiBold" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                            <ui:SymbolIcon Symbol="ArrowCounterclockwise16" FontSize="13.5" Foreground="#E5E7EB" VerticalAlignment="Center" />
-                                        </StackPanel>
+                                        <Grid Width="22" Height="22">
+                                            <Viewbox Width="22" Height="22" Stretch="Uniform">
+                                                <Canvas Width="24" Height="24">
+                                                    <Path Data="M 11.2,5.2 A 7.3,7.3 0 1 1 4.9,10.6"
+                                                          Stroke="#F3F4F6" StrokeThickness="1.9"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                                    <Path Data="M 13.6,2.7 L 10.6,5.2 L 13.6,7.7"
+                                                          Stroke="#F3F4F6" StrokeThickness="1.9"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                                </Canvas>
+                                            </Viewbox>
+                                            <TextBlock Text="5" Foreground="#F3F4F6" FontSize="9.5" FontWeight="Bold"
+                                                       HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,1.5,0,0" />
+                                        </Grid>
                                     </ui:Button>
                                     <ui:Button x:Name="BtnVideoSeekForward5" Appearance="Transparent" BorderThickness="0"
-                                               MouseOverBackground="#26FFFFFF" PressedBackground="#40FFFFFF"
-                                               Height="30" Padding="8,0" CornerRadius="15" Cursor="Hand"
-                                               Margin="4,0,0,0" ToolTip="Tua tới 5 giây (D)" Click="OnVideoSeekForward5Click">
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                            <ui:SymbolIcon Symbol="ArrowClockwise16" FontSize="13.5" Foreground="#E5E7EB" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="5s" Foreground="#E5E7EB" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                        </StackPanel>
+                                               Background="#1FFFFFFF" MouseOverBackground="#36FFFFFF" PressedBackground="#4DFFFFFF"
+                                               Width="34" Height="34" Padding="0" CornerRadius="17" Cursor="Hand"
+                                               Margin="8,0,0,0" ToolTip="Tua tới 5 giây (D)" Click="OnVideoSeekForward5Click">
+                                        <Grid Width="22" Height="22">
+                                            <Viewbox Width="22" Height="22" Stretch="Uniform">
+                                                <Canvas Width="24" Height="24">
+                                                    <Path Data="M 12.8,5.2 A 7.3,7.3 0 1 0 19.1,10.6"
+                                                          Stroke="#F3F4F6" StrokeThickness="1.9"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                                    <Path Data="M 10.4,2.7 L 13.4,5.2 L 10.4,7.7"
+                                                          Stroke="#F3F4F6" StrokeThickness="1.9"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                                </Canvas>
+                                            </Viewbox>
+                                            <TextBlock Text="5" Foreground="#F3F4F6" FontSize="9.5" FontWeight="Bold"
+                                                       HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,1.5,0,0" />
+                                        </Grid>
                                     </ui:Button>
                                 </StackPanel>
                             </StackPanel>
@@ -3792,6 +3976,172 @@
                 </Border>
             </Grid>
 
+            <!-- Collapsible Compact Thumbnail Filmstrip Panel (Right Drawer, hidden by default) -->
+            <Border x:Name="ViewerPlaylistPanel" Grid.Column="1" Width="186" Visibility="Collapsed"
+                    Background="#FF0E0F12" BorderBrush="#24FFFFFF" BorderThickness="1,0,0,0">
+                <DockPanel>
+                    <!-- Compact Header -->
+                    <Border DockPanel.Dock="Top" Padding="10,10,8,8" BorderBrush="#1AFFFFFF" BorderThickness="0,0,0,1">
+                        <DockPanel>
+                            <ui:Button DockPanel.Dock="Right" Appearance="Transparent" BorderThickness="0"
+                                       MouseOverBackground="#24FFFFFF" PressedBackground="#38FFFFFF"
+                                       Width="28" Height="28" Padding="0" CornerRadius="14" Cursor="Hand"
+                                       ToolTip="Đóng danh sách (L)" Click="OnViewerPlaylistToggleClick">
+                                <ui:SymbolIcon Symbol="Dismiss16" FontSize="14" Foreground="#D1D5DB" />
+                            </ui:Button>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock x:Name="ViewerPlaylistTitle" Text="Danh sách"
+                                           Foreground="White" FontSize="13" FontWeight="SemiBold"
+                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="ViewerPlaylistSubtitle" Text="0 mục"
+                                           Foreground="#9CA3AF" FontSize="11" Margin="0,1,0,0" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Virtualized Scrollable Thumbnail-Only Strip with High-Visibility ScrollBar -->
+                    <ListBox x:Name="ViewerPlaylistList"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             Padding="8,6,4,6"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.VerticalScrollBarVisibility="Visible"
+                             ScrollViewer.ScrollChanged="ViewerPlaylistList_ScrollChanged"
+                             VirtualizingPanel.IsVirtualizing="True"
+                             VirtualizingPanel.VirtualizationMode="Recycling"
+                             VirtualizingPanel.ScrollUnit="Pixel"
+                             SelectionChanged="ViewerPlaylistList_SelectionChanged">
+                        <ListBox.Resources>
+                            <Style TargetType="ScrollBar">
+                                <Setter Property="Width" Value="12" />
+                                <Setter Property="MinWidth" Value="12" />
+                                <Setter Property="Background" Value="#14FFFFFF" />
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ScrollBar">
+                                            <Grid Background="Transparent" Margin="2,2,2,2">
+                                                <Border CornerRadius="4" Background="#16FFFFFF" />
+                                                <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                                    <Track.DecreaseRepeatButton>
+                                                        <RepeatButton Command="ScrollBar.PageUpCommand" Opacity="0" Focusable="False" />
+                                                    </Track.DecreaseRepeatButton>
+                                                    <Track.IncreaseRepeatButton>
+                                                        <RepeatButton Command="ScrollBar.PageDownCommand" Opacity="0" Focusable="False" />
+                                                    </Track.IncreaseRepeatButton>
+                                                    <Track.Thumb>
+                                                        <Thumb MinHeight="42" Cursor="Hand">
+                                                            <Thumb.Template>
+                                                                <ControlTemplate TargetType="Thumb">
+                                                                    <Border x:Name="ThumbBar" CornerRadius="4"
+                                                                            Background="#73FFFFFF" Margin="1,0" />
+                                                                    <ControlTemplate.Triggers>
+                                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                                            <Setter TargetName="ThumbBar" Property="Background" Value="#B8FFFFFF" />
+                                                                        </Trigger>
+                                                                        <Trigger Property="IsDragging" Value="True">
+                                                                            <Setter TargetName="ThumbBar" Property="Background" Value="#E6FFFFFF" />
+                                                                        </Trigger>
+                                                                    </ControlTemplate.Triggers>
+                                                                </ControlTemplate>
+                                                            </Thumb.Template>
+                                                        </Thumb>
+                                                    </Track.Thumb>
+                                                </Track>
+                                            </Grid>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </ListBox.Resources>
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="Padding" Value="0" />
+                                <Setter Property="Margin" Value="0,3" />
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                <Setter Property="Background" Value="Transparent" />
+                                <Setter Property="BorderThickness" Value="0" />
+                                <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ListBoxItem">
+                                            <Border x:Name="RowRoot" CornerRadius="9" Background="Transparent" Cursor="Hand">
+                                                <ContentPresenter />
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="RowRoot" Property="Opacity" Value="0.92" />
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <!-- Blue border highlights currently playing/viewing file -->
+                                <Border CornerRadius="9" Padding="0"
+                                        BorderBrush="{Binding ActiveBorderBrush}"
+                                        BorderThickness="2.5"
+                                        ToolTip="{Binding ToolTipText}"
+                                        Loaded="ViewerPlaylistRow_Loaded"
+                                        DataContextChanged="ViewerPlaylistRow_DataContextChanged"
+                                        MouseLeftButtonUp="ViewerPlaylistRow_MouseLeftButtonUp">
+                                    <Border Height="118" CornerRadius="6.5" Background="#FF16181D" ClipToBounds="True">
+                                        <Grid>
+                                            <Image Source="{Binding Thumbnail}" Stretch="Uniform"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                   RenderOptions.BitmapScalingMode="HighQuality" />
+
+                                            <!-- Video Badge: Duration + Play Icon (top-right, hidden for photos/live) -->
+                                            <Border HorizontalAlignment="Right" VerticalAlignment="Top"
+                                                    Margin="0,5,5,0" Padding="5,2,4,2" CornerRadius="10"
+                                                    Background="#99000000"
+                                                    Visibility="{Binding VideoBadgeVisibility}"
+                                                    IsHitTestVisible="False">
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding DurationText}" Foreground="White"
+                                                               FontSize="10.5" FontWeight="SemiBold"
+                                                               VerticalAlignment="Center" Margin="0,0,4,0" />
+                                                    <Grid Width="13" Height="13" VerticalAlignment="Center">
+                                                        <Ellipse Stroke="White" StrokeThickness="1.3" />
+                                                        <Path Data="M 5.1,3.7 L 9.7,6.5 L 5.1,9.3 Z" Fill="White" />
+                                                    </Grid>
+                                                </StackPanel>
+                                            </Border>
+
+                                            <!-- Live Photo Icon (top-right, hidden for photos/videos) -->
+                                            <Border HorizontalAlignment="Right" VerticalAlignment="Top"
+                                                    Margin="0,5,5,0" Padding="3" CornerRadius="11"
+                                                    Background="#7A000000"
+                                                    Visibility="{Binding LivePhotoBadgeVisibility}"
+                                                    IsHitTestVisible="False">
+                                                <Image Source="pack://application:,,,/Assets/live_photo_icon.png"
+                                                       Width="15" Height="15"
+                                                       RenderOptions.BitmapScalingMode="LowQuality" />
+                                            </Border>
+
+                                            <!-- Date & Time Overlay (Bottom of cover) -->
+                                            <Border VerticalAlignment="Bottom" Padding="6,12,6,4" IsHitTestVisible="False">
+                                                <Border.Background>
+                                                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                                        <GradientStop Color="#00000000" Offset="0" />
+                                                        <GradientStop Color="#D9000000" Offset="1" />
+                                                    </LinearGradientBrush>
+                                                </Border.Background>
+                                                <TextBlock Text="{Binding DateTimeText}" Foreground="#F3F4F6"
+                                                           FontSize="10.5" FontWeight="Medium"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </Border>
+                                        </Grid>
+                                    </Border>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </DockPanel>
+            </Border>
+
             <!-- Collapsible Google Photos Style Info Panel (Right Drawer — Ảnh 2, hidden by default) -->
             <Border x:Name="ViewerInfoPanel" Grid.Column="1" Width="340" Visibility="Collapsed"
                     Background="{DynamicResource ApplicationBackgroundBrush}"
@@ -3838,13 +4188,62 @@
                                 </StackPanel>
                             </Grid>
 
-                            <!-- Row 3: File Name, Megapixels, Dimensions, Size -->
+                            <!-- Row 3: File Name, Megapixels, Dimensions, Size + Gold Quality Badge -->
                             <Grid Margin="0,0,0,16">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="34" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <ui:SymbolIcon Grid.Column="0" Symbol="Image20" FontSize="19" Opacity="0.72" VerticalAlignment="Top" Margin="0,2,0,0" />
+                                <StackPanel Grid.Column="0" VerticalAlignment="Top" HorizontalAlignment="Left">
+                                    <ui:SymbolIcon Symbol="Image20" FontSize="19" Opacity="0.72" HorizontalAlignment="Left" Margin="0,2,0,0" />
+                                    <!-- Gold & Black Two-Tone Quality Badge (144p..16K) -->
+                                    <Border x:Name="InfoQualityBadge" Visibility="Collapsed"
+                                            Width="32" Height="22" Margin="-2,6,0,0"
+                                            CornerRadius="3.5" BorderThickness="1.2"
+                                            Background="#FF111216" ClipToBounds="True"
+                                            HorizontalAlignment="Left">
+                                        <Border.BorderBrush>
+                                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                                <GradientStop Color="#FEF08A" Offset="0" />
+                                                <GradientStop Color="#F59E0B" Offset="0.55" />
+                                                <GradientStop Color="#B45309" Offset="1" />
+                                            </LinearGradientBrush>
+                                        </Border.BorderBrush>
+                                        <Grid>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="1.15*" />
+                                                <RowDefinition Height="0.85*" />
+                                            </Grid.RowDefinitions>
+                                            <Viewbox Grid.Row="0" Stretch="Uniform" StretchDirection="DownOnly" Margin="2,0">
+                                                <TextBlock x:Name="InfoQualityTopText" Text="4K"
+                                                           FontSize="9.5" FontWeight="Bold"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                    <TextBlock.Foreground>
+                                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                                            <GradientStop Color="#FEF08A" Offset="0" />
+                                                            <GradientStop Color="#F59E0B" Offset="1" />
+                                                        </LinearGradientBrush>
+                                                    </TextBlock.Foreground>
+                                                </TextBlock>
+                                            </Viewbox>
+                                            <Border Grid.Row="1">
+                                                <Border.Background>
+                                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                                        <GradientStop Color="#FDE68A" Offset="0" />
+                                                        <GradientStop Color="#F59E0B" Offset="0.6" />
+                                                        <GradientStop Color="#D97706" Offset="1" />
+                                                    </LinearGradientBrush>
+                                                </Border.Background>
+                                                <Viewbox Stretch="Uniform" StretchDirection="DownOnly" Margin="2,0">
+                                                    <TextBlock x:Name="InfoQualityBottomText" Text="ULTRA HD"
+                                                               FontSize="6.5" FontWeight="ExtraBold"
+                                                               Foreground="#FF111216"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                </Viewbox>
+                                            </Border>
+                                        </Grid>
+                                    </Border>
+                                </StackPanel>
                                 <StackPanel Grid.Column="1">
                                     <TextBlock x:Name="InfoFileTitle" FontSize="14" FontWeight="Medium" TextWrapping="Wrap" />
                                     <TextBlock x:Name="InfoFileSub" FontSize="12" Opacity="0.68" Margin="0,2,0,0" TextWrapping="Wrap" />

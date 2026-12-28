@@ -4,6 +4,7 @@ import android.app.*;
 import android.content.*;
 import android.database.*;
 import android.net.*;
+import android.net.wifi.WifiManager;
 import android.os.*;
 import android.provider.MediaStore;
 import org.json.*;
@@ -16,6 +17,7 @@ import static android.provider.MediaStore.MediaColumns.*;
 
 public class SyncService extends Service {
     static volatile boolean visible,dirty;
+    static volatile boolean viewerStreamingActive;
     record Transfer(int done,int count,long sent,int remaining,int percent,double speed,String album,long start){}
     static volatile Transfer transfer;
     static volatile long contact;
@@ -49,8 +51,11 @@ public class SyncService extends Service {
             JSONObject paired=other.post("pair",identity.json().put("code",qr.getString("code")));
             String token=paired.getString("token"),pc=paired.getString("vault");
             if(!token.matches("[0-9A-F]{64}"))throw new IOException();
+            String newPin=qr.getString("pin");
+            boolean sameVault=newPin.equals(prefs.getString("pin",""));
             SharedPreferences.Editor edit=prefs.edit().putString("token",token).putString("vault",pc)
-                .putString("pin",qr.getString("pin")).remove("config").remove("scan");
+                .putString("pin",newPin).remove("config");
+            if(!sameVault)edit.remove("scan");
             for(String k:prefs.getAll().keySet())if(k.startsWith("edit:"))edit.remove(k);
             if(!edit.commit())throw new IOException();
             lan=other;dirty=true;
@@ -150,7 +155,20 @@ public class SyncService extends Service {
             state,done,count,uploaded,errors,sent,SystemClock.elapsedRealtime()-started,hashMs,beginMs,chunkMs,chunks));
     }
     private int done,count,errors;
+    private long speedWindowTime,speedWindowSent;
+    private volatile boolean hasPendingBackup;
     private PowerManager.WakeLock wake;
+    private WifiManager.WifiLock wifiLock;
+    private HashIndexStore hashIndex;
+
+    private void acquireLocks(){
+        try{ if(wake!=null && !wake.isHeld()) wake.acquire(6*3600000L); }catch(Exception ignored){}
+        try{ if(wifiLock!=null && !wifiLock.isHeld()) wifiLock.acquire(); }catch(Exception ignored){}
+    }
+    private void releaseLocks(){
+        try{ if(wake!=null && wake.isHeld()) wake.release(); }catch(Exception ignored){}
+        try{ if(wifiLock!=null && wifiLock.isHeld()) wifiLock.release(); }catch(Exception ignored){}
+    }
     private byte[] buffer; // Lazy-allocated 4-8MB PC /chunk buffer; released when idle
     private byte[] uploadBuffer(){
         int want=Math.max(4*1024*1024,lan!=null?lan.chunkLimit:4*1024*1024);
@@ -174,6 +192,14 @@ public class SyncService extends Service {
             new NotificationChannel("sync","Sao lưu",NotificationManager.IMPORTANCE_LOW));
         wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalVault:Sync");
         wake.setReferenceCounted(false);
+        hashIndex=new HashIndexStore(this);
+        try{
+            var wm=(WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if(wm!=null){
+                wifiLock=wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY,"LocalVault:WifiSync");
+                wifiLock.setReferenceCounted(false);
+            }
+        }catch(Exception ignored){}
         getContentResolver().registerContentObserver(MediaStore.Files.getContentUri("external"),true,observer);
         prefetchExec.execute(()->{
             deleteRecursive(new File(getCacheDir(),"direct_vault"));
@@ -207,10 +233,10 @@ public class SyncService extends Service {
         stopSelf();
     }
     public void onDestroy(){
-        channel.close();receipts.shutdownNow();prefetchExec.shutdownNow();transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();super.onDestroy();
+        channel.close();receipts.shutdownNow();prefetchExec.shutdownNow();transfer=null;contact=0;worker.shutdownNow();covers.close();getContentResolver().unregisterContentObserver(observer);backgroundOff();if(hashIndex!=null)try{hashIndex.close();}catch(Exception ignored){}super.onDestroy();
     }
     synchronized void backgroundOff(){
-        if(wake.isHeld())wake.release();
+        releaseLocks();
         if(foreground)stopForeground(STOP_FOREGROUND_REMOVE);
         foreground=false;
     }
@@ -240,6 +266,21 @@ public class SyncService extends Service {
         status=text;
         if(foreground)getSystemService(NotificationManager.class).notify(1,notification(title,text,max,current,showProgress,indeterminate));
     }
+    void notifyDownload(String title,String text,int max,int current,boolean showProgress,boolean indeterminate,boolean ongoing){
+        Notification.Builder b=new Notification.Builder(this,"sync")
+            .setContentTitle(title)
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOngoing(ongoing)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(PendingIntent.getActivity(this,1,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE));
+        if(showProgress)b.setProgress(max,current,indeterminate);
+        getSystemService(NotificationManager.class).notify(3,b.build());
+    }
+    void cancelDownloadNotification(){
+        getSystemService(NotificationManager.class).cancel(3);
+    }
     synchronized void progress(String text){
         notifyState("LocalVault Sync",text,0,0,false,false);
     }
@@ -260,10 +301,11 @@ public class SyncService extends Service {
     }
 
     boolean keepRunning(){
-        boolean dlActive=DownloadWorker.currentJob!=null &&
-            ("queued".equals(DownloadWorker.currentJob.optString("status")) || "running".equals(DownloadWorker.currentJob.optString("status")));
+        boolean dlActive=(DownloadWorker.currentJob!=null &&
+            ("queued".equals(DownloadWorker.currentJob.optString("status")) || "running".equals(DownloadWorker.currentJob.optString("status"))))
+            || prefs.getBoolean("hasPendingDownload",false);
         boolean usbActive=UsbChannel.isCableAttached() || !UsbChannel.session.isEmpty() || UsbProgress.recent();
-        return queued||dlActive||usbActive||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
+        return queued||hasPendingBackup||dlActive||usbActive||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
     }
     private boolean localPreview;
     void refreshCovers(Map<String,List<Item>> source){
@@ -273,13 +315,15 @@ public class SyncService extends Service {
     void loop(){
         while(!worker.isShutdown() && (visible || foreground && keepRunning())){
             try{
-                boolean wifiAllowed=visible || queued || prefs.getBoolean("background",false) ||
+                boolean hasPendingDl=prefs.getBoolean("hasPendingDownload",false);
+                boolean wifiAllowed=visible || queued || hasPendingDl || prefs.getBoolean("background",false) ||
                     SystemClock.elapsedRealtime()<retryUntil;
                 queued=false;
                 if(!wifiAllowed){
                     Thread.sleep(2000);
                     continue;
                 }
+                if(hasPendingDl && !foreground)promote("Đang chờ kết nối PC để tiếp tục tải về");
                 if(visible && prefs.getBoolean("background",false))promote(status);
                 if(prefs.contains("invite")){
                     String invite=prefs.getString("invite","");
@@ -330,7 +374,7 @@ public class SyncService extends Service {
                 transfer=null;
                 buffer=null;
                 count=0;done=0;
-                if(wake.isHeld())wake.release();
+                releaseLocks();
                 synchronized(this){
                     if(!keepRunning())backgroundOff();
                     else if(!UsbProgress.recent()){
@@ -415,7 +459,7 @@ public class SyncService extends Service {
                 boolean phoneInit="browse".equals(dlSource)||"shared".equals(dlSource);
                 if(phoneInit || DownloadWorker.isReceiveAllowed(prefs)){
                     if(visible)promote("Đang tải về điện thoại");
-                    if(foreground)wake.acquire(6*3600000L);
+                    if(foreground)acquireLocks();
                 }
                 downloader.runDownloads(lan);
             }else if(!usbPreferred){
@@ -500,7 +544,7 @@ public class SyncService extends Service {
         count=done=errors=0;
         if(!paused&&!needsCharge){
             if(visible)promote("Đang đối chiếu");
-            if(foreground)wake.acquire(6*3600000L);
+            if(foreground)acquireLocks();
         }
         report("Đang đối chiếu",false);
         JSONArray catalog=catalog();
@@ -556,7 +600,9 @@ public class SyncService extends Service {
             }
         }
         uploaded=0;currentAlbum="";started=SystemClock.elapsedRealtime();
+        speedWindowTime=started;speedWindowSent=0;
         hashMs=beginMs=chunkMs=chunks=0;
+        hasPendingBackup=!pending.isEmpty();
         if(!pending.isEmpty()&&(visible||foreground)){
             if(visible)promote("Đang sao lưu");
         }
@@ -565,6 +611,10 @@ public class SyncService extends Service {
         try{
             for(int idx=0;idx<pending.size();idx++){
                 if(interrupt())return;
+                // Nhường băng thông Wi-Fi & đĩa PC khi người dùng đang xem video LAN trên điện thoại
+                while(viewerStreamingActive && !interrupt()){
+                    try{Thread.sleep(300);}catch(InterruptedException ie){Thread.currentThread().interrupt();return;}
+                }
                 Item item=pending.get(idx);
                 Prefetched ready=null;
                 if(nextPrefetch!=null){
@@ -596,6 +646,7 @@ public class SyncService extends Service {
             }
         }finally{
             if(nextPrefetch!=null)nextPrefetch.cancel(true);
+            hasPendingBackup=false;
         }
         if(!allowed(this)||missing){
             if(errors==0)firstIssue="Kiểm tra quyền truy cập ảnh và video trên điện thoại";
@@ -608,7 +659,8 @@ public class SyncService extends Service {
             if(interrupt())return;
             progress(result);
             configure(new JSONObject().put("results",results).put("revision",revision).put("status",result).put("error",errors>0));
-            if(config.getInt("revision")!=revision)dirty=true;
+            if(uploaded==0 && errors==0)revision=config.getInt("revision");
+            else if(config.getInt("revision")!=revision)dirty=true;
             if(!pending.isEmpty()||errors>0){
                 perf("finished");
                 event("Sao lưu lên "+prefs.getString("vault","PC")+(firstIssue.isEmpty()?"":" · "+firstIssue),errors>0?"error":"done",uploaded,sent,errors);
@@ -661,8 +713,14 @@ public class SyncService extends Service {
     }
     void reportTransfer()throws Exception{
         perf("progress");
-        lastReport=SystemClock.elapsedRealtime();
-        double speed=sent*1000d/Math.max(1,lastReport-started);
+        long now=SystemClock.elapsedRealtime();
+        lastReport=now;
+        long winMs=Math.max(1,now-speedWindowTime);
+        long winBytes=Math.max(0,sent-speedWindowSent);
+        double speed=winBytes>0 && winMs>=300
+            ? (winBytes*1000d/winMs)
+            : (sent*1000d/Math.max(1,now-started));
+        if(winMs>=3500){speedWindowTime=now;speedWindowSent=sent;}
         int left=Math.max(0,count-done);
         transfer=new Transfer(done,count,sent,left,(int)(100d*done/Math.max(1,count)),speed,currentAlbum,System.currentTimeMillis()-lastReport+started);
         String text=String.format(Locale.forLanguageTag("vi-VN"),"Đang sao lưu · Còn %,d tệp (%,d/%,d) · %.1f MB",left,done,count,sent/1048576d);
@@ -685,8 +743,11 @@ public class SyncService extends Service {
                 if(in.read()!=-1)return null;
                 sha.update(data,0,n);
                 String hash=Lan.hex(sha.digest());
-                String cacheKey=item.meta.optString("id")+":"+size+":"+item.meta.optLong("modified");
+                String sourceId=item.meta.optString("id");
+                long modified=item.meta.optLong("modified");
+                String cacheKey=sourceId+":"+size+":"+modified;
                 DownloadWorker.cacheHash(cacheKey,hash);
+                if(hashIndex!=null)hashIndex.put(sourceId,size,modified,hash);
                 return new Prefetched(item,hash,data,n);
             }
         }catch(Exception ignored){return null;}
@@ -715,8 +776,11 @@ public class SyncService extends Service {
         }
         byte[] buf=uploadBuffer();
         long mark=SystemClock.elapsedRealtime();
-        String cacheKey=item.meta.optString("id")+":"+size+":"+item.meta.optLong("modified");
-        String hash=prefetched!=null?prefetched.hash:(size>buf.length?DownloadWorker.HASH_CACHE.get(cacheKey):null);
+        String sourceId=item.meta.optString("id");
+        long modified=item.meta.optLong("modified");
+        String cacheKey=sourceId+":"+size+":"+modified;
+        String hash=prefetched!=null?prefetched.hash:DownloadWorker.HASH_CACHE.get(cacheKey);
+        if(hash==null && hashIndex!=null)hash=hashIndex.get(sourceId,size,modified);
         boolean bufferedInMemory=false;
         byte[] smallBuf=buf;
         if(prefetched!=null && prefetched.len==size){
@@ -736,6 +800,7 @@ public class SyncService extends Service {
             }
             hash=Lan.hex(sha.digest());
             DownloadWorker.cacheHash(cacheKey,hash);
+            if(hashIndex!=null)hashIndex.put(sourceId,size,modified,hash);
             bufferedInMemory=size<=buf.length;
         }
         hashMs+=SystemClock.elapsedRealtime()-mark;
@@ -783,6 +848,9 @@ public class SyncService extends Service {
             while(offset<size){
 
                 if(interrupt())throw new InterruptedIOException();
+                while(viewerStreamingActive && !interrupt()){
+                    try{Thread.sleep(250);}catch(InterruptedException ie){Thread.currentThread().interrupt();throw new InterruptedIOException();}
+                }
                 int n=UploadBlock.read(in,buf,size-offset);
                 mark=SystemClock.elapsedRealtime();
                 next=lan.request("chunk",buf,n,hash,offset);

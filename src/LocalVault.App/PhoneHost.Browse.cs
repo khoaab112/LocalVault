@@ -50,7 +50,7 @@ internal sealed partial class PhoneHost
     }
 
     record BrowseAlbumsRequest(string? Search);
-    record BrowseItemsRequest(string? Filter, long? AlbumId, string? Search, string? CursorDate, long? CursorId, int Limit = 60, long? PersonId = null, string? PlaceName = null);
+    record BrowseItemsRequest(string? Filter, long? AlbumId, string? Search, string? CursorDate, long? CursorId, int Limit = 60, long? PersonId = null, string? PlaceName = null, string? Direction = null);
     record BrowseMediaRequest(long MediaId, bool LiveVideo = false);
     record BrowseStreamRequest(long MediaId, long Offset, int Length, bool LiveVideo = false);
     record BrowseDownloadRequest(long[]? MediaIds, string[]? ExistingHashes);
@@ -98,6 +98,34 @@ internal sealed partial class PhoneHost
                     places = ex.Places.Select(g => new { name = g.Name, count = g.Count, coverMediaId = g.CoverMediaId }).ToArray()
                 };
             }
+            case "/browse/timeline":
+            {
+                var q = body.Deserialize<BrowseItemsRequest>(JsonSerializerOptions.Web) ?? new BrowseItemsRequest(null, null, null, null, null);
+                var tl = Store.BrowseTimeline(p, new BrowseMediaQuery(
+                    Filter: q.Filter ?? "all",
+                    AlbumId: q.AlbumId,
+                    Search: q.Search,
+                    CursorDate: null,
+                    CursorId: null,
+                    Limit: 1,
+                    PersonId: q.PersonId,
+                    PlaceName: q.PlaceName));
+                return new
+                {
+                    permissionVersion = tl.PermissionVersion,
+                    totalCount = tl.TotalCount,
+                    buckets = tl.Buckets.Select(b => new
+                    {
+                        year = b.Year,
+                        month = b.Month,
+                        day = b.Day,
+                        count = b.Count,
+                        offset = b.Offset,
+                        jumpCursorDate = b.JumpCursorDate
+                    })
+                };
+            }
+
             case "/browse/items":
             {
                 var q = body.Deserialize<BrowseItemsRequest>(JsonSerializerOptions.Web) ?? new BrowseItemsRequest(null, null, null, null, null);
@@ -109,7 +137,8 @@ internal sealed partial class PhoneHost
                     q.CursorId,
                     q.Limit,
                     q.PersonId,
-                    q.PlaceName));
+                    q.PlaceName,
+                    q.Direction));
                 return new
                 {
                     permissionVersion = page.PermissionVersion,
@@ -117,6 +146,8 @@ internal sealed partial class PhoneHost
                     hasMore = page.HasMore,
                     nextCursorDate = page.NextCursorDate,
                     nextCursorId = page.NextCursorId,
+                    firstCursorDate = page.FirstCursorDate,
+                    firstCursorId = page.FirstCursorId,
                     items = page.Items.Select(i => new
                     {
                         id = i.Id,

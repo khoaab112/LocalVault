@@ -1,3 +1,4 @@
+using System.Numerics;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
@@ -183,10 +184,25 @@ public sealed class ArcFaceRecognizer : IDisposable
     {
         if (a.Length != b.Length || a.Length == 0)
             return 0f;
-        double dot = 0;
-        for (int i = 0; i < a.Length; i++)
-            dot += a[i] * (double)b[i];
-        return (float)dot;
+
+        int i = 0;
+        float dot = 0f;
+        if (Vector.IsHardwareAccelerated && a.Length >= Vector<float>.Count)
+        {
+            var acc = Vector<float>.Zero;
+            int simdLimit = a.Length - Vector<float>.Count;
+            for (; i <= simdLimit; i += Vector<float>.Count)
+            {
+                var va = new Vector<float>(a, i);
+                var vb = new Vector<float>(b, i);
+                acc += va * vb;
+            }
+            dot = Vector.Sum(acc);
+        }
+
+        for (; i < a.Length; i++)
+            dot += a[i] * b[i];
+        return dot;
     }
 
     public void Dispose() => _session.Dispose();

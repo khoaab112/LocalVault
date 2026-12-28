@@ -705,10 +705,18 @@ public sealed partial class PhoneStore
         {
             if (old[1] != "") { MarkInventoryDone(p, f); return new("deleted"); }
             var path = vault.Paths.ToFullPath(old[0]);
-            if (File.Exists(path) && new FileInfo(path).Length == f.Size && await Sha256Hasher.ComputeFileHashAsync(path, ct) == f.Hash)
+            var info = new FileInfo(path);
+            if (info.Exists && info.Length == f.Size)
             {
-                Record(p, f, path);
-                return new("saved") { AlreadyStored=true };
+                // Fast-path: media/ files are immutable ReadOnly SHA-256-verified copies; avoid re-reading GBs on HDD
+                // if the file is still ReadOnly or its LastWriteTimeUtc matches a previously verified phone_sources stamp.
+                bool fastVerified = (info.Attributes & FileAttributes.ReadOnly) != 0
+                    || Query("SELECT 1 FROM phone_sources WHERE hash=$0 AND stamp=$1 LIMIT 1", f.Hash, info.LastWriteTimeUtc.Ticks).Count > 0;
+                if (fastVerified || await Sha256Hasher.ComputeFileHashAsync(path, ct) == f.Hash)
+                {
+                    Record(p, f, path);
+                    return new("saved") { AlreadyStored=true };
+                }
             }
         }
         var part = new FileInfo(Part(p, f));

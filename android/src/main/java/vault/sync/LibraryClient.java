@@ -50,6 +50,10 @@ final class LibraryClient {
     }
 
     JSONObject fetchItems(String filter, Long albumId, String search, String cursorDate, Long cursorId, int limit, Long personId, String placeName) throws Exception {
+        return fetchItems(filter, albumId, search, cursorDate, cursorId, limit, personId, placeName, null);
+    }
+
+    JSONObject fetchItems(String filter, Long albumId, String search, String cursorDate, Long cursorId, int limit, Long personId, String placeName, String direction) throws Exception {
         JSONObject req = new JSONObject();
         req.put("filter", filter == null ? "all" : filter);
         if (albumId != null) req.put("albumId", albumId);
@@ -60,8 +64,22 @@ final class LibraryClient {
             req.put("cursorDate", cursorDate);
             req.put("cursorId", cursorId);
         }
+        if (direction != null && !direction.isEmpty()) req.put("direction", direction);
         req.put("limit", limit);
         JSONObject res = requireLan().post("browse/items", req);
+        int ver = res.optInt("permissionVersion", -1);
+        if (ver >= 0) LibraryCache.ensureVersion(context, ver);
+        return res;
+    }
+
+    JSONObject fetchTimeline(String filter, Long albumId, String search, Long personId, String placeName) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("filter", filter == null ? "all" : filter);
+        if (albumId != null) req.put("albumId", albumId);
+        if (personId != null) req.put("personId", personId);
+        if (placeName != null && !placeName.trim().isEmpty()) req.put("placeName", placeName.trim());
+        if (search != null && !search.trim().isEmpty()) req.put("search", search.trim());
+        JSONObject res = requireLan().post("browse/timeline", req);
         int ver = res.optInt("permissionVersion", -1);
         if (ver >= 0) LibraryCache.ensureVersion(context, ver);
         return res;

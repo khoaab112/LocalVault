@@ -68,10 +68,11 @@ public class LibraryViewerActivity extends Activity {
 
     private ZoomImageView photoView;
     private SurfaceView videoSurface;
-    private LinearLayout loadingBox, bottomWrap;
+    private LinearLayout loadingBox, topBar, bottomWrap;
     private TextView loadingText, titleView, metaView, statusBadge, videoCurTimeView, videoDurTimeView;
     private LinearLayout videoControls;
-    private Button livePlayBtn, playPauseBtn, downloadBtn;
+    private Button livePlayBtn, playPauseBtn, fullscreenBtn, downloadBtn;
+    private boolean chromeHidden;
     private SeekBar seekBar;
     private MediaPlayer mediaPlayer;
     private LanMediaDataSource activeDataSource;
@@ -152,7 +153,17 @@ public class LibraryViewerActivity extends Activity {
             return insets;
         });
 
-        photoView = new ZoomImageView(this, () -> navigate(-1), () -> navigate(1));
+        photoView = new ZoomImageView(this, () -> navigate(-1), () -> navigate(1), () -> {
+            if (chromeHidden) {
+                setChromeHidden(false);
+                return;
+            }
+            if (!items.isEmpty()) {
+                Item cur = items.get(index);
+                if (cur.mediaType == 2) toggleLivePhotoPlayback();
+                else if (cur.mediaType == 1) togglePlayPause();
+            }
+        });
         root.addView(photoView, new FrameLayout.LayoutParams(-1, -1));
 
         videoSurface = new SurfaceView(this);
@@ -196,7 +207,15 @@ public class LibraryViewerActivity extends Activity {
             }
             @Override
             public boolean onSingleTapConfirmed(MotionEvent e) {
-                if (!items.isEmpty() && items.get(index).mediaType == 1) togglePlayPause();
+                if (chromeHidden) {
+                    setChromeHidden(false);
+                    return true;
+                }
+                if (!items.isEmpty()) {
+                    Item cur = items.get(index);
+                    if (cur.mediaType == 1) togglePlayPause();
+                    else if (cur.mediaType == 2) toggleLivePhotoPlayback();
+                }
                 return true;
             }
         });
@@ -225,7 +244,7 @@ public class LibraryViewerActivity extends Activity {
         root.addView(loadingBox, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
         // Top bar (clean & spacious: only back button + full-width filename/metadata)
-        LinearLayout topBar = new LinearLayout(this);
+        topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(0xCC111827);
@@ -386,6 +405,20 @@ public class LibraryViewerActivity extends Activity {
         lpLp.rightMargin = dp(8);
         actionRow.addView(livePlayBtn, lpLp);
 
+        fullscreenBtn = new Button(this);
+        fullscreenBtn.setText("⛶");
+        fullscreenBtn.setTextSize(17);
+        fullscreenBtn.setTextColor(Color.WHITE);
+        fullscreenBtn.setBackground(pill(0xFF283345, 20));
+        fullscreenBtn.setElevation(0);
+        fullscreenBtn.setStateListAnimator(null);
+        fullscreenBtn.setPadding(0, 0, 0, 0);
+        fullscreenBtn.setContentDescription("Ẩn thanh trên và dưới để xem toàn màn hình");
+        fullscreenBtn.setOnClickListener(v -> setChromeHidden(true));
+        LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        fsLp.rightMargin = dp(8);
+        actionRow.addView(fullscreenBtn, fsLp);
+
         statusBadge = new TextView(this);
         statusBadge.setTextSize(13);
         statusBadge.setTypeface(Typeface.DEFAULT_BOLD);
@@ -417,6 +450,29 @@ public class LibraryViewerActivity extends Activity {
         root.addView(bottomWrap, bwLp);
 
         setContentView(root);
+    }
+
+    private void setChromeHidden(boolean hidden) {
+        chromeHidden = hidden;
+        int vis = hidden ? View.GONE : View.VISIBLE;
+        if (topBar != null) topBar.setVisibility(vis);
+        if (bottomWrap != null) bottomWrap.setVisibility(vis);
+        if (Build.VERSION.SDK_INT >= 30) {
+            var ctrl = getWindow().getInsetsController();
+            if (ctrl != null) {
+                if (hidden) {
+                    ctrl.hide(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                    ctrl.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                } else {
+                    ctrl.show(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                }
+            }
+        } else {
+            int flags = hidden
+                ? (View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
+                : View.SYSTEM_UI_FLAG_VISIBLE;
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        }
     }
 
     private void navigate(int delta) {
@@ -593,7 +649,51 @@ public class LibraryViewerActivity extends Activity {
         showLoading(isLiveVideo ? "Đang tải ảnh động…" : "Đang tải video…");
         io.execute(() -> {
             try {
-                // Probe first 1MB block to confirm authorization, exact size, and warm block 0
+                // Fast-path: nếu video gốc đã có sẵn trên điện thoại -> phát trực tiếp từ bộ nhớ máy (0 lag, không tốn Wi-Fi!)
+                DownloadWorker.LocalMediaMatch localMatch = (!isLiveVideo && item.size > 0 && item.sha256 != null && !item.sha256.isEmpty())
+                    ? DownloadWorker.findLocalMediaOnDevice(this, item.size, item.sha256)
+                    : null;
+                if (activeMediaId != reqId || isFinishing()) return;
+
+                if (localMatch != null && localMatch.uri() != null) {
+                    ui.post(() -> {
+                        if (activeMediaId != reqId || isFinishing() || !surfaceReady) return;
+                        try {
+                            MediaPlayer mp = new MediaPlayer();
+                            mediaPlayer = mp;
+                            mp.setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                .build());
+                            mp.setDataSource(this, localMatch.uri());
+                            configureAndPrepareVideoPlayer(mp, isLiveVideo, false);
+                        } catch (Exception e) {
+                            // Nếu không mở được URI cục bộ -> fallback phát qua LAN
+                            startLanVideoPlayback(item, reqId, isLiveVideo);
+                        }
+                    });
+                    return;
+                }
+
+                startLanVideoPlayback(item, reqId, isLiveVideo);
+            } catch (SecurityException sec) {
+                ui.post(this::handleAccessRevoked);
+            } catch (Exception ex) {
+                ui.post(() -> {
+                    if (activeMediaId != reqId || isFinishing()) return;
+                    hideLoading();
+                    if (isLiveVideo) stopLivePhotoUi();
+                    Toast.makeText(this, isLiveVideo ? "Ảnh động này không có luồng video" : "Không phát được video qua LAN: " + ex.getMessage(), Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
+    }
+
+    private void startLanVideoPlayback(Item item, long reqId, boolean isLiveVideo) {
+        io.execute(() -> {
+            try {
+                SyncService.viewerStreamingActive = true;
+                // Probe first 2MB block to confirm authorization, exact size, and warm block 0 + prefetch block 1
                 LibraryClient.ChunkResult probe = client.fetchVideoChunk(reqId, 0, LanMediaDataSource.BLOCK_SIZE, isLiveVideo);
                 if (activeMediaId != reqId || isFinishing()) return;
                 long totalSize = probe.totalSize() > 0 ? probe.totalSize() : item.size;
@@ -612,64 +712,7 @@ public class LibraryViewerActivity extends Activity {
                             .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
                             .build());
                         mp.setDataSource(ds);
-                        mp.setDisplay(surfaceHolder);
-                        mp.setOnVideoSizeChangedListener((player, w, h) -> fitVideoSurface(w, h));
-                        mp.setOnInfoListener((player, what, extra) -> {
-                            if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
-                                showLoading(isLiveVideo ? "Đang đệm ảnh động…" : "Đang đệm video…");
-                            } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END
-                                    || what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                                hideLoading();
-                            }
-                            return false;
-                        });
-                        mp.setOnSeekCompleteListener(player -> {
-                            hideLoading();
-                            try {
-                                int pos = player.getCurrentPosition();
-                                if (!userSeeking) {
-                                    seekBar.setProgress(pos);
-                                    videoCurTimeView.setText(formatMs(pos));
-                                }
-                            } catch (IllegalStateException ignored) {}
-                        });
-                        mp.setOnPreparedListener(player -> {
-                            hideLoading();
-                            fitVideoSurface(player.getVideoWidth(), player.getVideoHeight());
-                            if (!isLiveVideo) {
-                                int dur = Math.max(1, player.getDuration());
-                                seekBar.setMax(dur);
-                                int resumePos = Math.min(savedVideoPositionMs, Math.max(0, dur - 500));
-                                savedVideoPositionMs = 0;
-                                if (resumePos > 0) {
-                                    if (Build.VERSION.SDK_INT >= 26) player.seekTo(resumePos, MediaPlayer.SEEK_CLOSEST);
-                                    else player.seekTo(resumePos);
-                                    seekBar.setProgress(resumePos);
-                                    videoCurTimeView.setText(formatMs(resumePos));
-                                } else {
-                                    videoCurTimeView.setText("0:00");
-                                }
-                                videoDurTimeView.setText(formatMs(dur));
-                                playPauseBtn.setText("❚❚");
-                            }
-                            player.start();
-                        });
-                        mp.setOnCompletionListener(player -> {
-                            if (isLiveVideo) {
-                                releasePlayer();
-                                stopLivePhotoUi();
-                            } else {
-                                videoCompleted = true;
-                                playPauseBtn.setText("▶");
-                            }
-                        });
-                        mp.setOnErrorListener((player, what, extra) -> {
-                            hideLoading();
-                            if (isLiveVideo) stopLivePhotoUi();
-                            Toast.makeText(this, isLiveVideo ? "Không thể phát ảnh động" : "Không thể phát video qua LAN (" + what + "/" + extra + ")", Toast.LENGTH_SHORT).show();
-                            return true;
-                        });
-                        mp.prepareAsync();
+                        configureAndPrepareVideoPlayer(mp, isLiveVideo, true);
                     } catch (Exception e) {
                         hideLoading();
                         if (isLiveVideo) stopLivePhotoUi();
@@ -687,6 +730,69 @@ public class LibraryViewerActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void configureAndPrepareVideoPlayer(MediaPlayer mp, boolean isLiveVideo, boolean isLanStream) {
+        mp.setDisplay(surfaceHolder);
+        mp.setOnVideoSizeChangedListener((player, w, h) -> fitVideoSurface(w, h));
+        mp.setOnInfoListener((player, what, extra) -> {
+            if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                showLoading(isLiveVideo ? "Đang đệm ảnh động…" : "Đang đệm video…");
+            } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END
+                    || what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                hideLoading();
+            }
+            return false;
+        });
+        mp.setOnSeekCompleteListener(player -> {
+            hideLoading();
+            try {
+                int pos = player.getCurrentPosition();
+                if (!userSeeking) {
+                    seekBar.setProgress(pos);
+                    videoCurTimeView.setText(formatMs(pos));
+                }
+            } catch (IllegalStateException ignored) {}
+        });
+        mp.setOnPreparedListener(player -> {
+            hideLoading();
+            fitVideoSurface(player.getVideoWidth(), player.getVideoHeight());
+            if (!isLiveVideo) {
+                int dur = Math.max(1, player.getDuration());
+                seekBar.setMax(dur);
+                int resumePos = Math.min(savedVideoPositionMs, Math.max(0, dur - 500));
+                savedVideoPositionMs = 0;
+                if (resumePos > 0) {
+                    if (Build.VERSION.SDK_INT >= 26) player.seekTo(resumePos, MediaPlayer.SEEK_CLOSEST);
+                    else player.seekTo(resumePos);
+                    seekBar.setProgress(resumePos);
+                    videoCurTimeView.setText(formatMs(resumePos));
+                } else {
+                    videoCurTimeView.setText("0:00");
+                }
+                videoDurTimeView.setText(formatMs(dur));
+                playPauseBtn.setText("❚❚");
+            }
+            player.start();
+        });
+        mp.setOnCompletionListener(player -> {
+            if (isLanStream) SyncService.viewerStreamingActive = false;
+            if (isLiveVideo) {
+                releasePlayer();
+                stopLivePhotoUi();
+            } else {
+                videoCompleted = true;
+                playPauseBtn.setText("▶");
+            }
+        });
+        mp.setOnErrorListener((player, what, extra) -> {
+            if (isLanStream) SyncService.viewerStreamingActive = false;
+            hideLoading();
+            if (isLiveVideo) stopLivePhotoUi();
+            Toast.makeText(this, isLiveVideo ? "Không thể phát ảnh động" : "Không thể phát video qua LAN (" + what + "/" + extra + ")", Toast.LENGTH_SHORT).show();
+            return true;
+        });
+        mp.prepareAsync();
     }
 
     private void fitVideoSurface(int videoW, int videoH) {
@@ -822,6 +928,17 @@ public class LibraryViewerActivity extends Activity {
     }
 
     static void showDownloadSummaryDialog(Activity act, boolean alreadyOnly, int toDownloadCount, int alreadyCount, long totalBytes, Runnable onConfirm) {
+        showDownloadSummaryDialog(act, alreadyOnly, toDownloadCount, alreadyCount, totalBytes, null, onConfirm);
+    }
+
+    static void showDownloadSummaryDialog(
+            Activity act,
+            boolean alreadyOnly,
+            int toDownloadCount,
+            int alreadyCount,
+            long totalBytes,
+            DownloadWorker.LocalMediaMatch localMatch,
+            Runnable onConfirm) {
         Dialog dlg = new Dialog(act);
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
         float d = act.getResources().getDisplayMetrics().density;
@@ -887,11 +1004,16 @@ public class LibraryViewerActivity extends Activity {
         infoCard.setPadding(px.applyAsInt(14), px.applyAsInt(4), px.applyAsInt(14), px.applyAsInt(4));
 
         String sizeStr = android.text.format.Formatter.formatShortFileSize(act, Math.max(0, totalBytes));
+        String locLabel = alreadyOnly && localMatch != null ? "Vị trí trên máy" : "Đích lưu";
+        String locVal = alreadyOnly && localMatch != null ? localMatch.folderLabel() : "Album LocalVault";
+        String locSub = alreadyOnly && localMatch != null
+            ? (localMatch.relativePath() + (localMatch.displayName().isEmpty() ? "" : localMatch.displayName()))
+            : "Pictures/LocalVault/";
         String[][] rows = {
             {"📥", "Số mục cần tải", toDownloadCount + " mục", null},
             {"📱", "Đã có trên điện thoại", alreadyCount + " mục", null},
             {"💾", "Dung lượng", sizeStr, null},
-            {"📁", "Đích lưu", "Album LocalVault", "Pictures/LocalVault/"}
+            {"📁", locLabel, locVal, locSub}
         };
         for (int i = 0; i < rows.length; i++) {
             if (i > 0) {
@@ -899,6 +1021,55 @@ public class LibraryViewerActivity extends Activity {
                 div.setBackgroundColor(0xFFF1F5F9);
                 infoCard.addView(div, new LinearLayout.LayoutParams(-1, px.applyAsInt(1)));
             }
+            if (rows[i][3] != null) {
+                LinearLayout block = new LinearLayout(act);
+                block.setOrientation(LinearLayout.VERTICAL);
+                block.setPadding(0, px.applyAsInt(10), 0, px.applyAsInt(10));
+
+                LinearLayout topRow = new LinearLayout(act);
+                topRow.setOrientation(LinearLayout.HORIZONTAL);
+                topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                TextView ric = new TextView(act);
+                ric.setText(rows[i][0]);
+                ric.setTextSize(14);
+                ric.setPadding(0, 0, px.applyAsInt(8), 0);
+                topRow.addView(ric);
+
+                TextView rlbl = new TextView(act);
+                rlbl.setText(rows[i][1]);
+                rlbl.setTextSize(13.5f);
+                rlbl.setTextColor(0xFF64748B);
+                rlbl.setSingleLine(true);
+                topRow.addView(rlbl, new LinearLayout.LayoutParams(0, -2, 1));
+
+                TextView rval = new TextView(act);
+                rval.setText(rows[i][2]);
+                rval.setTextSize(14);
+                rval.setTypeface(Typeface.DEFAULT_BOLD);
+                rval.setTextColor(0xFF0F172A);
+                rval.setSingleLine(true);
+                rval.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                rval.setPadding(px.applyAsInt(8), 0, 0, 0);
+                topRow.addView(rval);
+                block.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
+
+                TextView rsub = new TextView(act);
+                rsub.setText(rows[i][3]);
+                rsub.setTextSize(11.5f);
+                rsub.setTextColor(0xFF475569);
+                rsub.setBackground(box.apply(0xFFF8FAFC, 8));
+                rsub.setPadding(px.applyAsInt(10), px.applyAsInt(6), px.applyAsInt(10), px.applyAsInt(6));
+                rsub.setMaxLines(2);
+                rsub.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-1, -2);
+                subLp.topMargin = px.applyAsInt(6);
+                block.addView(rsub, subLp);
+
+                infoCard.addView(block, new LinearLayout.LayoutParams(-1, -2));
+                continue;
+            }
+
             LinearLayout r = new LinearLayout(act);
             r.setOrientation(LinearLayout.HORIZONTAL);
             r.setGravity(Gravity.CENTER_VERTICAL);
@@ -916,25 +1087,13 @@ public class LibraryViewerActivity extends Activity {
             rlbl.setTextColor(0xFF64748B);
             r.addView(rlbl, new LinearLayout.LayoutParams(0, -2, 1));
 
-            LinearLayout valCol = new LinearLayout(act);
-            valCol.setOrientation(LinearLayout.VERTICAL);
-            valCol.setGravity(Gravity.END);
             TextView rval = new TextView(act);
             rval.setText(rows[i][2]);
             rval.setTextSize(14);
             rval.setTypeface(Typeface.DEFAULT_BOLD);
             rval.setTextColor(0xFF0F172A);
             rval.setGravity(Gravity.END);
-            valCol.addView(rval);
-            if (rows[i][3] != null) {
-                TextView rsub = new TextView(act);
-                rsub.setText(rows[i][3]);
-                rsub.setTextSize(11.5f);
-                rsub.setTextColor(0xFF64748B);
-                rsub.setGravity(Gravity.END);
-                valCol.addView(rsub);
-            }
-            r.addView(valCol);
+            r.addView(rval);
             infoCard.addView(r, new LinearLayout.LayoutParams(-1, -2));
         }
         LinearLayout.LayoutParams icardLp = new LinearLayout.LayoutParams(-1, -2);
@@ -954,9 +1113,47 @@ public class LibraryViewerActivity extends Activity {
             closeBtn.setBackground(box.apply(0xFFF1F5F9, 12));
             closeBtn.setElevation(0);
             closeBtn.setStateListAnimator(null);
-            closeBtn.setPadding(px.applyAsInt(22), 0, px.applyAsInt(22), 0);
+            closeBtn.setPadding(px.applyAsInt(20), 0, px.applyAsInt(20), 0);
             closeBtn.setOnClickListener(v -> dlg.dismiss());
-            btnRow.addView(closeBtn, new LinearLayout.LayoutParams(-2, px.applyAsInt(44)));
+            if (localMatch != null) {
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, px.applyAsInt(46), 1);
+                cLp.rightMargin = px.applyAsInt(10);
+                btnRow.addView(closeBtn, cLp);
+
+                Button openBtn = new Button(act);
+                openBtn.setText(localMatch.mimeType().startsWith("video/") ? "Mở video trên máy" : "Mở ảnh trên máy");
+                openBtn.setAllCaps(false);
+                openBtn.setTextSize(14.5f);
+                openBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                openBtn.setTextColor(Color.WHITE);
+                openBtn.setBackground(box.apply(0xFF1D6FE2, 12));
+                openBtn.setElevation(0);
+                openBtn.setStateListAnimator(null);
+                openBtn.setOnClickListener(v -> {
+                    dlg.dismiss();
+                    try {
+                        Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                        viewIntent.setDataAndType(localMatch.uri(), localMatch.mimeType());
+                        viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        Intent chooser = Intent.createChooser(viewIntent, "Mở bằng ứng dụng");
+                        if (localMatch.mimeType().startsWith("video/")) {
+                            Intent miGallery = new Intent("com.android.camera.action.REVIEW");
+                            miGallery.setDataAndType(localMatch.uri(), localMatch.mimeType());
+                            miGallery.setPackage("com.miui.gallery");
+                            miGallery.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            if (miGallery.resolveActivity(act.getPackageManager()) != null) {
+                                chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{miGallery});
+                            }
+                        }
+                        act.startActivity(chooser);
+                    } catch (Exception ex) {
+                        Toast.makeText(act, "Không tìm thấy ứng dụng phù hợp để mở tệp này", Toast.LENGTH_SHORT).show();
+                    }
+                });
+                btnRow.addView(openBtn, new LinearLayout.LayoutParams(0, px.applyAsInt(46), 1.4f));
+            } else {
+                btnRow.addView(closeBtn, new LinearLayout.LayoutParams(-2, px.applyAsInt(44)));
+            }
         } else {
             Button cancelBtn = new Button(act);
             cancelBtn.setText("Hủy");
@@ -1003,13 +1200,24 @@ public class LibraryViewerActivity extends Activity {
     private void confirmDownloadCurrent() {
         Item item = items.get(index);
         boolean already = DownloadWorker.completedDownloadHashes.contains(item.sha256) || handoffLocalHashes.contains(item.sha256);
+        if (already) {
+            io.execute(() -> {
+                DownloadWorker.LocalMediaMatch match = DownloadWorker.findLocalMediaOnDevice(this, item.size, item.sha256);
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    showDownloadSummaryDialog(this, true, 0, 1, item.size, match, null);
+                });
+            });
+            return;
+        }
         showDownloadSummaryDialog(
             this,
-            already,
-            already ? 0 : 1,
-            already ? 1 : 0,
+            false,
+            1,
+            0,
             item.size,
-            already ? null : () -> io.execute(() -> {
+            null,
+            () -> io.execute(() -> {
                 try {
                     client.requestDownload(Collections.singletonList(item.id), Collections.emptySet());
                     DownloadWorker.activeDownloadHashes.add(item.sha256);
@@ -1048,14 +1256,16 @@ public class LibraryViewerActivity extends Activity {
     }
 
     private static final class LanMediaDataSource extends MediaDataSource {
-        static final int BLOCK_SIZE = 1024 * 1024;
-        private static final int MAX_BLOCKS = 8;
+        static final int BLOCK_SIZE = 512 * 1024; // 512 KB blocks -> ~35ms fetch, fast seek & zero stutter
+        private static final int MAX_BLOCKS = 32; // 16 MB LRU ring buffer
         private final LibraryClient client;
         private final long mediaId;
         private final long totalSize;
         private final boolean liveVideo;
-        private final java.util.concurrent.atomic.AtomicReference<javax.net.ssl.HttpsURLConnection> activeConn = new java.util.concurrent.atomic.AtomicReference<>();
-        private final LinkedHashMap<Long, byte[]> blocks = new LinkedHashMap<>(16, 0.75f, true) {
+        private final ExecutorService prefetchExec = Executors.newFixedThreadPool(2);
+        private final Set<javax.net.ssl.HttpsURLConnection> activeConns = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private final Map<Long, java.util.concurrent.Future<byte[]>> inFlight = new HashMap<>();
+        private final LinkedHashMap<Long, byte[]> blocks = new LinkedHashMap<>(48, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<Long, byte[]> eldest) {
                 return size() > MAX_BLOCKS;
@@ -1070,30 +1280,92 @@ public class LibraryViewerActivity extends Activity {
             this.liveVideo = liveVideo;
             if (initial != null && initial.length > 0) {
                 blocks.put(0L, initial);
+                schedulePrefetchLocked(1L);
+                schedulePrefetchLocked(2L);
             }
         }
 
+        private byte[] fetchBlockDirect(long blockStart, int fetchLen) throws Exception {
+            java.util.concurrent.atomic.AtomicReference<javax.net.ssl.HttpsURLConnection> ref = new java.util.concurrent.atomic.AtomicReference<>();
+            try {
+                LibraryClient.ChunkResult res = client.fetchVideoChunk(mediaId, blockStart, fetchLen, liveVideo, ref);
+                javax.net.ssl.HttpsURLConnection c = ref.get();
+                if (c != null) activeConns.remove(c);
+                return (closed || res == null) ? null : res.data();
+            } catch (Exception e) {
+                javax.net.ssl.HttpsURLConnection c = ref.get();
+                if (c != null) activeConns.remove(c);
+                throw e;
+            }
+        }
+
+        private void schedulePrefetchLocked(long blockIdx) {
+            if (closed || blockIdx < 0) return;
+            long blockStart = blockIdx * (long) BLOCK_SIZE;
+            if (blockStart >= totalSize) return;
+            if (blocks.containsKey(blockIdx) || inFlight.containsKey(blockIdx)) return;
+            int fetchLen = (int) Math.min(BLOCK_SIZE, totalSize - blockStart);
+            if (fetchLen <= 0) return;
+            java.util.concurrent.Future<byte[]> fut = prefetchExec.submit(() -> {
+                if (closed) return null;
+                byte[] data = fetchBlockDirect(blockStart, fetchLen);
+                synchronized (LanMediaDataSource.this) {
+                    inFlight.remove(blockIdx);
+                    if (!closed && data != null && data.length > 0) {
+                        blocks.put(blockIdx, data);
+                    }
+                }
+                return data;
+            });
+            inFlight.put(blockIdx, fut);
+        }
+
         @Override
-        public synchronized int readAt(long position, byte[] buffer, int offset, int size) throws IOException {
+        public int readAt(long position, byte[] buffer, int offset, int size) throws IOException {
             if (closed || position < 0 || position >= totalSize) return -1;
             int want = (int) Math.min(size, totalSize - position);
             if (want <= 0) return 0;
 
             long blockIdx = position / BLOCK_SIZE;
             long blockStart = blockIdx * (long) BLOCK_SIZE;
-            byte[] block = blocks.get(blockIdx);
+            byte[] block;
+            java.util.concurrent.Future<byte[]> pendingFuture = null;
+
+            synchronized (this) {
+                if (closed) return -1;
+                block = blocks.get(blockIdx);
+                if (block == null) {
+                    pendingFuture = inFlight.get(blockIdx);
+                }
+                // Keep 4 blocks (2 MB) warming ahead across 2 parallel prefetch threads
+                schedulePrefetchLocked(blockIdx + 1);
+                schedulePrefetchLocked(blockIdx + 2);
+                schedulePrefetchLocked(blockIdx + 3);
+                schedulePrefetchLocked(blockIdx + 4);
+            }
+
+            if (block == null && pendingFuture != null) {
+                try {
+                    block = pendingFuture.get();
+                } catch (Exception ignored) {
+                    if (closed) return -1;
+                }
+            }
+
             if (block == null) {
                 try {
                     int fetchLen = (int) Math.min(BLOCK_SIZE, totalSize - blockStart);
-                    LibraryClient.ChunkResult res = client.fetchVideoChunk(mediaId, blockStart, fetchLen, liveVideo, activeConn);
-                    if (closed || res.data() == null || res.data().length == 0) return -1;
-                    block = res.data();
-                    blocks.put(blockIdx, block);
+                    block = fetchBlockDirect(blockStart, fetchLen);
+                    if (closed || block == null || block.length == 0) return -1;
+                    synchronized (this) {
+                        if (!closed) blocks.put(blockIdx, block);
+                    }
                 } catch (Exception e) {
                     if (closed) return -1;
                     throw new IOException("Lỗi đọc luồng video LAN", e);
                 }
             }
+
             int rel = (int) (position - blockStart);
             if (rel >= block.length) return -1;
             int copy = Math.min(want, block.length - rel);
@@ -1109,11 +1381,14 @@ public class LibraryViewerActivity extends Activity {
         @Override
         public void close() {
             closed = true;
-            javax.net.ssl.HttpsURLConnection conn = activeConn.getAndSet(null);
-            if (conn != null) {
+            SyncService.viewerStreamingActive = false;
+            for (javax.net.ssl.HttpsURLConnection conn : activeConns) {
                 try { conn.disconnect(); } catch (Exception ignored) {}
             }
+            activeConns.clear();
+            prefetchExec.shutdownNow();
             synchronized (this) {
+                inFlight.clear();
                 blocks.clear();
             }
         }
@@ -1129,7 +1404,7 @@ public class LibraryViewerActivity extends Activity {
         private int activePointerId = MotionEvent.INVALID_POINTER_ID;
         private boolean dragging;
 
-        ZoomImageView(Context ctx, Runnable onSwipePrev, Runnable onSwipeNext) {
+        ZoomImageView(Context ctx, Runnable onSwipePrev, Runnable onSwipeNext, Runnable onSingleTap) {
             super(ctx);
             setScaleType(ScaleType.MATRIX);
             scaleDetector = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -1152,6 +1427,11 @@ public class LibraryViewerActivity extends Activity {
                 }
             });
             gestureDetector = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
+                @Override
+                public boolean onSingleTapConfirmed(MotionEvent e) {
+                    if (onSingleTap != null) onSingleTap.run();
+                    return true;
+                }
                 @Override
                 public boolean onDoubleTap(MotionEvent e) {
                     if (scale > 1.2f) {

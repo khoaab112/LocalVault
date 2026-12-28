@@ -35,7 +35,8 @@ public record BrowseMediaQuery(
     long? CursorId = null,
     int Limit = 60,
     long? PersonId = null,
-    string? PlaceName = null);
+    string? PlaceName = null,
+    string? Direction = null);
 
 public record BrowseExploreGroup(
     string Key,
@@ -79,7 +80,22 @@ public record BrowseMediaPage(
     bool HasMore,
     string? NextCursorDate,
     long? NextCursorId,
-    BrowseMediaItem[] Items);
+    BrowseMediaItem[] Items,
+    string? FirstCursorDate = null,
+    long? FirstCursorId = null);
+
+public record BrowseTimelineBucket(
+    int Year,
+    int Month,
+    int Day,
+    int Count,
+    int Offset,
+    string? JumpCursorDate);
+
+public record BrowseTimelineResult(
+    int PermissionVersion,
+    int TotalCount,
+    BrowseTimelineBucket[] Buckets);
 
 public record AuthorizedBrowseMedia(
     MediaItem Item,
@@ -118,7 +134,7 @@ public sealed partial class PhoneStore
             "SELECT mode, album_ids, version, updated_utc FROM phone_browse_permissions WHERE device=$0",
             deviceId).FirstOrDefault();
         if (row == null)
-            return new BrowsePermission(deviceId, "all", [], 1, "");
+            return new BrowsePermission(deviceId, "none", [], 1, "");
 
         long[] albumIds = [];
         try
@@ -306,8 +322,8 @@ public sealed partial class PhoneStore
 
         var item = vault.Repository.GetMediaById(mediaId);
         if (item == null) return false;
-        if (perm.Mode == "all") return true;
         if (item.IsLocked || item.TrashedAtUtc != null) return false;
+        if (perm.Mode == "all") return true;
         if (perm.Mode != "albums" || perm.AlbumIds.Length == 0) return false;
 
         string idList = string.Join(",", perm.AlbumIds);
@@ -398,20 +414,70 @@ public sealed partial class PhoneStore
         return (perm.Version, items.ToArray());
     }
 
-    public BrowseMediaPage BrowseMedia(Phone phone, BrowseMediaQuery query)
+    public BrowseTimelineResult BrowseTimeline(Phone phone, BrowseMediaQuery query)
     {
         if (phone.Revoked) throw new UnauthorizedAccessException("Thiết bị đã bị thu hồi quyền.");
         var perm = GetBrowsePermission(phone.Id);
         if (!perm.Enabled) throw new UnauthorizedAccessException("Thiết bị chưa được cấp quyền xem thư viện.");
 
-        int limit = Math.Clamp(query.Limit <= 0 ? 60 : query.Limit, 1, 120);
+        var (fullWhere, parameters, sortExpr) = BuildBrowseMediaWhere(perm, query);
+        using var db = vault.ConnectionFactory.OpenConnection();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT substr({sortExpr}, 1, 10) AS ymd, COUNT(*) AS cnt
+            FROM media_items m
+            WHERE {fullWhere}
+            GROUP BY ymd
+            ORDER BY ymd DESC;
+            """;
+        foreach (var (k, v) in parameters) cmd.Parameters.AddWithValue(k, v);
+
+        var buckets = new List<BrowseTimelineBucket>();
+        int offset = 0;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            string ymd = r.IsDBNull(0) ? "" : r.GetString(0);
+            int cnt = r.GetInt32(1);
+            if (cnt <= 0) continue;
+
+            int year = 0, month = 0, day = 0;
+            if (ymd.Length >= 10
+                && int.TryParse(ymd.AsSpan(0, 4), out int y)
+                && int.TryParse(ymd.AsSpan(5, 2), out int mo) && mo is >= 1 and <= 12
+                && int.TryParse(ymd.AsSpan(8, 2), out int d) && d is >= 1 and <= 31)
+            {
+                year = y;
+                month = mo;
+                day = d;
+            }
+
+            string? jumpCursor = null;
+            if (offset > 0 && year >= 1970 && month is >= 1 and <= 12 && day is >= 1 and <= 31)
+            {
+                try
+                {
+                    var nextDay = new DateTime(year, month, day, 0, 0, 0, DateTimeKind.Utc).AddDays(1);
+                    jumpCursor = nextDay.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+                }
+                catch { }
+            }
+
+            buckets.Add(new BrowseTimelineBucket(year, month, day, cnt, offset, jumpCursor));
+            offset += cnt;
+        }
+
+        return new BrowseTimelineResult(perm.Version, offset, buckets.ToArray());
+    }
+
+    private (string FullWhere, Dictionary<string, object> Parameters, string SortExpr) BuildBrowseMediaWhere(BrowsePermission perm, BrowseMediaQuery query)
+    {
         string filter = (query.Filter ?? "all").Trim().ToLowerInvariant();
         if (filter == "album" && query.AlbumId.HasValue)
         {
             long reqAlbumId = query.AlbumId.Value;
             if (perm.Mode == "albums" && !perm.AlbumIds.Contains(reqAlbumId))
                 throw new UnauthorizedAccessException("Album không nằm trong phạm vi được cấp quyền.");
-            // Also verify album itself is not locked
             var lockedCheck = Query("SELECT 1 FROM albums WHERE id=$0 AND COALESCE(is_locked, 0) = 0", reqAlbumId);
             if (lockedCheck.Count == 0)
                 throw new UnauthorizedAccessException("Album không tồn tại hoặc đang bị khóa.");
@@ -419,8 +485,6 @@ public sealed partial class PhoneStore
 
         string scopeWhere = BuildBrowseScopeWhere(perm, "m");
         var whereParts = new List<string> { scopeWhere };
-
-        using var db = vault.ConnectionFactory.OpenConnection();
         var parameters = new Dictionary<string, object>();
 
         if (filter == "photos")
@@ -516,7 +580,22 @@ public sealed partial class PhoneStore
             parameters["$search"] = "%" + query.Search.Trim() + "%";
         }
 
-        string fullWhere = string.Join(" AND ", whereParts);
+        string sortExpr = filter == "recent"
+            ? "m.imported_at_utc"
+            : "COALESCE(m.date_taken_utc, m.imported_at_utc)";
+
+        return (string.Join(" AND ", whereParts), parameters, sortExpr);
+    }
+
+    public BrowseMediaPage BrowseMedia(Phone phone, BrowseMediaQuery query)
+    {
+        if (phone.Revoked) throw new UnauthorizedAccessException("Thiết bị đã bị thu hồi quyền.");
+        var perm = GetBrowsePermission(phone.Id);
+        if (!perm.Enabled) throw new UnauthorizedAccessException("Thiết bị chưa được cấp quyền xem thư viện.");
+
+        int limit = Math.Clamp(query.Limit <= 0 ? 60 : query.Limit, 1, 120);
+        var (fullWhere, parameters, sortExpr) = BuildBrowseMediaWhere(perm, query);
+        using var db = vault.ConnectionFactory.OpenConnection();
 
         // 1. Filtered total count BEFORE pagination
         int totalCount;
@@ -527,26 +606,23 @@ public sealed partial class PhoneStore
             totalCount = Convert.ToInt32(countCmd.ExecuteScalar());
         }
 
-        string sortExpr = filter == "recent"
-            ? "m.imported_at_utc"
-            : "COALESCE(m.date_taken_utc, m.imported_at_utc)";
-
-        // 2. Keyset pagination (newest first by capture date or imported date, then id)
-        var pageWhereParts = new List<string>(whereParts);
+        // 2. Keyset pagination (supports both "next" older items and "prev" newer items for bi-directional scrolling)
+        bool isPrev = string.Equals(query.Direction, "prev", StringComparison.OrdinalIgnoreCase);
+        string pageWhere = fullWhere;
         if (!string.IsNullOrWhiteSpace(query.CursorDate) && query.CursorId.HasValue)
         {
-            pageWhereParts.Add($"""
-                (
-                    {sortExpr} < $cursorDate
-                    OR ({sortExpr} = $cursorDate AND m.id < $cursorId)
+            string op = isPrev ? ">" : "<";
+            pageWhere = $"""
+                ({fullWhere}) AND (
+                    {sortExpr} {op} $cursorDate
+                    OR ({sortExpr} = $cursorDate AND m.id {op} $cursorId)
                 )
-                """);
+                """;
         }
-
-        string pageWhere = string.Join(" AND ", pageWhereParts);
+        string orderBy = isPrev ? "ORDER BY sort_date ASC, m.id ASC" : "ORDER BY sort_date DESC, m.id DESC";
         var items = new List<BrowseMediaItem>();
-        string? lastSortDate = null;
-        long? lastId = null;
+        var sortDates = new List<string>();
+        bool hasMore = false;
 
         using (var pageCmd = db.CreateCommand())
         {
@@ -565,7 +641,7 @@ public sealed partial class PhoneStore
                        ) AS linked
                 FROM media_items m
                 WHERE {pageWhere}
-                ORDER BY sort_date DESC, m.id DESC
+                {orderBy}
                 LIMIT $limitPlusOne;
                 """;
             foreach (var (k, v) in parameters) pageCmd.Parameters.AddWithValue(k, v);
@@ -600,18 +676,27 @@ public sealed partial class PhoneStore
                 if (items.Count < limit)
                 {
                     items.Add(new BrowseMediaItem(id, name, sha, size, kind, width, height, dur, takenMs, fav, hasThumb, linked));
-                    lastSortDate = sortDate;
-                    lastId = id;
+                    sortDates.Add(sortDate);
                 }
                 else
                 {
-                    // We have at least one more item
-                    return new BrowseMediaPage(perm.Version, totalCount, true, lastSortDate, lastId, items.ToArray());
+                    hasMore = true;
+                    break;
                 }
             }
         }
 
-        return new BrowseMediaPage(perm.Version, totalCount, false, null, null, items.ToArray());
+        if (isPrev && items.Count > 1)
+        {
+            items.Reverse();
+            sortDates.Reverse();
+        }
+
+        string? firstDate = sortDates.Count > 0 ? sortDates[0] : null;
+        long? firstId = items.Count > 0 ? items[0].Id : null;
+        string? lastDate = hasMore && sortDates.Count > 0 ? sortDates[^1] : null;
+        long? lastId = hasMore && items.Count > 0 ? items[^1].Id : null;
+        return new BrowseMediaPage(perm.Version, totalCount, hasMore, lastDate, lastId, items.ToArray(), firstDate, firstId);
     }
 
     public BrowseExploreSummary BrowseExplore(Phone phone)

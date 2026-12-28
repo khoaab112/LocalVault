@@ -78,4 +78,20 @@ public sealed class LruThumbnailCache
             _order.Clear();
         }
     }
+
+    public int TrimTo(int maxItems)
+    {
+        int target = Math.Max(0, maxItems);
+        int removed = 0;
+        lock (_sync)
+        {
+            while (_map.Count > target && _order.Last is { } oldest)
+            {
+                _order.RemoveLast();
+                _map.Remove(oldest.Value.Key);
+                removed++;
+            }
+        }
+        return removed;
+    }
 }
