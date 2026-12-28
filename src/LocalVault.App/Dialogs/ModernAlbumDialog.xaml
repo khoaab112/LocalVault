@@ -75,7 +75,7 @@
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
@@ -98,116 +98,182 @@
             </Border>
 
             <!-- Body -->
-            <StackPanel Grid.Row="1" Margin="22,16,22,18">
-                <!-- Visible Existing Albums List (shown directly in "Add to Album" mode when albums exist!) -->
-                <StackPanel x:Name="ExistingAlbumsSection" Visibility="Collapsed" Margin="0,0,0,14">
-                    <TextBlock Text="Chọn album có sẵn (nhấn đúp để thêm nhanh):"
-                               FontSize="13" FontWeight="Medium" Foreground="#475569" Margin="0,0,0,8" />
+            <Grid Grid.Row="1" Margin="22,16,22,18">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
 
-                    <Border CornerRadius="10" BorderBrush="#E2E8F0" BorderThickness="1" Background="#F8FAFC" Padding="4">
-                        <ScrollViewer MaxHeight="210" VerticalScrollBarVisibility="Auto">
-                            <StackPanel x:Name="ExistingAlbumsCardsPanel" />
+                <!-- Visible Existing Albums Multi-Column Grid (shown directly in "Add to Album" mode when albums exist!) -->
+                <Grid x:Name="ExistingAlbumsSection" Grid.Row="0" Visibility="Collapsed" Margin="0,0,0,14">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Chọn album có sẵn (nhấn đúp để thêm nhanh):"
+                               FontSize="13.5" FontWeight="Medium" Foreground="#475569" Margin="0,0,0,10" />
+
+                    <Border Grid.Row="1" CornerRadius="12" BorderBrush="#E2E8F0" BorderThickness="1" Background="#F8FAFC" Padding="8">
+                        <ScrollViewer x:Name="ExistingAlbumsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <WrapPanel x:Name="ExistingAlbumsCardsPanel" Orientation="Horizontal" />
                         </ScrollViewer>
                     </Border>
-                </StackPanel>
+                </Grid>
 
-                <TextBlock x:Name="DialogPromptText" Text="Hoặc nhập tên album mới:"
-                           FontSize="13.5" Foreground="#1E293B" Margin="0,0,0,9" />
+                <StackPanel Grid.Row="1">
+                    <TextBlock x:Name="DialogPromptText" Text="Hoặc nhập tên album mới:"
+                               FontSize="13.5" FontWeight="Medium" Foreground="#1E293B" Margin="0,0,0,9" />
 
-                <!-- Clean Rounded Input Box (Zero double-underline!) -->
-                <Border x:Name="InputContainerBorder" CornerRadius="8" Background="#FFFFFFFF"
-                        BorderBrush="#CBD5E1" BorderThickness="1.3" Height="42" Padding="11,0,10,0">
+                    <!-- Clean Rounded Input Box + Dedicated Inline "Tạo mới & thêm" Button -->
                     <Grid>
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <ui:SymbolIcon Grid.Column="0" Symbol="Folder20" FontSize="18" Foreground="#475569"
-                                       VerticalAlignment="Center" Margin="0,0,9,0" />
+                        <Border x:Name="InputContainerBorder" Grid.Column="0" CornerRadius="8" Background="#FFFFFFFF"
+                                BorderBrush="#CBD5E1" BorderThickness="1.3" Height="42" Padding="11,0,10,0">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
 
-                        <Grid Grid.Column="1" VerticalAlignment="Center">
-                            <TextBlock x:Name="InputPlaceholder" Text="Nhập tên album..."
-                                       FontSize="14" Foreground="#94A3B8" VerticalAlignment="Center"
-                                       IsHitTestVisible="False" />
-                            <TextBox x:Name="AlbumNameTextBox" FontSize="14" Foreground="#0F172A"
-                                     CaretBrush="#0067C0" Background="Transparent" BorderThickness="0" Padding="0"
-                                     VerticalContentAlignment="Center"
-                                     GotFocus="AlbumNameTextBox_GotFocus"
-                                     LostFocus="AlbumNameTextBox_LostFocus"
-                                     TextChanged="AlbumNameTextBox_TextChanged">
-                                <TextBox.Template>
-                                    <ControlTemplate TargetType="TextBox">
-                                        <ScrollViewer x:Name="PART_ContentHost" Background="Transparent" VerticalAlignment="Center" />
-                                    </ControlTemplate>
-                                </TextBox.Template>
-                            </TextBox>
-                        </Grid>
+                                <ui:SymbolIcon Grid.Column="0" Symbol="FolderAdd20" FontSize="18" Foreground="#475569"
+                                               VerticalAlignment="Center" Margin="0,0,9,0" />
+
+                                <Grid Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock x:Name="InputPlaceholder" Text="Nhập tên album..."
+                                               FontSize="14" Foreground="#94A3B8" VerticalAlignment="Center"
+                                               IsHitTestVisible="False" />
+                                    <TextBox x:Name="AlbumNameTextBox" FontSize="14" Foreground="#0F172A"
+                                             CaretBrush="#0067C0" Background="Transparent" BorderThickness="0" Padding="0"
+                                             VerticalContentAlignment="Center"
+                                             GotFocus="AlbumNameTextBox_GotFocus"
+                                             LostFocus="AlbumNameTextBox_LostFocus"
+                                             TextChanged="AlbumNameTextBox_TextChanged">
+                                        <TextBox.Template>
+                                            <ControlTemplate TargetType="TextBox">
+                                                <ScrollViewer x:Name="PART_ContentHost" Background="Transparent" VerticalAlignment="Center" />
+                                            </ControlTemplate>
+                                        </TextBox.Template>
+                                    </TextBox>
+                                </Grid>
+                            </Grid>
+                        </Border>
+
+                        <Button x:Name="BtnCreateNewAndAdd" Grid.Column="1" Visibility="Collapsed"
+                                Height="42" Margin="10,0,0,0" Padding="16,0"
+                                FontSize="13.5" FontWeight="SemiBold" Foreground="White"
+                                Background="#16A34A" BorderThickness="0"
+                                Cursor="Hand" Click="OnCreateNewAndAddClick">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="CreateBg" Background="{TemplateBinding Background}" CornerRadius="8"
+                                            Padding="{TemplateBinding Padding}">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ui:SymbolIcon Symbol="AddCircle20" FontSize="16" Foreground="{TemplateBinding Foreground}"
+                                                           VerticalAlignment="Center" Margin="0,0,7,0" />
+                                            <TextBlock Text="Tạo mới &amp; thêm" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsEnabled" Value="False">
+                                            <Setter TargetName="CreateBg" Property="Background" Value="#E2E8F0" />
+                                            <Setter Property="Foreground" Value="#94A3B8" />
+                                            <Setter Property="Cursor" Value="Arrow" />
+                                        </Trigger>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="CreateBg" Property="Background" Value="#15803D" />
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="CreateBg" Property="Background" Value="#166534" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
                     </Grid>
-                </Border>
 
-                <!-- Inline Validation Error -->
-                <StackPanel x:Name="ValidationErrorRow" Orientation="Horizontal" Visibility="Collapsed" Margin="2,8,0,0">
-                    <ui:SymbolIcon Symbol="ErrorCircle16" FontSize="14" Foreground="#DC2626" Margin="0,0,6,0" VerticalAlignment="Center" />
-                    <TextBlock x:Name="ValidationErrorText" Text="Tên album này đã tồn tại."
-                               FontSize="12.5" Foreground="#DC2626" VerticalAlignment="Center" TextWrapping="Wrap" />
-                </StackPanel>
+                    <!-- Inline Validation Error -->
+                    <StackPanel x:Name="ValidationErrorRow" Orientation="Horizontal" Visibility="Collapsed" Margin="2,8,0,0">
+                        <ui:SymbolIcon Symbol="ErrorCircle16" FontSize="14" Foreground="#DC2626" Margin="0,0,6,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="ValidationErrorText" Text="Tên album này đã tồn tại."
+                                   FontSize="12.5" Foreground="#DC2626" VerticalAlignment="Center" TextWrapping="Wrap" />
+                    </StackPanel>
 
-                <!-- Quick Suggestion Chips (shown when creating new album or when 0 albums exist) -->
-                <StackPanel x:Name="SuggestionChipsRow" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,12,0,0">
-                    <TextBlock Text="Gợi ý:" FontSize="12.5" Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,9,0" />
-                    <Button Content="Du lịch" Style="{StaticResource SuggestionChipStyle}" Click="OnSuggestionChipClick" />
-                    <Button Content="Gia đình" Style="{StaticResource SuggestionChipStyle}" Click="OnSuggestionChipClick" />
-                    <Button Content="Kỷ niệm" Style="{StaticResource SuggestionChipStyle}" Click="OnSuggestionChipClick" />
-                    <Button Content="Yêu thích" Style="{StaticResource SuggestionChipStyle}" Click="OnSuggestionChipClick" />
+                    <!-- Quick Suggestion Chips (shown when creating new album or when 0 albums exist) -->
+                    <StackPanel x:Name="SuggestionChipsRow" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,12,0,0">
+                        <TextBlock Text="Gợi ý:" FontSize="12.5" Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,9,0" />
+                        <Button Content="Du lịch" Style="{StaticResource SuggestionChipStyle}" Click="OnSuggestionChipClick" />
+                        <Button Content="Gia đình" Style="{StaticResource SuggestionChipStyle}" Click="OnSuggestionChipClick" />
+                        <Button Content="Kỷ niệm" Style="{StaticResource SuggestionChipStyle}" Click="OnSuggestionChipClick" />
+                        <Button Content="Yêu thích" Style="{StaticResource SuggestionChipStyle}" Click="OnSuggestionChipClick" />
+                    </StackPanel>
                 </StackPanel>
-            </StackPanel>
+            </Grid>
 
             <!-- Footer Action Row -->
             <Border Grid.Row="2" Background="#F8FAFC" CornerRadius="0,0,16,16"
                     BorderBrush="#F1F5F9" BorderThickness="0,1,0,0" Padding="22,14">
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                    <Button Content="Hủy" Width="88" Height="38" Margin="0,0,10,0"
-                            FontSize="14" FontWeight="Medium" Foreground="#334155"
-                            Background="#FFFFFFFF" BorderBrush="#CBD5E1" BorderThickness="1"
-                            Cursor="Hand" Click="OnCancelClick">
-                        <Button.Template>
-                            <ControlTemplate TargetType="Button">
-                                <Border x:Name="CancelBg" Background="{TemplateBinding Background}"
-                                        BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8">
-                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                </Border>
-                                <ControlTemplate.Triggers>
-                                    <Trigger Property="IsMouseOver" Value="True">
-                                        <Setter TargetName="CancelBg" Property="Background" Value="#F1F5F9" />
-                                    </Trigger>
-                                </ControlTemplate.Triggers>
-                            </ControlTemplate>
-                        </Button.Template>
-                    </Button>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
 
-                    <Button x:Name="BtnConfirmAction" Content="Thêm" MinWidth="96" Height="38" Padding="18,0"
-                            FontSize="14" FontWeight="SemiBold" Foreground="White"
-                            Background="#0067C0" BorderThickness="0"
-                            Cursor="Hand" IsDefault="True" Click="OnConfirmClick">
-                        <Button.Template>
-                            <ControlTemplate TargetType="Button">
-                                <Border x:Name="OkBg" Background="{TemplateBinding Background}" CornerRadius="8"
-                                        Padding="{TemplateBinding Padding}">
-                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                </Border>
-                                <ControlTemplate.Triggers>
-                                    <Trigger Property="IsMouseOver" Value="True">
-                                        <Setter TargetName="OkBg" Property="Background" Value="#005A9E" />
-                                    </Trigger>
-                                    <Trigger Property="IsPressed" Value="True">
-                                        <Setter TargetName="OkBg" Property="Background" Value="#004578" />
-                                    </Trigger>
-                                </ControlTemplate.Triggers>
-                            </ControlTemplate>
-                        </Button.Template>
-                    </Button>
-                </StackPanel>
+                    <TextBlock x:Name="FooterSelectionHint" Grid.Column="0" Visibility="Collapsed"
+                               FontSize="13" Foreground="#64748B" VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis" Margin="0,0,14,0" />
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button Content="Hủy" Width="88" Height="38" Margin="0,0,10,0"
+                                FontSize="14" FontWeight="Medium" Foreground="#334155"
+                                Background="#FFFFFFFF" BorderBrush="#CBD5E1" BorderThickness="1"
+                                Cursor="Hand" Click="OnCancelClick">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="CancelBg" Background="{TemplateBinding Background}"
+                                            BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="CancelBg" Property="Background" Value="#F1F5F9" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+
+                        <Button x:Name="BtnConfirmAction" Content="Thêm" MinWidth="96" Height="38" Padding="18,0"
+                                FontSize="14" FontWeight="SemiBold" Foreground="White"
+                                Background="#0067C0" BorderThickness="0"
+                                Cursor="Hand" IsDefault="True" Click="OnConfirmClick">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="OkBg" Background="{TemplateBinding Background}" CornerRadius="8"
+                                            Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsEnabled" Value="False">
+                                            <Setter TargetName="OkBg" Property="Background" Value="#E2E8F0" />
+                                            <Setter Property="Foreground" Value="#94A3B8" />
+                                            <Setter Property="Cursor" Value="Arrow" />
+                                        </Trigger>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="OkBg" Property="Background" Value="#005A9E" />
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="OkBg" Property="Background" Value="#004578" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                    </StackPanel>
+                </Grid>
             </Border>
         </Grid>
     </Border>

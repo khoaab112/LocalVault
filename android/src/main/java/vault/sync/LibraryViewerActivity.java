@@ -649,7 +649,51 @@ public class LibraryViewerActivity extends Activity {
         showLoading(isLiveVideo ? "Đang tải ảnh động…" : "Đang tải video…");
         io.execute(() -> {
             try {
-                // Probe first 1MB block to confirm authorization, exact size, and warm block 0
+                // Fast-path: nếu video gốc đã có sẵn trên điện thoại -> phát trực tiếp từ bộ nhớ máy (0 lag, không tốn Wi-Fi!)
+                DownloadWorker.LocalMediaMatch localMatch = (!isLiveVideo && item.size > 0 && item.sha256 != null && !item.sha256.isEmpty())
+                    ? DownloadWorker.findLocalMediaOnDevice(this, item.size, item.sha256)
+                    : null;
+                if (activeMediaId != reqId || isFinishing()) return;
+
+                if (localMatch != null && localMatch.uri() != null) {
+                    ui.post(() -> {
+                        if (activeMediaId != reqId || isFinishing() || !surfaceReady) return;
+                        try {
+                            MediaPlayer mp = new MediaPlayer();
+                            mediaPlayer = mp;
+                            mp.setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                .build());
+                            mp.setDataSource(this, localMatch.uri());
+                            configureAndPrepareVideoPlayer(mp, isLiveVideo, false);
+                        } catch (Exception e) {
+                            // Nếu không mở được URI cục bộ -> fallback phát qua LAN
+                            startLanVideoPlayback(item, reqId, isLiveVideo);
+                        }
+                    });
+                    return;
+                }
+
+                startLanVideoPlayback(item, reqId, isLiveVideo);
+            } catch (SecurityException sec) {
+                ui.post(this::handleAccessRevoked);
+            } catch (Exception ex) {
+                ui.post(() -> {
+                    if (activeMediaId != reqId || isFinishing()) return;
+                    hideLoading();
+                    if (isLiveVideo) stopLivePhotoUi();
+                    Toast.makeText(this, isLiveVideo ? "Ảnh động này không có luồng video" : "Không phát được video qua LAN: " + ex.getMessage(), Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
+    }
+
+    private void startLanVideoPlayback(Item item, long reqId, boolean isLiveVideo) {
+        io.execute(() -> {
+            try {
+                SyncService.viewerStreamingActive = true;
+                // Probe first 2MB block to confirm authorization, exact size, and warm block 0 + prefetch block 1
                 LibraryClient.ChunkResult probe = client.fetchVideoChunk(reqId, 0, LanMediaDataSource.BLOCK_SIZE, isLiveVideo);
                 if (activeMediaId != reqId || isFinishing()) return;
                 long totalSize = probe.totalSize() > 0 ? probe.totalSize() : item.size;
@@ -668,64 +712,7 @@ public class LibraryViewerActivity extends Activity {
                             .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
                             .build());
                         mp.setDataSource(ds);
-                        mp.setDisplay(surfaceHolder);
-                        mp.setOnVideoSizeChangedListener((player, w, h) -> fitVideoSurface(w, h));
-                        mp.setOnInfoListener((player, what, extra) -> {
-                            if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
-                                showLoading(isLiveVideo ? "Đang đệm ảnh động…" : "Đang đệm video…");
-                            } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END
-                                    || what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                                hideLoading();
-                            }
-                            return false;
-                        });
-                        mp.setOnSeekCompleteListener(player -> {
-                            hideLoading();
-                            try {
-                                int pos = player.getCurrentPosition();
-                                if (!userSeeking) {
-                                    seekBar.setProgress(pos);
-                                    videoCurTimeView.setText(formatMs(pos));
-                                }
-                            } catch (IllegalStateException ignored) {}
-                        });
-                        mp.setOnPreparedListener(player -> {
-                            hideLoading();
-                            fitVideoSurface(player.getVideoWidth(), player.getVideoHeight());
-                            if (!isLiveVideo) {
-                                int dur = Math.max(1, player.getDuration());
-                                seekBar.setMax(dur);
-                                int resumePos = Math.min(savedVideoPositionMs, Math.max(0, dur - 500));
-                                savedVideoPositionMs = 0;
-                                if (resumePos > 0) {
-                                    if (Build.VERSION.SDK_INT >= 26) player.seekTo(resumePos, MediaPlayer.SEEK_CLOSEST);
-                                    else player.seekTo(resumePos);
-                                    seekBar.setProgress(resumePos);
-                                    videoCurTimeView.setText(formatMs(resumePos));
-                                } else {
-                                    videoCurTimeView.setText("0:00");
-                                }
-                                videoDurTimeView.setText(formatMs(dur));
-                                playPauseBtn.setText("❚❚");
-                            }
-                            player.start();
-                        });
-                        mp.setOnCompletionListener(player -> {
-                            if (isLiveVideo) {
-                                releasePlayer();
-                                stopLivePhotoUi();
-                            } else {
-                                videoCompleted = true;
-                                playPauseBtn.setText("▶");
-                            }
-                        });
-                        mp.setOnErrorListener((player, what, extra) -> {
-                            hideLoading();
-                            if (isLiveVideo) stopLivePhotoUi();
-                            Toast.makeText(this, isLiveVideo ? "Không thể phát ảnh động" : "Không thể phát video qua LAN (" + what + "/" + extra + ")", Toast.LENGTH_SHORT).show();
-                            return true;
-                        });
-                        mp.prepareAsync();
+                        configureAndPrepareVideoPlayer(mp, isLiveVideo, true);
                     } catch (Exception e) {
                         hideLoading();
                         if (isLiveVideo) stopLivePhotoUi();
@@ -743,6 +730,69 @@ public class LibraryViewerActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void configureAndPrepareVideoPlayer(MediaPlayer mp, boolean isLiveVideo, boolean isLanStream) {
+        mp.setDisplay(surfaceHolder);
+        mp.setOnVideoSizeChangedListener((player, w, h) -> fitVideoSurface(w, h));
+        mp.setOnInfoListener((player, what, extra) -> {
+            if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                showLoading(isLiveVideo ? "Đang đệm ảnh động…" : "Đang đệm video…");
+            } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END
+                    || what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                hideLoading();
+            }
+            return false;
+        });
+        mp.setOnSeekCompleteListener(player -> {
+            hideLoading();
+            try {
+                int pos = player.getCurrentPosition();
+                if (!userSeeking) {
+                    seekBar.setProgress(pos);
+                    videoCurTimeView.setText(formatMs(pos));
+                }
+            } catch (IllegalStateException ignored) {}
+        });
+        mp.setOnPreparedListener(player -> {
+            hideLoading();
+            fitVideoSurface(player.getVideoWidth(), player.getVideoHeight());
+            if (!isLiveVideo) {
+                int dur = Math.max(1, player.getDuration());
+                seekBar.setMax(dur);
+                int resumePos = Math.min(savedVideoPositionMs, Math.max(0, dur - 500));
+                savedVideoPositionMs = 0;
+                if (resumePos > 0) {
+                    if (Build.VERSION.SDK_INT >= 26) player.seekTo(resumePos, MediaPlayer.SEEK_CLOSEST);
+                    else player.seekTo(resumePos);
+                    seekBar.setProgress(resumePos);
+                    videoCurTimeView.setText(formatMs(resumePos));
+                } else {
+                    videoCurTimeView.setText("0:00");
+                }
+                videoDurTimeView.setText(formatMs(dur));
+                playPauseBtn.setText("❚❚");
+            }
+            player.start();
+        });
+        mp.setOnCompletionListener(player -> {
+            if (isLanStream) SyncService.viewerStreamingActive = false;
+            if (isLiveVideo) {
+                releasePlayer();
+                stopLivePhotoUi();
+            } else {
+                videoCompleted = true;
+                playPauseBtn.setText("▶");
+            }
+        });
+        mp.setOnErrorListener((player, what, extra) -> {
+            if (isLanStream) SyncService.viewerStreamingActive = false;
+            hideLoading();
+            if (isLiveVideo) stopLivePhotoUi();
+            Toast.makeText(this, isLiveVideo ? "Không thể phát ảnh động" : "Không thể phát video qua LAN (" + what + "/" + extra + ")", Toast.LENGTH_SHORT).show();
+            return true;
+        });
+        mp.prepareAsync();
     }
 
     private void fitVideoSurface(int videoW, int videoH) {
@@ -1206,14 +1256,16 @@ public class LibraryViewerActivity extends Activity {
     }
 
     private static final class LanMediaDataSource extends MediaDataSource {
-        static final int BLOCK_SIZE = 1024 * 1024;
-        private static final int MAX_BLOCKS = 8;
+        static final int BLOCK_SIZE = 512 * 1024; // 512 KB blocks -> ~35ms fetch, fast seek & zero stutter
+        private static final int MAX_BLOCKS = 32; // 16 MB LRU ring buffer
         private final LibraryClient client;
         private final long mediaId;
         private final long totalSize;
         private final boolean liveVideo;
-        private final java.util.concurrent.atomic.AtomicReference<javax.net.ssl.HttpsURLConnection> activeConn = new java.util.concurrent.atomic.AtomicReference<>();
-        private final LinkedHashMap<Long, byte[]> blocks = new LinkedHashMap<>(16, 0.75f, true) {
+        private final ExecutorService prefetchExec = Executors.newFixedThreadPool(2);
+        private final Set<javax.net.ssl.HttpsURLConnection> activeConns = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private final Map<Long, java.util.concurrent.Future<byte[]>> inFlight = new HashMap<>();
+        private final LinkedHashMap<Long, byte[]> blocks = new LinkedHashMap<>(48, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<Long, byte[]> eldest) {
                 return size() > MAX_BLOCKS;
@@ -1228,30 +1280,92 @@ public class LibraryViewerActivity extends Activity {
             this.liveVideo = liveVideo;
             if (initial != null && initial.length > 0) {
                 blocks.put(0L, initial);
+                schedulePrefetchLocked(1L);
+                schedulePrefetchLocked(2L);
             }
         }
 
+        private byte[] fetchBlockDirect(long blockStart, int fetchLen) throws Exception {
+            java.util.concurrent.atomic.AtomicReference<javax.net.ssl.HttpsURLConnection> ref = new java.util.concurrent.atomic.AtomicReference<>();
+            try {
+                LibraryClient.ChunkResult res = client.fetchVideoChunk(mediaId, blockStart, fetchLen, liveVideo, ref);
+                javax.net.ssl.HttpsURLConnection c = ref.get();
+                if (c != null) activeConns.remove(c);
+                return (closed || res == null) ? null : res.data();
+            } catch (Exception e) {
+                javax.net.ssl.HttpsURLConnection c = ref.get();
+                if (c != null) activeConns.remove(c);
+                throw e;
+            }
+        }
+
+        private void schedulePrefetchLocked(long blockIdx) {
+            if (closed || blockIdx < 0) return;
+            long blockStart = blockIdx * (long) BLOCK_SIZE;
+            if (blockStart >= totalSize) return;
+            if (blocks.containsKey(blockIdx) || inFlight.containsKey(blockIdx)) return;
+            int fetchLen = (int) Math.min(BLOCK_SIZE, totalSize - blockStart);
+            if (fetchLen <= 0) return;
+            java.util.concurrent.Future<byte[]> fut = prefetchExec.submit(() -> {
+                if (closed) return null;
+                byte[] data = fetchBlockDirect(blockStart, fetchLen);
+                synchronized (LanMediaDataSource.this) {
+                    inFlight.remove(blockIdx);
+                    if (!closed && data != null && data.length > 0) {
+                        blocks.put(blockIdx, data);
+                    }
+                }
+                return data;
+            });
+            inFlight.put(blockIdx, fut);
+        }
+
         @Override
-        public synchronized int readAt(long position, byte[] buffer, int offset, int size) throws IOException {
+        public int readAt(long position, byte[] buffer, int offset, int size) throws IOException {
             if (closed || position < 0 || position >= totalSize) return -1;
             int want = (int) Math.min(size, totalSize - position);
             if (want <= 0) return 0;
 
             long blockIdx = position / BLOCK_SIZE;
             long blockStart = blockIdx * (long) BLOCK_SIZE;
-            byte[] block = blocks.get(blockIdx);
+            byte[] block;
+            java.util.concurrent.Future<byte[]> pendingFuture = null;
+
+            synchronized (this) {
+                if (closed) return -1;
+                block = blocks.get(blockIdx);
+                if (block == null) {
+                    pendingFuture = inFlight.get(blockIdx);
+                }
+                // Keep 4 blocks (2 MB) warming ahead across 2 parallel prefetch threads
+                schedulePrefetchLocked(blockIdx + 1);
+                schedulePrefetchLocked(blockIdx + 2);
+                schedulePrefetchLocked(blockIdx + 3);
+                schedulePrefetchLocked(blockIdx + 4);
+            }
+
+            if (block == null && pendingFuture != null) {
+                try {
+                    block = pendingFuture.get();
+                } catch (Exception ignored) {
+                    if (closed) return -1;
+                }
+            }
+
             if (block == null) {
                 try {
                     int fetchLen = (int) Math.min(BLOCK_SIZE, totalSize - blockStart);
-                    LibraryClient.ChunkResult res = client.fetchVideoChunk(mediaId, blockStart, fetchLen, liveVideo, activeConn);
-                    if (closed || res.data() == null || res.data().length == 0) return -1;
-                    block = res.data();
-                    blocks.put(blockIdx, block);
+                    block = fetchBlockDirect(blockStart, fetchLen);
+                    if (closed || block == null || block.length == 0) return -1;
+                    synchronized (this) {
+                        if (!closed) blocks.put(blockIdx, block);
+                    }
                 } catch (Exception e) {
                     if (closed) return -1;
                     throw new IOException("Lỗi đọc luồng video LAN", e);
                 }
             }
+
             int rel = (int) (position - blockStart);
             if (rel >= block.length) return -1;
             int copy = Math.min(want, block.length - rel);
@@ -1267,11 +1381,14 @@ public class LibraryViewerActivity extends Activity {
         @Override
         public void close() {
             closed = true;
-            javax.net.ssl.HttpsURLConnection conn = activeConn.getAndSet(null);
-            if (conn != null) {
+            SyncService.viewerStreamingActive = false;
+            for (javax.net.ssl.HttpsURLConnection conn : activeConns) {
                 try { conn.disconnect(); } catch (Exception ignored) {}
             }
+            activeConns.clear();
+            prefetchExec.shutdownNow();
             synchronized (this) {
+                inFlight.clear();
                 blocks.clear();
             }
         }

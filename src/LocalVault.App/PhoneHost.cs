@@ -22,6 +22,7 @@ internal sealed partial class PhoneHost : IDisposable
     readonly VaultSession vault;
     readonly CancellationTokenSource stop = new();
     readonly SemaphoreSlim gate = new(1);
+    readonly SemaphoreSlim startGate = new(1, 1);
     readonly Dictionary<string, Source> transfers = new();
     readonly Dictionary<string, long> lanWrites = new();
     readonly ConcurrentDictionary<string, Live> usbRuns = new();
@@ -195,26 +196,38 @@ internal sealed partial class PhoneHost : IDisposable
     public async Task Start()
     {
         if (app != null) return;
-        cert = Certificate();
-        identity = File.ReadAllBytes(Path.Combine(vault.Paths.DataDirectory,"phone.key"));
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(k =>
+        await startGate.WaitAsync(stop.Token).ConfigureAwait(false);
+        try
         {
-            k.Limits.MaxRequestBodySize = 8388608;
-            k.Limits.MaxConcurrentConnections = 24;
-            // v2.6: Tránh ngắt keep-alive mỗi ~2 phút khi điện thoại đang băm video lớn hoặc HDD cơ ghi chậm
-            k.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(10);
-            k.Limits.MinRequestBodyDataRate = null;
-            k.Limits.MinResponseDataRate = null;
-            k.Listen(IPAddress.Any, Port, l => l.UseHttps(cert));
-        });
-        var server = builder.Build();
-        server.Run(Handle);
-        try { await server.StartAsync(stop.Token); }
-        catch { await server.DisposeAsync(); throw; }
-        app = server;
-        workers = Task.WhenAll(Task.Run(Discover), workers ?? Task.Run(Thumbnails));
+            if (app != null) return;
+            await Task.Run(async () =>
+            {
+                cert = Certificate();
+                identity = File.ReadAllBytes(Path.Combine(vault.Paths.DataDirectory, "phone.key"));
+                var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
+                builder.Logging.ClearProviders();
+                builder.WebHost.ConfigureKestrel(k =>
+                {
+                    k.Limits.MaxRequestBodySize = 8388608;
+                    k.Limits.MaxConcurrentConnections = 24;
+                    // v2.6: Tránh ngắt keep-alive mỗi ~2 phút khi điện thoại đang băm video lớn hoặc HDD cơ ghi chậm
+                    k.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(10);
+                    k.Limits.MinRequestBodyDataRate = null;
+                    k.Limits.MinResponseDataRate = null;
+                    k.Listen(IPAddress.Any, Port, l => l.UseHttps(cert));
+                });
+                var server = builder.Build();
+                server.Run(Handle);
+                try { await server.StartAsync(stop.Token).ConfigureAwait(false); }
+                catch { await server.DisposeAsync().ConfigureAwait(false); throw; }
+                app = server;
+                workers = Task.WhenAll(Task.Run(Discover), workers ?? Task.Run(Thumbnails));
+            }, stop.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            startGate.Release();
+        }
     }
 
     public string Invite()
@@ -276,7 +289,7 @@ internal sealed partial class PhoneHost : IDisposable
         {
             try
             {
-                if (!vault.IsUiBusyWithDisk && await Store.Thumbnail(stop.Token)) continue;
+                if (!vault.ShouldYieldBackgroundAi && await Store.Thumbnail(stop.Token)) continue;
             }
             catch (OperationCanceledException) { return; }
             catch (Exception ex) { Error = ex.Message; }
@@ -357,7 +370,7 @@ internal sealed partial class PhoneHost : IDisposable
                 return;
             }
             // LV-018: Read-only browse JSON queries run concurrently on SQLite WAL without blocking on the global write gate.
-            if (req.Path.Value is "/browse/albums" or "/browse/explore" or "/browse/items")
+            if (req.Path.Value is "/browse/albums" or "/browse/explore" or "/browse/items" or "/browse/timeline")
             {
                 Activity[id] = Activity.TryGetValue(id, out var priorBrowse)
                     ? priorBrowse with { Seen = DateTime.UtcNow }

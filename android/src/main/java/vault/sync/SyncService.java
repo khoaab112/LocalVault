@@ -17,6 +17,7 @@ import static android.provider.MediaStore.MediaColumns.*;
 
 public class SyncService extends Service {
     static volatile boolean visible,dirty;
+    static volatile boolean viewerStreamingActive;
     record Transfer(int done,int count,long sent,int remaining,int percent,double speed,String album,long start){}
     static volatile Transfer transfer;
     static volatile long contact;
@@ -50,8 +51,11 @@ public class SyncService extends Service {
             JSONObject paired=other.post("pair",identity.json().put("code",qr.getString("code")));
             String token=paired.getString("token"),pc=paired.getString("vault");
             if(!token.matches("[0-9A-F]{64}"))throw new IOException();
+            String newPin=qr.getString("pin");
+            boolean sameVault=newPin.equals(prefs.getString("pin",""));
             SharedPreferences.Editor edit=prefs.edit().putString("token",token).putString("vault",pc)
-                .putString("pin",qr.getString("pin")).remove("config").remove("scan");
+                .putString("pin",newPin).remove("config");
+            if(!sameVault)edit.remove("scan");
             for(String k:prefs.getAll().keySet())if(k.startsWith("edit:"))edit.remove(k);
             if(!edit.commit())throw new IOException();
             lan=other;dirty=true;
@@ -262,6 +266,21 @@ public class SyncService extends Service {
         status=text;
         if(foreground)getSystemService(NotificationManager.class).notify(1,notification(title,text,max,current,showProgress,indeterminate));
     }
+    void notifyDownload(String title,String text,int max,int current,boolean showProgress,boolean indeterminate,boolean ongoing){
+        Notification.Builder b=new Notification.Builder(this,"sync")
+            .setContentTitle(title)
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOngoing(ongoing)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(PendingIntent.getActivity(this,1,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE));
+        if(showProgress)b.setProgress(max,current,indeterminate);
+        getSystemService(NotificationManager.class).notify(3,b.build());
+    }
+    void cancelDownloadNotification(){
+        getSystemService(NotificationManager.class).cancel(3);
+    }
     synchronized void progress(String text){
         notifyState("LocalVault Sync",text,0,0,false,false);
     }
@@ -282,8 +301,9 @@ public class SyncService extends Service {
     }
 
     boolean keepRunning(){
-        boolean dlActive=DownloadWorker.currentJob!=null &&
-            ("queued".equals(DownloadWorker.currentJob.optString("status")) || "running".equals(DownloadWorker.currentJob.optString("status")));
+        boolean dlActive=(DownloadWorker.currentJob!=null &&
+            ("queued".equals(DownloadWorker.currentJob.optString("status")) || "running".equals(DownloadWorker.currentJob.optString("status"))))
+            || prefs.getBoolean("hasPendingDownload",false);
         boolean usbActive=UsbChannel.isCableAttached() || !UsbChannel.session.isEmpty() || UsbProgress.recent();
         return queued||hasPendingBackup||dlActive||usbActive||prefs.getBoolean("background",false)||SystemClock.elapsedRealtime()<retryUntil;
     }
@@ -295,13 +315,15 @@ public class SyncService extends Service {
     void loop(){
         while(!worker.isShutdown() && (visible || foreground && keepRunning())){
             try{
-                boolean wifiAllowed=visible || queued || prefs.getBoolean("background",false) ||
+                boolean hasPendingDl=prefs.getBoolean("hasPendingDownload",false);
+                boolean wifiAllowed=visible || queued || hasPendingDl || prefs.getBoolean("background",false) ||
                     SystemClock.elapsedRealtime()<retryUntil;
                 queued=false;
                 if(!wifiAllowed){
                     Thread.sleep(2000);
                     continue;
                 }
+                if(hasPendingDl && !foreground)promote("Đang chờ kết nối PC để tiếp tục tải về");
                 if(visible && prefs.getBoolean("background",false))promote(status);
                 if(prefs.contains("invite")){
                     String invite=prefs.getString("invite","");
@@ -589,6 +611,10 @@ public class SyncService extends Service {
         try{
             for(int idx=0;idx<pending.size();idx++){
                 if(interrupt())return;
+                // Nhường băng thông Wi-Fi & đĩa PC khi người dùng đang xem video LAN trên điện thoại
+                while(viewerStreamingActive && !interrupt()){
+                    try{Thread.sleep(300);}catch(InterruptedException ie){Thread.currentThread().interrupt();return;}
+                }
                 Item item=pending.get(idx);
                 Prefetched ready=null;
                 if(nextPrefetch!=null){
@@ -822,6 +848,9 @@ public class SyncService extends Service {
             while(offset<size){
 
                 if(interrupt())throw new InterruptedIOException();
+                while(viewerStreamingActive && !interrupt()){
+                    try{Thread.sleep(250);}catch(InterruptedException ie){Thread.currentThread().interrupt();throw new InterruptedIOException();}
+                }
                 int n=UploadBlock.read(in,buf,size-offset);
                 mark=SystemClock.elapsedRealtime();
                 next=lan.request("chunk",buf,n,hash,offset);

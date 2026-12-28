@@ -24,6 +24,7 @@ public sealed class TimelineTileViewModel : INotifyPropertyChanged
     private volatile bool _isInViewport;
     private bool _isSelected;
     private bool _isSelectionModeActive;
+    private bool _isLastViewed;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -63,10 +64,25 @@ public sealed class TimelineTileViewModel : INotifyPropertyChanged
         }
     }
 
+    public bool IsLastViewed
+    {
+        get => _isLastViewed;
+        set
+        {
+            if (_isLastViewed != value)
+            {
+                _isLastViewed = value;
+                OnPropertyChanged(nameof(IsLastViewed));
+                OnPropertyChanged(nameof(LastViewedBorderVisibility));
+            }
+        }
+    }
+
     public Brush OuterBackground => _isSelected ? SelectedOuterBrush : Brushes.Transparent;
     public Thickness InnerPadding => _isSelected ? new Thickness(2) : new Thickness(0);
     public Visibility SelectedCheckVisibility => _isSelected ? Visibility.Visible : Visibility.Collapsed;
     public Visibility UnselectedRingVisibility => (!_isSelected && _isSelectionModeActive) ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility LastViewedBorderVisibility => (_isLastViewed && !_isSelected) ? Visibility.Visible : Visibility.Collapsed;
 
     public BitmapImage? ThumbnailImage
     {
@@ -481,9 +497,9 @@ public static class TimelineLayoutEngine
             return isVietnamese ? "Không rõ" : "Unknown";
 
         if (isVietnamese)
-            return $"Thg {date.Value.Month}, {date.Value.Year}";
+            return $"{date.Value.Day} thg {date.Value.Month}, {date.Value.Year}";
 
         var en = CultureInfo.GetCultureInfo("en-US");
-        return date.Value.ToDateTime(TimeOnly.MinValue).ToString("MMM, yyyy", en);
+        return date.Value.ToDateTime(TimeOnly.MinValue).ToString("MMM d, yyyy", en);
     }
 }

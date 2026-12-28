@@ -15,6 +15,48 @@ public sealed class DetectedFace
     public Point2F[] Landmarks { get; init; } = Array.Empty<Point2F>();
     public float Width => Math.Max(0, X2 - X1);
     public float Height => Math.Max(0, Y2 - Y1);
+
+    /// <summary>
+    /// Kiểm tra tính hợp lệ hình học của 5 điểm mốc (2 mắt, mũi, 2 khóe miệng)
+    /// để loại bỏ các khung nhận diện nhiễu/lệch hoặc góc nghiêng quá gắt làm sai lệch đặc trưng ArcFace.
+    /// </summary>
+    public bool HasValidLandmarkGeometry()
+    {
+        if (Landmarks.Length != 5 || Width < 14 || Height < 14)
+            return false;
+
+        var leftEye = Landmarks[0];
+        var rightEye = Landmarks[1];
+        var nose = Landmarks[2];
+        var leftMouth = Landmarks[3];
+        var rightMouth = Landmarks[4];
+
+        float eyeDx = rightEye.X - leftEye.X;
+        float eyeDy = rightEye.Y - leftEye.Y;
+        float eyeDist = MathF.Sqrt(eyeDx * eyeDx + eyeDy * eyeDy);
+
+        // Khoảng cách 2 mắt quá hẹp so với khung mặt -> góc nghiêng cực đoan (~90 độ) hoặc nhiễu
+        if (eyeDist < 7.0f || eyeDist < Width * 0.16f)
+            return false;
+
+        // Trục nối giữa 2 mắt đến trung điểm miệng phải có chiều cao hợp lý
+        float eyeMidX = (leftEye.X + rightEye.X) * 0.5f;
+        float eyeMidY = (leftEye.Y + rightEye.Y) * 0.5f;
+        float mouthMidX = (leftMouth.X + rightMouth.X) * 0.5f;
+        float mouthMidY = (leftMouth.Y + rightMouth.Y) * 0.5f;
+        float eyeToMouth = MathF.Sqrt((mouthMidX - eyeMidX) * (mouthMidX - eyeMidX) + (mouthMidY - eyeMidY) * (mouthMidY - eyeMidY));
+        if (eyeToMouth < Height * 0.16f)
+            return false;
+
+        // Đầu mũi phải nằm trong vùng hợp lý xung quanh mặt (không lệch quá xa khỏi trục mắt-miệng)
+        float faceMidX = (eyeMidX + mouthMidX) * 0.5f;
+        float faceMidY = (eyeMidY + mouthMidY) * 0.5f;
+        float noseOffset = MathF.Sqrt((nose.X - faceMidX) * (nose.X - faceMidX) + (nose.Y - faceMidY) * (nose.Y - faceMidY));
+        if (noseOffset > MathF.Max(Width, Height) * 0.45f)
+            return false;
+
+        return true;
+    }
 }
 
 /// <summary>
@@ -30,6 +72,7 @@ public sealed class ScrfdFaceDetector : IDisposable
 
     private readonly InferenceSession _session;
     private readonly string _inputName;
+    private readonly float[] _tensorBuffer = new float[3 * InputSize * InputSize];
     public string ProviderLabel { get; }
 
     public ScrfdFaceDetector(string modelPath, bool preferGpu = true)
@@ -48,7 +91,7 @@ public sealed class ScrfdFaceDetector : IDisposable
         int newW = Math.Max(1, (int)Math.Round(imgW * scale));
         int newH = Math.Max(1, (int)Math.Round(imgH * scale));
 
-        var tensorData = new float[3 * InputSize * InputSize];
+        var tensorData = _tensorBuffer;
         int planeSize = InputSize * InputSize;
 
         // Điền nền 0 (pixel=0 -> (0 - 127.5)/128 = -0.99609375)
@@ -58,21 +101,42 @@ public sealed class ScrfdFaceDetector : IDisposable
         for (int y = 0; y < newH; y++)
         {
             float srcYf = (y + 0.5f) / scale - 0.5f;
-            int srcY = Math.Clamp((int)Math.Round(srcYf), 0, imgH - 1);
+            int y0 = Math.Clamp((int)MathF.Floor(srcYf), 0, imgH - 1);
+            int y1 = Math.Clamp(y0 + 1, 0, imgH - 1);
+            float fy = Math.Clamp(srcYf - y0, 0f, 1f);
+            float wy0 = 1f - fy;
+
             int dstRow = y * InputSize;
-            int srcRow = srcY * imgW;
+            int srcRow0 = y0 * imgW;
+            int srcRow1 = y1 * imgW;
 
             for (int x = 0; x < newW; x++)
             {
                 float srcXf = (x + 0.5f) / scale - 0.5f;
-                int srcX = Math.Clamp((int)Math.Round(srcXf), 0, imgW - 1);
-                int srcIdx = (srcRow + srcX) * 3;
-                int dstIdx = dstRow + x;
+                int x0 = Math.Clamp((int)MathF.Floor(srcXf), 0, imgW - 1);
+                int x1 = Math.Clamp(x0 + 1, 0, imgW - 1);
+                float fx = Math.Clamp(srcXf - x0, 0f, 1f);
+                float wx0 = 1f - fx;
 
-                // SCRFD nhận chuẩn hóa (v - 127.5) / 128.0 theo kênh RGB
-                tensorData[dstIdx] = (rgbPixels[srcIdx] - 127.5f) / 128.0f;
-                tensorData[planeSize + dstIdx] = (rgbPixels[srcIdx + 1] - 127.5f) / 128.0f;
-                tensorData[2 * planeSize + dstIdx] = (rgbPixels[srcIdx + 2] - 127.5f) / 128.0f;
+                float w00 = wx0 * wy0;
+                float w10 = fx * wy0;
+                float w01 = wx0 * fy;
+                float w11 = fx * fy;
+
+                int i00 = (srcRow0 + x0) * 3;
+                int i10 = (srcRow0 + x1) * 3;
+                int i01 = (srcRow1 + x0) * 3;
+                int i11 = (srcRow1 + x1) * 3;
+
+                float r = rgbPixels[i00] * w00 + rgbPixels[i10] * w10 + rgbPixels[i01] * w01 + rgbPixels[i11] * w11;
+                float g = rgbPixels[i00 + 1] * w00 + rgbPixels[i10 + 1] * w10 + rgbPixels[i01 + 1] * w01 + rgbPixels[i11 + 1] * w11;
+                float b = rgbPixels[i00 + 2] * w00 + rgbPixels[i10 + 2] * w10 + rgbPixels[i01 + 2] * w01 + rgbPixels[i11 + 2] * w11;
+
+                int dstIdx = dstRow + x;
+                // SCRFD nhận chuẩn hóa (v - 127.5) / 128.0 theo kênh RGB (lấy mẫu Bilinear mượt cho mặt nhỏ)
+                tensorData[dstIdx] = (r - 127.5f) / 128.0f;
+                tensorData[planeSize + dstIdx] = (g - 127.5f) / 128.0f;
+                tensorData[2 * planeSize + dstIdx] = (b - 127.5f) / 128.0f;
             }
         }
 

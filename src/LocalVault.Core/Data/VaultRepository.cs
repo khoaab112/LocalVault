@@ -625,6 +625,39 @@ public sealed class VaultRepository
         return result;
     }
 
+    private const string ScreenshotMatchCondition = """
+        (
+            LOWER(m.original_file_name) LIKE '%screenshot%'
+            OR LOWER(m.original_file_name) LIKE '%screen shot%'
+            OR LOWER(m.original_file_name) LIKE '%screen_shot%'
+            OR LOWER(m.original_file_name) LIKE '%screencap%'
+            OR LOWER(m.original_file_name) LIKE '%scrcpy%'
+            OR LOWER(m.original_file_name) LIKE 'snip%'
+            OR LOWER(m.original_file_name) LIKE 'capture%'
+            OR LOWER(m.original_file_name) LIKE '%anh chup man hinh%'
+            OR LOWER(m.original_file_name) LIKE '%ảnh chụp màn hình%'
+            OR (
+                m.media_type = 0
+                AND (m.camera_make IS NULL OR TRIM(m.camera_make) = '')
+                AND (m.camera_model IS NULL OR TRIM(m.camera_model) = '')
+                AND m.width > 0 AND m.height > 0
+                AND (
+                    (m.height > m.width AND m.width >= 360 AND CAST(m.height AS REAL) / m.width >= 1.85 AND CAST(m.height AS REAL) / m.width <= 2.45)
+                    OR (
+                        LOWER(m.extension) = '.png'
+                        AND (
+                            (m.width = 1920 AND m.height = 1080) OR (m.width = 1080 AND m.height = 1920)
+                            OR (m.width = 2560 AND m.height = 1440) OR (m.width = 1440 AND m.height = 2560)
+                            OR (m.width = 3840 AND m.height = 2160) OR (m.width = 2160 AND m.height = 3840)
+                            OR (m.width = 1366 AND m.height = 768) OR (m.width = 1280 AND m.height = 720)
+                            OR (m.width = 750 AND m.height = 1334) OR (m.width = 828 AND m.height = 1792)
+                        )
+                    )
+                )
+            )
+        )
+        """;
+
     public List<MediaItem> QueryMedia(
         string? searchQuery = null,
         MediaKind? kindFilter = null,
@@ -682,7 +715,7 @@ public sealed class VaultRepository
             clauses.Add("m.latitude IS NOT NULL AND m.longitude IS NOT NULL");
 
         if (onlyScreenshotsHeuristic)
-            clauses.Add("m.screenshot_dismissed = 0 AND (LOWER(m.original_file_name) LIKE '%screenshot%' OR LOWER(m.original_file_name) LIKE '%screen shot%' OR LOWER(m.original_file_name) LIKE 'snip%' OR LOWER(m.original_file_name) LIKE 'capture%' OR LOWER(m.original_file_name) LIKE '%anh chup man hinh%')");
+            clauses.Add($"m.screenshot_dismissed = 0 AND {ScreenshotMatchCondition}");
 
         if (kindFilter.HasValue)
         {
@@ -1953,17 +1986,18 @@ public sealed class VaultRepository
         var list = new List<MediaItem>();
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
+        const string visualFilter = "NOT (m.media_type = 1 AND (m.thumbnail_relative_path IS NULL OR m.thumbnail_relative_path = ''))";
         cmd.CommandText = reindexAll
             ? $"""
                SELECT {LightweightMediaColumns} FROM media_items m
-               WHERE m.trashed_at_utc IS NULL
+               WHERE m.trashed_at_utc IS NULL AND {visualFilter}
                ORDER BY m.id ASC;
                """
             : $"""
                SELECT {LightweightMediaColumns} FROM media_items m
                LEFT JOIN media_semantic_embeddings s
                  ON s.media_id = m.id AND s.model_id = $modelId
-               WHERE m.trashed_at_utc IS NULL AND s.media_id IS NULL
+               WHERE m.trashed_at_utc IS NULL AND {visualFilter} AND s.media_id IS NULL
                ORDER BY m.id ASC;
                """;
         if (!reindexAll)
@@ -1999,6 +2033,45 @@ public sealed class VaultRepository
             cmd.Parameters.AddWithValue("$blob", blob);
             cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
             cmd.ExecuteNonQuery();
+        });
+    }
+
+    public void SaveSemanticEmbeddingsBatch(IReadOnlyList<(long MediaId, string ModelId, float[] Embedding)> batch)
+    {
+        if (batch.Count == 0)
+            return;
+
+        _factory.ExecuteWriteTransaction((conn, tx) =>
+        {
+            string nowIso = DateTime.UtcNow.ToString("O");
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO media_semantic_embeddings(media_id, model_id, dim, embedding, indexed_at_utc)
+                VALUES ($mid, $model, $dim, $blob, $now)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    model_id = excluded.model_id,
+                    dim = excluded.dim,
+                    embedding = excluded.embedding,
+                    indexed_at_utc = excluded.indexed_at_utc;
+                """;
+            var pMid = cmd.Parameters.Add("$mid", SqliteType.Integer);
+            var pModel = cmd.Parameters.Add("$model", SqliteType.Text);
+            var pDim = cmd.Parameters.Add("$dim", SqliteType.Integer);
+            var pBlob = cmd.Parameters.Add("$blob", SqliteType.Blob);
+            cmd.Parameters.AddWithValue("$now", nowIso);
+
+            foreach (var (mediaId, modelId, embedding) in batch)
+            {
+                int dim = embedding.Length;
+                byte[] blob = new byte[dim * sizeof(float)];
+                Buffer.BlockCopy(embedding, 0, blob, 0, blob.Length);
+                pMid.Value = mediaId;
+                pModel.Value = modelId;
+                pDim.Value = dim;
+                pBlob.Value = blob;
+                cmd.ExecuteNonQuery();
+            }
         });
     }
 
@@ -2039,7 +2112,7 @@ public sealed class VaultRepository
         cmd.CommandText = """
             SELECT
                 (SELECT COUNT(1) FROM media_semantic_embeddings s INNER JOIN media_items m ON m.id = s.media_id WHERE s.model_id = $model AND m.trashed_at_utc IS NULL),
-                (SELECT COUNT(1) FROM media_items WHERE trashed_at_utc IS NULL);
+                (SELECT COUNT(1) FROM media_items WHERE trashed_at_utc IS NULL AND NOT (media_type = 1 AND (thumbnail_relative_path IS NULL OR thumbnail_relative_path = '')));
             """;
         cmd.Parameters.AddWithValue("$model", modelId);
         using var r = cmd.ExecuteReader();
@@ -2742,6 +2815,143 @@ public sealed class VaultRepository
         cmd.ExecuteNonQuery();
     });
 
+    /// <summary>
+    /// Ghi toàn bộ kết quả quét AI (khuôn mặt, thú cưng và cờ đã quét) của 1 lô ảnh
+    /// trong DUY NHẤT 1 transaction SQLite để giảm >95% lượt fsync xuống ổ HDD cơ.
+    /// </summary>
+    public void SaveAiScanResultsBatch(
+        IReadOnlyList<MediaFaceRecord> faces,
+        IReadOnlyList<long> scannedFaceMediaIds,
+        IReadOnlyList<(long MediaId, IReadOnlyList<MediaPetRecord> Pets)> petRows,
+        IReadOnlyList<long> scannedPetMediaIds)
+    {
+        if (faces.Count == 0 && scannedFaceMediaIds.Count == 0 && petRows.Count == 0 && scannedPetMediaIds.Count == 0)
+            return;
+
+        _factory.ExecuteWriteTransaction((conn, tx) =>
+        {
+            string nowIso = DateTime.UtcNow.ToString("O");
+
+            if (faces.Count > 0)
+            {
+                using var insFace = conn.CreateCommand();
+                insFace.Transaction = tx;
+                insFace.CommandText = """
+                    INSERT INTO media_faces (
+                        media_id, person_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                        confidence, embedding, avatar_relative_path, is_manual_override, created_at_utc
+                    ) VALUES (
+                        $mediaId, $personId, $x, $y, $w, $h,
+                        $conf, $emb, $avatar, $manual, $created
+                    );
+                    """;
+                var pMid = insFace.Parameters.Add("$mediaId", SqliteType.Integer);
+                var pPid = insFace.Parameters.Add("$personId", SqliteType.Integer);
+                var pX = insFace.Parameters.Add("$x", SqliteType.Real);
+                var pY = insFace.Parameters.Add("$y", SqliteType.Real);
+                var pW = insFace.Parameters.Add("$w", SqliteType.Real);
+                var pH = insFace.Parameters.Add("$h", SqliteType.Real);
+                var pConf = insFace.Parameters.Add("$conf", SqliteType.Real);
+                var pEmb = insFace.Parameters.Add("$emb", SqliteType.Blob);
+                var pAvatar = insFace.Parameters.Add("$avatar", SqliteType.Text);
+                var pManual = insFace.Parameters.Add("$manual", SqliteType.Integer);
+                insFace.Parameters.AddWithValue("$created", nowIso);
+
+                foreach (var face in faces)
+                {
+                    pMid.Value = face.MediaId;
+                    pPid.Value = (object?)face.PersonId ?? DBNull.Value;
+                    pX.Value = face.BboxX;
+                    pY.Value = face.BboxY;
+                    pW.Value = face.BboxW;
+                    pH.Value = face.BboxH;
+                    pConf.Value = face.Confidence;
+                    pEmb.Value = FloatArrayToBytes(face.Embedding);
+                    pAvatar.Value = (object?)face.AvatarRelativePath ?? DBNull.Value;
+                    pManual.Value = face.IsManualOverride ? 1 : 0;
+                    insFace.ExecuteNonQuery();
+                }
+            }
+
+            if (scannedFaceMediaIds.Count > 0)
+            {
+                using var markFace = conn.CreateCommand();
+                markFace.Transaction = tx;
+                markFace.CommandText = "UPDATE media_items SET ai_faces_scanned = 1 WHERE id = $id;";
+                var pId = markFace.Parameters.Add("$id", SqliteType.Integer);
+                foreach (long id in scannedFaceMediaIds)
+                {
+                    pId.Value = id;
+                    markFace.ExecuteNonQuery();
+                }
+            }
+
+            if (petRows.Count > 0)
+            {
+                using var checkCmd = conn.CreateCommand();
+                checkCmd.Transaction = tx;
+                checkCmd.CommandText = "SELECT COUNT(1) FROM media_pets WHERE media_id = $mid AND is_dismissed = 1;";
+                var pCheckMid = checkCmd.Parameters.Add("$mid", SqliteType.Integer);
+
+                using var delCmd = conn.CreateCommand();
+                delCmd.Transaction = tx;
+                delCmd.CommandText = "DELETE FROM media_pets WHERE media_id = $mid AND is_dismissed = 0;";
+                var pDelMid = delCmd.Parameters.Add("$mid", SqliteType.Integer);
+
+                using var insPet = conn.CreateCommand();
+                insPet.Transaction = tx;
+                insPet.CommandText = """
+                    INSERT INTO media_pets (media_id, pet_kind, confidence, bbox_x, bbox_y, bbox_w, bbox_h, is_dismissed, created_at_utc)
+                    VALUES ($mid, $kind, $conf, $x, $y, $w, $h, 0, $now);
+                    """;
+                var pPetMid = insPet.Parameters.Add("$mid", SqliteType.Integer);
+                var pKind = insPet.Parameters.Add("$kind", SqliteType.Text);
+                var pPetConf = insPet.Parameters.Add("$conf", SqliteType.Real);
+                var pPetX = insPet.Parameters.Add("$x", SqliteType.Real);
+                var pPetY = insPet.Parameters.Add("$y", SqliteType.Real);
+                var pPetW = insPet.Parameters.Add("$w", SqliteType.Real);
+                var pPetH = insPet.Parameters.Add("$h", SqliteType.Real);
+                insPet.Parameters.AddWithValue("$now", nowIso);
+
+                foreach (var (mediaId, pets) in petRows)
+                {
+                    if (pets.Count == 0) continue;
+                    pCheckMid.Value = mediaId;
+                    if (Convert.ToInt32(checkCmd.ExecuteScalar()) > 0)
+                        continue;
+
+                    pDelMid.Value = mediaId;
+                    delCmd.ExecuteNonQuery();
+
+                    pPetMid.Value = mediaId;
+                    foreach (var pet in pets)
+                    {
+                        pKind.Value = pet.PetKind;
+                        pPetConf.Value = pet.Confidence;
+                        pPetX.Value = pet.BboxX;
+                        pPetY.Value = pet.BboxY;
+                        pPetW.Value = pet.BboxW;
+                        pPetH.Value = pet.BboxH;
+                        insPet.ExecuteNonQuery();
+                    }
+                }
+            }
+
+            if (scannedPetMediaIds.Count > 0)
+            {
+                using var markPet = conn.CreateCommand();
+                markPet.Transaction = tx;
+                markPet.CommandText = "UPDATE media_items SET ai_pets_scanned = 1 WHERE id = $id;";
+                var pId = markPet.Parameters.Add("$id", SqliteType.Integer);
+                foreach (long id in scannedPetMediaIds)
+                {
+                    pId.Value = id;
+                    markPet.ExecuteNonQuery();
+                }
+            }
+        });
+    }
+
     public long CreatePerson(string? name = null, long? coverFaceId = null) => _factory.ExecuteWrite(conn =>
     {
         using var cmd = conn.CreateCommand();
@@ -2820,6 +3030,152 @@ public sealed class VaultRepository
         cmd.ExecuteNonQuery();
     });
 
+    public HashSet<long> GetProtectedPersonIds()
+    {
+        var ids = new HashSet<long>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id FROM people
+            WHERE (name IS NOT NULL AND TRIM(name) != '') OR is_hidden = 1
+            UNION
+            SELECT DISTINCT person_id FROM media_faces
+            WHERE person_id IS NOT NULL AND is_manual_override = 1;
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            ids.Add(r.GetInt64(0));
+        return ids;
+    }
+
+    /// <summary>
+    /// Đặt lại toàn bộ phân nhóm tự động (chỉ những người chưa đặt tên, chưa ẩn và không bị gán thủ công)
+    /// để chạy lại thuật toán gom nhóm mới mà không cần quét lại ONNX trên hàng chục nghìn ảnh.
+    /// </summary>
+    public void ResetAutoFaceAssignmentsForRecluster() => _factory.ExecuteWriteTransaction((conn, tx) =>
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE media_faces
+            SET person_id = NULL
+            WHERE is_manual_override = 0
+              AND person_id IS NOT NULL
+              AND person_id NOT IN (
+                  SELECT id FROM people
+                  WHERE (name IS NOT NULL AND TRIM(name) != '') OR is_hidden = 1
+              );
+
+            DELETE FROM people
+            WHERE (name IS NULL OR TRIM(name) = '')
+              AND is_hidden = 0
+              AND id NOT IN (
+                  SELECT DISTINCT person_id FROM media_faces WHERE person_id IS NOT NULL
+              );
+            """;
+        cmd.ExecuteNonQuery();
+    });
+
+    public sealed record NewPersonClusterBatch(long CoverFaceId, List<long> FaceIds);
+
+    /// <summary>
+    /// Áp dụng toàn bộ kết quả gom nhóm khuôn mặt (gộp nhóm trùng, tạo nhóm mới, gán mặt, cập nhật ảnh đại diện)
+    /// trong DUY NHẤT 1 transaction SQLite để đạt tốc độ tức thì trên ổ HDD cơ.
+    /// </summary>
+    public void ApplyFaceClusteringBatch(
+        IReadOnlyList<(long SourcePersonId, long TargetPersonId)> autoMerges,
+        IReadOnlyList<NewPersonClusterBatch> newPeople,
+        IReadOnlyList<(long FaceId, long PersonId)> existingAssignments,
+        IReadOnlyList<(long PersonId, long CoverFaceId)> coverUpdates)
+    {
+        if (autoMerges.Count == 0 && newPeople.Count == 0 && existingAssignments.Count == 0 && coverUpdates.Count == 0)
+            return;
+
+        _factory.ExecuteWriteTransaction((conn, tx) =>
+        {
+            string nowIso = DateTime.UtcNow.ToString("O");
+
+            if (autoMerges.Count > 0)
+            {
+                using var mergeFacesCmd = conn.CreateCommand();
+                mergeFacesCmd.Transaction = tx;
+                mergeFacesCmd.CommandText = "UPDATE media_faces SET person_id = $target WHERE person_id = $source;";
+                var pTarget = mergeFacesCmd.Parameters.Add("$target", SqliteType.Integer);
+                var pSource = mergeFacesCmd.Parameters.Add("$source", SqliteType.Integer);
+
+                using var delPersonCmd = conn.CreateCommand();
+                delPersonCmd.Transaction = tx;
+                delPersonCmd.CommandText = "DELETE FROM people WHERE id = $source;";
+                var pDelSource = delPersonCmd.Parameters.Add("$source", SqliteType.Integer);
+
+                foreach (var (srcPid, dstPid) in autoMerges)
+                {
+                    if (srcPid == dstPid) continue;
+                    pTarget.Value = dstPid;
+                    pSource.Value = srcPid;
+                    mergeFacesCmd.ExecuteNonQuery();
+
+                    pDelSource.Value = srcPid;
+                    delPersonCmd.ExecuteNonQuery();
+                }
+            }
+
+            using var assignCmd = conn.CreateCommand();
+            assignCmd.Transaction = tx;
+            assignCmd.CommandText = "UPDATE media_faces SET person_id = $pid WHERE id = $fid AND is_manual_override = 0;";
+            var pAssignPid = assignCmd.Parameters.Add("$pid", SqliteType.Integer);
+            var pAssignFid = assignCmd.Parameters.Add("$fid", SqliteType.Integer);
+
+            if (newPeople.Count > 0)
+            {
+                using var insertPersonCmd = conn.CreateCommand();
+                insertPersonCmd.Transaction = tx;
+                insertPersonCmd.CommandText = """
+                    INSERT INTO people (name, cover_face_id, is_hidden, created_at_utc)
+                    VALUES (NULL, $cover, 0, $now);
+                    SELECT last_insert_rowid();
+                    """;
+                var pCover = insertPersonCmd.Parameters.Add("$cover", SqliteType.Integer);
+                insertPersonCmd.Parameters.AddWithValue("$now", nowIso);
+
+                foreach (var np in newPeople)
+                {
+                    if (np.FaceIds.Count == 0) continue;
+                    pCover.Value = np.CoverFaceId;
+                    long newPid = Convert.ToInt64(insertPersonCmd.ExecuteScalar());
+                    pAssignPid.Value = newPid;
+                    foreach (long fid in np.FaceIds)
+                    {
+                        pAssignFid.Value = fid;
+                        assignCmd.ExecuteNonQuery();
+                    }
+                }
+            }
+
+            foreach (var (fid, pid) in existingAssignments)
+            {
+                pAssignPid.Value = pid;
+                pAssignFid.Value = fid;
+                assignCmd.ExecuteNonQuery();
+            }
+
+            if (coverUpdates.Count > 0)
+            {
+                using var coverCmd = conn.CreateCommand();
+                coverCmd.Transaction = tx;
+                coverCmd.CommandText = "UPDATE people SET cover_face_id = $cover WHERE id = $pid;";
+                var pCovFace = coverCmd.Parameters.Add("$cover", SqliteType.Integer);
+                var pCovPid = coverCmd.Parameters.Add("$pid", SqliteType.Integer);
+                foreach (var (pid, coverFid) in coverUpdates)
+                {
+                    pCovFace.Value = coverFid;
+                    pCovPid.Value = pid;
+                    coverCmd.ExecuteNonQuery();
+                }
+            }
+        });
+    }
+
     public List<MediaFaceRecord> GetAllFacesForClustering()
     {
         var list = new List<MediaFaceRecord>();
@@ -2854,11 +3210,14 @@ public sealed class VaultRepository
         return list;
     }
 
-    public List<PersonGroup> GetPeopleGroups(bool includeHidden = false)
+    public List<PersonGroup> GetPeopleGroups(bool includeHidden = false, bool includeSingletons = true)
     {
         var list = new List<PersonGroup>();
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
+        string havingClause = includeSingletons
+            ? "HAVING media_count > 0"
+            : "HAVING media_count >= 2 OR (p.name IS NOT NULL AND TRIM(p.name) != '') OR p.is_hidden = 1";
         cmd.CommandText = $"""
             SELECT p.id, p.name, p.cover_face_id, p.is_hidden, p.created_at_utc,
                    COUNT(DISTINCT m.id) AS media_count,
@@ -2882,7 +3241,7 @@ public sealed class VaultRepository
             INNER JOIN media_items m ON m.id = f.media_id AND m.trashed_at_utc IS NULL AND m.is_locked = 0
             WHERE {(includeHidden ? "1=1" : "p.is_hidden = 0")}
             GROUP BY p.id
-            HAVING media_count > 0
+            {havingClause}
             ORDER BY CASE WHEN p.name IS NOT NULL AND p.name != '' THEN 0 ELSE 1 END, media_count DESC, p.id ASC;
             """;
         using var r = cmd.ExecuteReader();
@@ -2977,24 +3336,37 @@ public sealed class VaultRepository
         cmd.ExecuteNonQuery();
     });
 
+    private const string PetQualityCondition = """
+        ((p.pet_kind IN ('dog', 'cat') AND p.confidence >= 0.58)
+         OR (p.pet_kind NOT IN ('dog', 'cat') AND p.confidence >= 0.65))
+        AND ((p.bbox_w = 0 AND p.bbox_h = 0)
+             OR ((p.bbox_w * p.bbox_h) >= 0.012 AND p.bbox_w >= 0.05 AND p.bbox_h >= 0.05))
+        """;
+
     public List<PetCategorySummary> GetPetCategorySummaries()
     {
         var list = new List<PetCategorySummary>();
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        string p2Quality = PetQualityCondition.Replace("p.", "p2.");
+        string m2NotScreenshot = ScreenshotMatchCondition.Replace("m.", "m2.");
+        cmd.CommandText = $"""
             SELECT p.pet_kind,
                    COUNT(DISTINCT m.id) AS media_count,
                    (SELECT m2.thumbnail_relative_path FROM media_pets p2
                     INNER JOIN media_items m2 ON m2.id = p2.media_id
                     WHERE p2.pet_kind = p.pet_kind AND p2.is_dismissed = 0
                       AND m2.trashed_at_utc IS NULL AND m2.is_locked = 0
+                      AND {p2Quality}
+                      AND NOT {m2NotScreenshot}
                       AND m2.thumbnail_relative_path IS NOT NULL
                     ORDER BY p2.confidence DESC
                     LIMIT 1) AS cover_thumb
             FROM media_pets p
             INNER JOIN media_items m ON m.id = p.media_id
             WHERE p.is_dismissed = 0 AND m.trashed_at_utc IS NULL AND m.is_locked = 0
+              AND {PetQualityCondition}
+              AND NOT {ScreenshotMatchCondition}
             GROUP BY p.pet_kind
             ORDER BY media_count DESC;
             """;
@@ -3015,11 +3387,13 @@ public sealed class VaultRepository
     {
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        cmd.CommandText = $"""
             SELECT COUNT(DISTINCT m.id)
             FROM media_pets p
             INNER JOIN media_items m ON m.id = p.media_id
-            WHERE p.is_dismissed = 0 AND m.trashed_at_utc IS NULL AND m.is_locked = 0;
+            WHERE p.is_dismissed = 0 AND m.trashed_at_utc IS NULL AND m.is_locked = 0
+              AND {PetQualityCondition}
+              AND NOT {ScreenshotMatchCondition};
             """;
         object? res = cmd.ExecuteScalar();
         return res is null || res == DBNull.Value ? 0 : Convert.ToInt32(res);
@@ -3039,7 +3413,9 @@ public sealed class VaultRepository
         cmd.CommandText = $"""
             SELECT DISTINCT {LightweightMediaColumns} FROM media_items m
             INNER JOIN media_pets p ON p.media_id = m.id
-            WHERE p.is_dismissed = 0 AND m.trashed_at_utc IS NULL AND m.is_locked = 0{kindSql}{searchSql}
+            WHERE p.is_dismissed = 0 AND m.trashed_at_utc IS NULL AND m.is_locked = 0
+              AND {PetQualityCondition}
+              AND NOT {ScreenshotMatchCondition}{kindSql}{searchSql}
             ORDER BY COALESCE(m.date_taken_utc, m.imported_at_utc) DESC
             LIMIT $limit;
             """;
@@ -3280,6 +3656,63 @@ public sealed class VaultRepository
         }
     });
 
+    public void SaveMediaOcrResultsBatch(IReadOnlyList<(long MediaId, string CleanedText, string NormalizedText, bool IsDocument)> batch)
+    {
+        if (batch.Count == 0)
+            return;
+
+        _factory.ExecuteWriteTransaction((conn, tx) =>
+        {
+            using var upd = conn.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = """
+                UPDATE media_items
+                SET ai_doc_scanned = 1,
+                    ocr_text = $ocr,
+                    ocr_text_normalized = $norm,
+                    is_document = CASE WHEN is_doc_manual_override = 1 THEN is_document ELSE $isDoc END
+                WHERE id = $id;
+                """;
+            var pUpdId = upd.Parameters.Add("$id", SqliteType.Integer);
+            var pUpdOcr = upd.Parameters.Add("$ocr", SqliteType.Text);
+            var pUpdNorm = upd.Parameters.Add("$norm", SqliteType.Text);
+            var pUpdIsDoc = upd.Parameters.Add("$isDoc", SqliteType.Integer);
+
+            using var delFts = conn.CreateCommand();
+            delFts.Transaction = tx;
+            delFts.CommandText = "DELETE FROM media_ocr_fts WHERE media_id = $id;";
+            var pDelId = delFts.Parameters.Add("$id", SqliteType.Integer);
+
+            using var insFts = conn.CreateCommand();
+            insFts.Transaction = tx;
+            insFts.CommandText = "INSERT INTO media_ocr_fts(media_id, ocr_text, ocr_text_normalized) VALUES ($id, $ocr, $norm);";
+            var pInsId = insFts.Parameters.Add("$id", SqliteType.Integer);
+            var pInsOcr = insFts.Parameters.Add("$ocr", SqliteType.Text);
+            var pInsNorm = insFts.Parameters.Add("$norm", SqliteType.Text);
+
+            foreach (var (mediaId, cleanedText, normalizedText, isDocument) in batch)
+            {
+                bool hasText = !string.IsNullOrWhiteSpace(cleanedText);
+                pUpdId.Value = mediaId;
+                pUpdOcr.Value = hasText ? cleanedText : DBNull.Value;
+                pUpdNorm.Value = !string.IsNullOrWhiteSpace(normalizedText) ? normalizedText : DBNull.Value;
+                pUpdIsDoc.Value = isDocument ? 1 : 0;
+                upd.ExecuteNonQuery();
+
+                pDelId.Value = mediaId;
+                delFts.ExecuteNonQuery();
+
+                if (hasText)
+                {
+                    pInsId.Value = mediaId;
+                    pInsOcr.Value = cleanedText;
+                    pInsNorm.Value = normalizedText;
+                    insFts.ExecuteNonQuery();
+                }
+            }
+        });
+    }
+
     public void SetMediaDocumentManualOverride(long mediaId, bool isDocument) => _factory.ExecuteWrite(conn =>
     {
         using var cmd = conn.CreateCommand();
@@ -3293,12 +3726,12 @@ public sealed class VaultRepository
     {
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        cmd.CommandText = $"""
             SELECT
-                SUM(CASE WHEN is_document = 1 THEN 1 ELSE 0 END),
-                SUM(CASE WHEN ocr_text IS NOT NULL AND TRIM(ocr_text) != '' THEN 1 ELSE 0 END)
-            FROM media_items
-            WHERE trashed_at_utc IS NULL AND is_locked = 0;
+                SUM(CASE WHEN m.is_document = 1 AND (m.is_doc_manual_override = 1 OR NOT {ScreenshotMatchCondition}) THEN 1 ELSE 0 END),
+                SUM(CASE WHEN m.ocr_text IS NOT NULL AND TRIM(m.ocr_text) != '' AND (m.is_doc_manual_override = 1 OR NOT {ScreenshotMatchCondition}) THEN 1 ELSE 0 END)
+            FROM media_items m
+            WHERE m.trashed_at_utc IS NULL AND m.is_locked = 0;
             """;
         using var r = cmd.ExecuteReader();
         if (!r.Read())
@@ -3315,10 +3748,12 @@ public sealed class VaultRepository
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
 
+        string notScreenshotSql = $"(m.is_doc_manual_override = 1 OR NOT {ScreenshotMatchCondition})";
+
         string filterSql = filterMode switch
         {
-            "has_text" => " AND m.ocr_text IS NOT NULL AND TRIM(m.ocr_text) != ''",
-            _ => " AND m.is_document = 1"
+            "has_text" => $" AND m.ocr_text IS NOT NULL AND TRIM(m.ocr_text) != '' AND {notScreenshotSql}",
+            _ => $" AND m.is_document = 1 AND {notScreenshotSql}"
         };
 
         string searchSql = string.Empty;

@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using ImageMagick;
 using LocalVault.Core.Configuration;
 using LocalVault.Core.Data;
@@ -29,7 +30,14 @@ public sealed class AiScanProgress
 /// </summary>
 public sealed class LocalAiScanService : IDisposable
 {
-    private const float FaceClusterThreshold = 0.42f;
+    private const float FaceClusterThreshold = 0.50f;
+    private const float CoreCentroidUpdateThreshold = 0.54f;
+    private const float ClusterMergeThreshold = 0.56f;
+    private const float SingletonMergeThreshold = 0.52f;
+    private const float AuxAttachThreshold = 0.48f;
+    private const float SamePhotoOverrideThreshold = 0.84f;
+    private const float CoreMinConfidence = 0.62f;
+    private const float CoreMinRelativeEdge = 0.055f;
 
     private readonly VaultPaths _paths;
     private readonly VaultRepository _repo;
@@ -121,221 +129,260 @@ public sealed class LocalAiScanService : IDisposable
                 _repo.ResetAiScanFlags(scanFaces && HasFaceModels, scanPets && HasPetModels);
             }
 
-            // Bước 1: Quét Thú cưng (YOLOv8n ~12 MB) — nạp xong giải phóng VRAM ngay trước khi nạp Face models!
-            if (scanPets && HasPetModels)
-            {
-                var pendingPets = LoadAllUnscannedForPets(ct);
-                if (pendingPets.Count > 0)
-                {
-                    using var petDetector = new YoloPetDetector(_paths.PetDetectorModelPath, preferGpu: true);
-                    providerLabel = petDetector.ProviderLabel;
-                    var scannedPetBatch = new List<long>(48);
+            bool doPets = scanPets && HasPetModels;
+            bool doFaces = scanFaces && HasFaceModels;
 
+            // Gộp Pets + People trong CÙNG 1 lượt đọc ảnh thumbnail + Prefetch song song (giảm 50% I/O HDD & giải mã MagickImage)
+            var workById = new Dictionary<long, (MediaItem Item, bool NeedPets, bool NeedFaces)>();
+            if (doPets)
+            {
+                foreach (var item in LoadAllUnscannedForPets(ct))
+                    workById[item.Id] = (item, true, false);
+            }
+            if (doFaces)
+            {
+                foreach (var item in LoadAllUnscannedForFaces(ct))
+                {
+                    if (workById.TryGetValue(item.Id, out var existing))
+                        workById[item.Id] = (existing.Item, existing.NeedPets, true);
+                    else
+                        workById[item.Id] = (item, false, true);
+                }
+            }
+
+            var workList = workById.Values.OrderBy(w => w.Item.Id).ToList();
+            bool anyPets = workList.Any(w => w.NeedPets);
+            bool anyFaces = workList.Any(w => w.NeedFaces);
+
+            if (workList.Count > 0)
+            {
+                using var petDetector = anyPets ? new YoloPetDetector(_paths.PetDetectorModelPath, preferGpu: true) : null;
+                using var faceDetector = anyFaces ? new ScrfdFaceDetector(_paths.FaceDetectorModelPath, preferGpu: true) : null;
+                using var faceRecognizer = anyFaces ? new ArcFaceRecognizer(_paths.FaceRecognizerModelPath, preferGpu: true) : null;
+
+                providerLabel = faceDetector?.ProviderLabel ?? petDetector?.ProviderLabel ?? "CPU";
+                if (anyFaces)
+                    Directory.CreateDirectory(_paths.FaceAvatarsDirectory);
+
+                string stageName = (anyPets && anyFaces) ? "PeoplePets" : (anyFaces ? "People" : "Pets");
+
+                var pendingFaceRecords = new List<MediaFaceRecord>(64);
+                var scannedFaceBatch = new List<long>(48);
+                var pendingPetRows = new List<(long MediaId, IReadOnlyList<MediaPetRecord> Pets)>(32);
+                var scannedPetBatch = new List<long>(48);
+
+                void FlushPendingDbBatch()
+                {
+                    if (pendingFaceRecords.Count == 0 && scannedFaceBatch.Count == 0
+                        && pendingPetRows.Count == 0 && scannedPetBatch.Count == 0)
+                        return;
+
+                    _repo.SaveAiScanResultsBatch(pendingFaceRecords, scannedFaceBatch, pendingPetRows, scannedPetBatch);
+                    pendingFaceRecords.Clear();
+                    scannedFaceBatch.Clear();
+                    pendingPetRows.Clear();
+                    scannedPetBatch.Clear();
+                }
+
+                // Hàng đợi Prefetch giới hạn 10 ảnh thumbnail (~6–8 MB RAM), 1 luồng đọc tuần tự tối ưu đầu từ HDD cơ
+                var channel = Channel.CreateBounded<PreloadedAiItem>(new BoundedChannelOptions(10)
+                {
+                    SingleWriter = true,
+                    SingleReader = true,
+                    FullMode = BoundedChannelFullMode.Wait
+                });
+
+                var producerTask = Task.Factory.StartNew(async () =>
+                {
+                    try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; } catch { }
                     try
                     {
-                        for (int i = 0; i < pendingPets.Count; i++)
+                        foreach (var w in workList)
                         {
                             ct.ThrowIfCancellationRequested();
                             while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
                             {
-                                if (scannedPetBatch.Count > 0)
-                                {
-                                    _repo.MarkMediaPetsScannedBatch(scannedPetBatch);
-                                    scannedPetBatch.Clear();
-                                }
-                                await Task.Delay(120, ct).ConfigureAwait(false);
+                                await Task.Delay(150, ct).ConfigureAwait(false);
                             }
-                            var item = pendingPets[i];
 
-                            Publish(new AiScanProgress
-                            {
-                                IsRunning = true,
-                                StageName = "Pets",
-                                ProviderLabel = providerLabel,
-                                Processed = i,
-                                Total = pendingPets.Count,
-                                FacesFound = facesFound,
-                                PetsFound = petsFound,
-                                CurrentItemName = item.OriginalFileName
-                            });
+                            MagickImage? img = null;
+                            byte[]? rgb = null;
+                            int imgW = 0, imgH = 0;
+                            bool transientIo = false;
+                            bool decodeError = false;
 
-                            bool canMarkScanned = false;
                             try
                             {
-                                using var img = LoadImageForAi(item, out bool transientIoMissing);
+                                img = LoadImageForAi(w.Item, out transientIo);
                                 if (img is not null)
                                 {
-                                    byte[] rgb = ExtractRgbBytes(img, out int w, out int h);
-                                    var detected = petDetector.Detect(rgb, w, h, confidenceThreshold: 0.42f);
+                                    rgb = ExtractRgbBytes(img, out imgW, out imgH);
+                                    if (!w.NeedFaces)
+                                    {
+                                        img.Dispose();
+                                        img = null;
+                                    }
+                                }
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                            {
+                                img?.Dispose();
+                                img = null;
+                                transientIo = true;
+                            }
+                            catch
+                            {
+                                img?.Dispose();
+                                img = null;
+                                decodeError = true;
+                            }
+
+                            var preloaded = new PreloadedAiItem(w.Item, w.NeedPets, w.NeedFaces, img, rgb, imgW, imgH, transientIo, decodeError);
+                            try
+                            {
+                                await channel.Writer.WriteAsync(preloaded, ct).ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                preloaded.ImageForAvatar?.Dispose();
+                                throw;
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) { }
+                    finally
+                    {
+                        channel.Writer.TryComplete();
+                    }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+
+                try
+                {
+                    int processed = 0;
+                    await foreach (var entry in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+                    {
+                        using var avatarImg = entry.ImageForAvatar;
+                        ct.ThrowIfCancellationRequested();
+
+                        while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
+                        {
+                            FlushPendingDbBatch();
+                            await Task.Delay(150, ct).ConfigureAwait(false);
+                        }
+
+                        Publish(new AiScanProgress
+                        {
+                            IsRunning = true,
+                            StageName = stageName,
+                            ProviderLabel = providerLabel,
+                            Processed = processed,
+                            Total = workList.Count,
+                            FacesFound = facesFound,
+                            PetsFound = petsFound,
+                            CurrentItemName = entry.Item.OriginalFileName
+                        });
+
+                        bool canMarkScanned = false;
+                        if (entry.RgbPixels is not null && entry.Width > 0 && entry.Height > 0)
+                        {
+                            try
+                            {
+                                if (entry.NeedPets && petDetector is not null && !DocumentOcrService.IsLikelyScreenshot(entry.Item))
+                                {
+                                    var detected = petDetector.Detect(entry.RgbPixels, entry.Width, entry.Height, confidenceThreshold: 0.58f);
                                     if (detected.Count > 0)
                                     {
                                         var records = detected.Select(d => new MediaPetRecord
                                         {
-                                            MediaId = item.Id,
+                                            MediaId = entry.Item.Id,
                                             PetKind = d.PetKind,
                                             Confidence = d.Confidence,
-                                            BboxX = d.X1 / w,
-                                            BboxY = d.Y1 / h,
-                                            BboxW = (d.X2 - d.X1) / w,
-                                            BboxH = (d.Y2 - d.Y1) / h
+                                            BboxX = d.X1 / entry.Width,
+                                            BboxY = d.Y1 / entry.Height,
+                                            BboxW = (d.X2 - d.X1) / entry.Width,
+                                            BboxH = (d.Y2 - d.Y1) / entry.Height
                                         }).ToList();
-
-                                        _repo.InsertMediaPets(item.Id, records);
+                                        pendingPetRows.Add((entry.Item.Id, records));
                                         petsFound += records.Count;
                                     }
-                                    canMarkScanned = true;
                                 }
-                                else if (!transientIoMissing)
+
+                                if (entry.NeedFaces && faceDetector is not null && faceRecognizer is not null)
                                 {
-                                    // Video chưa có thumbnail hoặc định dạng không hỗ trợ decode trực tiếp -> đánh dấu đã xét qua
-                                    canMarkScanned = item.MediaType != MediaKind.Video;
+                                    var faces = faceDetector.Detect(entry.RgbPixels, entry.Width, entry.Height, scoreThreshold: 0.58f);
+                                    int faceIdx = 0;
+                                    foreach (var face in faces)
+                                    {
+                                        // Bỏ qua mặt quá nhỏ/mờ ngoài nền (< 24px trên khung thumbnail) hoặc landmark lệch/góc nghiêng cực đoan
+                                        if (face.Width < 24 || face.Height < 24 || !face.HasValidLandmarkGeometry())
+                                            continue;
+
+                                        float[] emb = faceRecognizer.ExtractEmbedding(entry.RgbPixels, entry.Width, entry.Height, face);
+                                        string? avatarRel = avatarImg is not null
+                                            ? SaveFaceAvatar(avatarImg, face, entry.Item.Id, faceIdx++)
+                                            : null;
+
+                                        pendingFaceRecords.Add(new MediaFaceRecord
+                                        {
+                                            MediaId = entry.Item.Id,
+                                            BboxX = face.X1 / entry.Width,
+                                            BboxY = face.Y1 / entry.Height,
+                                            BboxW = face.Width / entry.Width,
+                                            BboxH = face.Height / entry.Height,
+                                            Confidence = face.Score,
+                                            Embedding = emb,
+                                            AvatarRelativePath = avatarRel
+                                        });
+                                        facesFound++;
+                                    }
                                 }
+
+                                canMarkScanned = true;
                             }
                             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                             {
-                                // Lỗi I/O tạm thời (file đang bị khóa / ổ đĩa bận) -> giữ = 0 để tự quét bù lần sau!
                                 canMarkScanned = false;
                             }
                             catch
                             {
-                                // Bỏ qua tệp lỗi giải mã định dạng đơn lẻ, tránh kẹt lặp vô hạn
                                 canMarkScanned = true;
                             }
-
-                            if (canMarkScanned)
-                            {
-                                scannedPetBatch.Add(item.Id);
-                                if (scannedPetBatch.Count >= 40)
-                                {
-                                    _repo.MarkMediaPetsScannedBatch(scannedPetBatch);
-                                    scannedPetBatch.Clear();
-                                }
-                            }
                         }
-                    }
-                    finally
-                    {
-                        if (scannedPetBatch.Count > 0)
+                        else if (entry.DecodeError)
                         {
-                            try { _repo.MarkMediaPetsScannedBatch(scannedPetBatch); } catch { }
-                            scannedPetBatch.Clear();
+                            canMarkScanned = true;
                         }
+                        else if (!entry.TransientIoMissing)
+                        {
+                            canMarkScanned = true;
+                        }
+
+                        if (canMarkScanned)
+                        {
+                            if (entry.NeedPets) scannedPetBatch.Add(entry.Item.Id);
+                            if (entry.NeedFaces) scannedFaceBatch.Add(entry.Item.Id);
+
+                            if (scannedPetBatch.Count >= 40 || scannedFaceBatch.Count >= 40 || pendingFaceRecords.Count >= 48)
+                                FlushPendingDbBatch();
+                        }
+
+                        processed++;
                     }
+
+                    await producerTask.ConfigureAwait(false);
+                }
+                finally
+                {
+                    // Giải phóng toàn bộ ảnh còn tồn trong channel nếu bị hủy giữa chừng
+                    while (channel.Reader.TryRead(out var leftover))
+                        leftover.ImageForAvatar?.Dispose();
+
+                    try { FlushPendingDbBatch(); } catch { }
                 }
             }
 
-            // Bước 2: Quét & trích xuất đặc trưng khuôn mặt (SCRFD-500MF + MobileFaceNet ~16 MB)
-            if (scanFaces && HasFaceModels)
+            if (doFaces)
             {
-                var pendingFaces = LoadAllUnscannedForFaces(ct);
-                if (pendingFaces.Count > 0)
-                {
-                    using var faceDetector = new ScrfdFaceDetector(_paths.FaceDetectorModelPath, preferGpu: true);
-                    using var faceRecognizer = new ArcFaceRecognizer(_paths.FaceRecognizerModelPath, preferGpu: true);
-                    providerLabel = faceDetector.ProviderLabel;
-
-                    Directory.CreateDirectory(_paths.FaceAvatarsDirectory);
-                    var scannedFaceBatch = new List<long>(48);
-
-                    try
-                    {
-                        for (int i = 0; i < pendingFaces.Count; i++)
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
-                            {
-                                if (scannedFaceBatch.Count > 0)
-                                {
-                                    _repo.MarkMediaFacesScannedBatch(scannedFaceBatch);
-                                    scannedFaceBatch.Clear();
-                                }
-                                await Task.Delay(120, ct).ConfigureAwait(false);
-                            }
-                            var item = pendingFaces[i];
-
-                            Publish(new AiScanProgress
-                            {
-                                IsRunning = true,
-                                StageName = "People",
-                                ProviderLabel = providerLabel,
-                                Processed = i,
-                                Total = pendingFaces.Count,
-                                FacesFound = facesFound,
-                                PetsFound = petsFound,
-                                CurrentItemName = item.OriginalFileName
-                            });
-
-                            bool canMarkScanned = false;
-                            try
-                            {
-                                using var img = LoadImageForAi(item, out bool transientIoMissing);
-                                if (img is not null)
-                                {
-                                    byte[] rgb = ExtractRgbBytes(img, out int w, out int h);
-                                    var faces = faceDetector.Detect(rgb, w, h, scoreThreshold: 0.52f);
-
-                                    foreach (var face in faces)
-                                    {
-                                        // Bỏ qua mặt quá nhỏ/mờ ngoài nền (< 22px trên khung thumbnail)
-                                        if (face.Width < 22 || face.Height < 22)
-                                            continue;
-
-                                        float[] emb = faceRecognizer.ExtractEmbedding(rgb, w, h, face);
-                                        long faceId = _repo.InsertMediaFace(new MediaFaceRecord
-                                        {
-                                            MediaId = item.Id,
-                                            BboxX = face.X1 / w,
-                                            BboxY = face.Y1 / h,
-                                            BboxW = face.Width / w,
-                                            BboxH = face.Height / h,
-                                            Confidence = face.Score,
-                                            Embedding = emb
-                                        });
-
-                                        string? avatarRel = SaveFaceAvatar(img, face, faceId);
-                                        if (!string.IsNullOrEmpty(avatarRel))
-                                            _repo.UpdateFaceAvatarPath(faceId, avatarRel);
-
-                                        facesFound++;
-                                    }
-                                    canMarkScanned = true;
-                                }
-                                else if (!transientIoMissing)
-                                {
-                                    canMarkScanned = item.MediaType != MediaKind.Video;
-                                }
-                            }
-                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                            {
-                                canMarkScanned = false;
-                            }
-                            catch
-                            {
-                                // Bỏ qua tệp lỗi giải mã đơn lẻ
-                                canMarkScanned = true;
-                            }
-
-                            if (canMarkScanned)
-                            {
-                                scannedFaceBatch.Add(item.Id);
-                                if (scannedFaceBatch.Count >= 40)
-                                {
-                                    _repo.MarkMediaFacesScannedBatch(scannedFaceBatch);
-                                    scannedFaceBatch.Clear();
-                                }
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        if (scannedFaceBatch.Count > 0)
-                        {
-                            try { _repo.MarkMediaFacesScannedBatch(scannedFaceBatch); } catch { }
-                            scannedFaceBatch.Clear();
-                        }
-                    }
-                }
-
                 // Bước 3: Gom nhóm khuôn mặt bằng Cosine Similarity (tôn trọng 100% chỉnh sửa thủ công)
                 Publish(new AiScanProgress
                 {
@@ -397,93 +444,385 @@ public sealed class LocalAiScanService : IDisposable
         await Task.CompletedTask;
     }
 
+    private sealed class FaceClusterState
+    {
+        public long? ExistingPersonId { get; set; }
+        public bool IsProtected { get; set; }
+        public double[] WeightedSum { get; }
+        public float[] Centroid { get; set; }
+        public HashSet<long> MediaIds { get; } = new();
+        public List<long> NewlyAssignedFaceIds { get; } = new();
+        public int TotalFaceCount { get; set; }
+        public long BestCoverFaceId { get; set; }
+        public float BestCoverScore { get; set; }
+        public bool CoverChanged { get; set; }
+
+        public FaceClusterState(int dim)
+        {
+            WeightedSum = new double[dim];
+            Centroid = Array.Empty<float>();
+        }
+    }
+
+    private static float ComputeFaceQuality(MediaFaceRecord f)
+    {
+        float area = MathF.Max(0f, f.BboxW * f.BboxH);
+        float sizeFactor = Math.Clamp(area * 22f, 0.08f, 1.0f);
+        float confFactor = Math.Clamp(f.Confidence, 0.1f, 1.0f);
+        return sizeFactor * confFactor * confFactor;
+    }
+
+    private static bool IsCoreQualityFace(MediaFaceRecord f) =>
+        f.Confidence >= CoreMinConfidence && f.BboxW >= CoreMinRelativeEdge && f.BboxH >= CoreMinRelativeEdge;
+
+    private static bool HasSamePhotoConflict(HashSet<long> a, HashSet<long> b, float similarity)
+    {
+        if (similarity >= 0.80f || a.Count == 0 || b.Count == 0)
+            return false;
+
+        var smaller = a.Count <= b.Count ? a : b;
+        var larger = ReferenceEquals(smaller, a) ? b : a;
+        int overlap = 0;
+        foreach (long mid in smaller)
+        {
+            if (larger.Contains(mid))
+                overlap++;
+        }
+
+        if (overlap == 0)
+            return false;
+
+        // Hai cụm xuất hiện chung trong >= 2 ảnh (hoặc > 8% số ảnh của cụm nhỏ) rất có thể là 2 người thân/bạn bè hay chụp chung
+        return overlap >= 2 || (double)overlap / smaller.Count > 0.08;
+    }
+
     /// <summary>
-    /// Gom nhóm tăng dần dựa trên tâm cụm (Centroid Cosine Similarity) với ngưỡng 0.42 chuẩn cho MobileFaceNet:
-    /// - Giữ nguyên toàn bộ khuôn mặt đã gán thủ công hoặc đã có nhóm.
-    /// - Mỗi khuôn mặt mới so sánh với tâm cụm các nhóm hiện có -> trùng >= 0.42 thì gom vào, ngược lại tạo nhóm Người mới.
+    /// Đặt lại toàn bộ phân nhóm tự động (giữ nguyên 100% người đã đặt tên, người ẩn, mặt đã gán/gộp thủ công)
+    /// và chạy lại thuật toán gom nhóm 3 pha trên các vector đặc trưng có sẵn (~1 giây, không cần quét lại ảnh).
     /// </summary>
-    public int ClusterUnassignedFaces(float similarityThreshold = FaceClusterThreshold)
+    public (int AssignedFaces, int MergedGroups) ReclusterAllAutoFaces()
+    {
+        if (IsRunning)
+            return (0, 0);
+
+        _repo.ResetAutoFaceAssignmentsForRecluster();
+        return ClusterUnassignedFacesDetailed();
+    }
+
+    /// <summary>
+    /// Gom nhóm khuôn mặt 3 pha có ràng buộc Cannot-Link (cùng ảnh) + tâm cụm có trọng số chất lượng + gộp cụm hội tụ:
+    /// - Pha 1: Gán khuôn mặt rõ (Core) ở ngưỡng chặt 0.50, chỉ cập nhật tâm cụm khi trùng >= 0.54 (tránh trôi tâm cụm).
+    /// - Pha 2: Gộp lặp các cụm tự động đã hội tụ (tâm cụm >= 0.56, nhóm 1 mặt >= 0.52) có kiểm tra xung đột cùng-ảnh.
+    /// - Pha 3: Đính kèm mặt nhỏ/mờ (Aux) vào cụm gần nhất (>= 0.48) mà không làm lệch tâm cụm; không tạo nhóm rác cho mặt nhiễu.
+    /// Toàn bộ ghi xuống SQLite trong 1 transaction duy nhất.
+    /// </summary>
+    public int ClusterUnassignedFaces(float similarityThreshold = FaceClusterThreshold) =>
+        ClusterUnassignedFacesDetailed(similarityThreshold).AssignedFaces;
+
+    public (int AssignedFaces, int MergedGroups) ClusterUnassignedFacesDetailed(float similarityThreshold = FaceClusterThreshold)
     {
         var allFaces = _repo.GetAllFacesForClustering();
         if (allFaces.Count == 0)
-            return 0;
+            return (0, 0);
 
-        // Xây dựng tâm cụm cho các nhóm người đã tồn tại
-        var clusterSums = new Dictionary<long, double[]>();
-        var clusterCounts = new Dictionary<long, int>();
+        int dim = allFaces.FirstOrDefault(f => f.Embedding.Length > 0)?.Embedding.Length ?? 0;
+        if (dim == 0)
+            return (0, 0);
 
+        var protectedPids = _repo.GetProtectedPersonIds();
+        var clusterByPid = new Dictionary<long, FaceClusterState>();
+        var clusters = new List<FaceClusterState>();
+
+        // 1. Khôi phục trạng thái tâm cụm có trọng số từ các nhóm người đã có trong DB
         foreach (var f in allFaces)
         {
-            if (!f.PersonId.HasValue || f.Embedding.Length == 0)
+            if (!f.PersonId.HasValue || f.Embedding.Length != dim)
                 continue;
 
             long pid = f.PersonId.Value;
-            if (!clusterSums.TryGetValue(pid, out var sum))
+            if (!clusterByPid.TryGetValue(pid, out var state))
             {
-                sum = new double[f.Embedding.Length];
-                clusterSums[pid] = sum;
-                clusterCounts[pid] = 0;
+                state = new FaceClusterState(dim)
+                {
+                    ExistingPersonId = pid,
+                    IsProtected = protectedPids.Contains(pid)
+                };
+                clusterByPid[pid] = state;
+                clusters.Add(state);
             }
-            for (int i = 0; i < f.Embedding.Length; i++)
-                sum[i] += f.Embedding[i];
-            clusterCounts[pid]++;
+
+            float q = ComputeFaceQuality(f);
+            for (int i = 0; i < dim; i++)
+                state.WeightedSum[i] += f.Embedding[i] * q;
+            state.MediaIds.Add(f.MediaId);
+            state.TotalFaceCount++;
+            if (q > state.BestCoverScore)
+            {
+                state.BestCoverScore = q;
+                state.BestCoverFaceId = f.Id;
+            }
         }
 
-        var centroids = new Dictionary<long, float[]>();
-        foreach (var kv in clusterSums)
-        {
-            centroids[kv.Key] = NormalizeDoubleToFloat(kv.Value);
-        }
+        foreach (var c in clusters)
+            c.Centroid = NormalizeDoubleToFloat(c.WeightedSum);
 
-        // Gán các khuôn mặt chưa có nhóm (ưu tiên khuôn mặt rõ, diện tích lớn trước làm hạt giống tâm cụm tốt nhất!)
         var unassigned = allFaces
-            .Where(f => !f.PersonId.HasValue && !f.IsManualOverride && f.Embedding.Length > 0)
-            .OrderByDescending(f => f.BboxW * f.BboxH * f.Confidence)
+            .Where(f => !f.PersonId.HasValue && !f.IsManualOverride && f.Embedding.Length == dim)
+            .ToList();
+
+        var coreUnassigned = unassigned
+            .Where(IsCoreQualityFace)
+            .OrderByDescending(ComputeFaceQuality)
+            .ToList();
+
+        var auxUnassigned = unassigned
+            .Where(f => !IsCoreQualityFace(f))
+            .OrderByDescending(ComputeFaceQuality)
             .ToList();
 
         int assignedCount = 0;
-        foreach (var face in unassigned)
+        float coreUpdateThreshold = MathF.Max(similarityThreshold + 0.04f, CoreCentroidUpdateThreshold);
+
+        // 2. Pha 1: Gom nhóm khuôn mặt chất lượng tốt (Core) với ràng buộc Cannot-Link (cùng ảnh)
+        foreach (var face in coreUnassigned)
         {
-            long? bestPersonId = null;
+            float q = ComputeFaceQuality(face);
+            FaceClusterState? bestCluster = null;
             float bestSim = similarityThreshold;
 
-            foreach (var kv in centroids)
+            foreach (var c in clusters)
             {
-                float sim = ArcFaceRecognizer.CosineSimilarity(face.Embedding, kv.Value);
-                if (sim >= bestSim)
-                {
-                    bestSim = sim;
-                    bestPersonId = kv.Key;
-                }
+                float sim = ArcFaceRecognizer.CosineSimilarity(face.Embedding, c.Centroid);
+                if (sim < bestSim)
+                    continue;
+                if (c.MediaIds.Contains(face.MediaId) && sim < SamePhotoOverrideThreshold)
+                    continue;
+
+                bestSim = sim;
+                bestCluster = c;
             }
 
-            if (bestPersonId.HasValue)
+            if (bestCluster is not null)
             {
-                long pid = bestPersonId.Value;
-                _repo.AssignFaceToPerson(face.Id, pid, isManual: false);
+                bestCluster.NewlyAssignedFaceIds.Add(face.Id);
+                bestCluster.MediaIds.Add(face.MediaId);
+                bestCluster.TotalFaceCount++;
 
-                var sum = clusterSums[pid];
-                for (int i = 0; i < face.Embedding.Length; i++)
-                    sum[i] += face.Embedding[i];
-                clusterCounts[pid]++;
-                centroids[pid] = NormalizeDoubleToFloat(sum);
+                // Chỉ cập nhật tâm cụm khi khuôn mặt đủ khớp, tránh ảnh góc nghiêng làm trôi tâm cụm
+                if (bestSim >= coreUpdateThreshold)
+                {
+                    for (int i = 0; i < dim; i++)
+                        bestCluster.WeightedSum[i] += face.Embedding[i] * q;
+                    bestCluster.Centroid = NormalizeDoubleToFloat(bestCluster.WeightedSum);
+                }
+
+                if (q > bestCluster.BestCoverScore && !bestCluster.IsProtected)
+                {
+                    bestCluster.BestCoverScore = q;
+                    bestCluster.BestCoverFaceId = face.Id;
+                    bestCluster.CoverChanged = true;
+                }
             }
             else
             {
-                long newPid = _repo.CreatePerson(name: null, coverFaceId: face.Id);
-                _repo.AssignFaceToPerson(face.Id, newPid, isManual: false);
-
-                var sum = new double[face.Embedding.Length];
-                for (int i = 0; i < face.Embedding.Length; i++)
-                    sum[i] = face.Embedding[i];
-                clusterSums[newPid] = sum;
-                clusterCounts[newPid] = 1;
-                centroids[newPid] = ArcFaceRecognizer.L2Normalize(face.Embedding);
+                var created = new FaceClusterState(dim)
+                {
+                    ExistingPersonId = null,
+                    IsProtected = false,
+                    TotalFaceCount = 1,
+                    BestCoverFaceId = face.Id,
+                    BestCoverScore = q
+                };
+                for (int i = 0; i < dim; i++)
+                    created.WeightedSum[i] = face.Embedding[i] * q;
+                created.Centroid = ArcFaceRecognizer.L2Normalize(face.Embedding);
+                created.MediaIds.Add(face.MediaId);
+                created.NewlyAssignedFaceIds.Add(face.Id);
+                clusters.Add(created);
             }
+
             assignedCount++;
         }
 
-        return assignedCount;
+        // 3. Pha 2: Gộp lặp các cụm đã hội tụ (Agglomerative Merge) với ma trận tương đồng O(C² + M·C)
+        var autoMerges = new List<(long SourcePersonId, long TargetPersonId)>();
+        int mergeCount = 0;
+
+        if (clusters.Count > 1)
+        {
+            clusters.Sort((a, b) =>
+            {
+                int protCmp = b.IsProtected.CompareTo(a.IsProtected);
+                return protCmp != 0 ? protCmp : b.TotalFaceCount.CompareTo(a.TotalFaceCount);
+            });
+
+            int n = clusters.Count;
+            var active = new bool[n];
+            Array.Fill(active, true);
+            var simMatrix = new float[n * n];
+
+            for (int i = 0; i < n; i++)
+            {
+                var ci = clusters[i].Centroid;
+                int row = i * n;
+                for (int j = i + 1; j < n; j++)
+                {
+                    float s = ArcFaceRecognizer.CosineSimilarity(ci, clusters[j].Centroid);
+                    simMatrix[row + j] = s;
+                    simMatrix[j * n + i] = s;
+                }
+            }
+
+            while (true)
+            {
+                int bestI = -1, bestJ = -1;
+                float bestPairSim = -1f;
+
+                for (int i = 0; i < n; i++)
+                {
+                    if (!active[i]) continue;
+                    var ci = clusters[i];
+                    int row = i * n;
+                    for (int j = i + 1; j < n; j++)
+                    {
+                        if (!active[j]) continue;
+                        float sim = simMatrix[row + j];
+                        if (sim < SingletonMergeThreshold || sim <= bestPairSim)
+                            continue;
+
+                        var cj = clusters[j];
+                        // Không bao giờ tự động gộp 2 nhóm đã được người dùng đặt tên / chỉnh sửa thủ công / ẩn với nhau
+                        if (ci.IsProtected && cj.IsProtected)
+                            continue;
+
+                        bool isSingletonRescue = (ci.TotalFaceCount >= 2 && cj.TotalFaceCount == 1)
+                            || (cj.TotalFaceCount >= 2 && ci.TotalFaceCount == 1);
+                        float requiredThreshold = isSingletonRescue ? SingletonMergeThreshold : ClusterMergeThreshold;
+                        if (sim < requiredThreshold)
+                            continue;
+
+                        if (HasSamePhotoConflict(ci.MediaIds, cj.MediaIds, sim))
+                            continue;
+
+                        bestPairSim = sim;
+                        bestI = i;
+                        bestJ = j;
+                    }
+                }
+
+                if (bestI < 0 || bestJ < 0)
+                    break;
+
+                // Luôn giữ nhóm được bảo vệ (hoặc nhiều mặt hơn) làm đích
+                int targetIdx = bestI;
+                int sourceIdx = bestJ;
+                var target = clusters[targetIdx];
+                var source = clusters[sourceIdx];
+                if ((!target.IsProtected && source.IsProtected)
+                    || (target.IsProtected == source.IsProtected && source.TotalFaceCount > target.TotalFaceCount))
+                {
+                    (targetIdx, sourceIdx) = (sourceIdx, targetIdx);
+                    (target, source) = (source, target);
+                }
+
+                for (int k = 0; k < dim; k++)
+                    target.WeightedSum[k] += source.WeightedSum[k];
+                target.Centroid = NormalizeDoubleToFloat(target.WeightedSum);
+                target.MediaIds.UnionWith(source.MediaIds);
+                target.TotalFaceCount += source.TotalFaceCount;
+                target.NewlyAssignedFaceIds.AddRange(source.NewlyAssignedFaceIds);
+
+                if (source.BestCoverScore > target.BestCoverScore && !target.IsProtected)
+                {
+                    target.BestCoverScore = source.BestCoverScore;
+                    target.BestCoverFaceId = source.BestCoverFaceId;
+                    target.CoverChanged = true;
+                }
+
+                if (source.ExistingPersonId.HasValue)
+                {
+                    if (target.ExistingPersonId.HasValue)
+                    {
+                        autoMerges.Add((source.ExistingPersonId.Value, target.ExistingPersonId.Value));
+                    }
+                    else
+                    {
+                        target.ExistingPersonId = source.ExistingPersonId;
+                        target.CoverChanged = true;
+                    }
+                }
+
+                active[sourceIdx] = false;
+                mergeCount++;
+
+                // Chỉ tính lại 1 hàng/cột của targetIdx trong ma trận tương đồng (~0.1ms)
+                var tCent = target.Centroid;
+                int tRow = targetIdx * n;
+                for (int k = 0; k < n; k++)
+                {
+                    if (!active[k] || k == targetIdx) continue;
+                    float s = ArcFaceRecognizer.CosineSimilarity(tCent, clusters[k].Centroid);
+                    simMatrix[tRow + k] = s;
+                    simMatrix[k * n + targetIdx] = s;
+                }
+            }
+
+            clusters = clusters.Where((_, idx) => active[idx]).ToList();
+        }
+
+        // 4. Pha 3: Đính kèm khuôn mặt chất lượng trung bình/nhỏ (Aux) vào cụm có sẵn (KHÔNG làm lệch tâm cụm)
+        float auxThreshold = MathF.Min(similarityThreshold, AuxAttachThreshold);
+        foreach (var face in auxUnassigned)
+        {
+            FaceClusterState? bestCluster = null;
+            float bestSim = auxThreshold;
+
+            foreach (var c in clusters)
+            {
+                float sim = ArcFaceRecognizer.CosineSimilarity(face.Embedding, c.Centroid);
+                if (sim < bestSim)
+                    continue;
+                if (c.MediaIds.Contains(face.MediaId) && sim < SamePhotoOverrideThreshold)
+                    continue;
+
+                bestSim = sim;
+                bestCluster = c;
+            }
+
+            if (bestCluster is not null)
+            {
+                bestCluster.NewlyAssignedFaceIds.Add(face.Id);
+                bestCluster.MediaIds.Add(face.MediaId);
+                bestCluster.TotalFaceCount++;
+                assignedCount++;
+            }
+            // Mặt nhỏ/mờ không khớp bất kỳ ai sẽ KHÔNG tạo nhóm rác 1 ảnh
+        }
+
+        // 5. Ghi toàn bộ kết quả xuống SQLite trong DUY NHẤT 1 transaction
+        var newPeople = new List<VaultRepository.NewPersonClusterBatch>();
+        var existingAssignments = new List<(long FaceId, long PersonId)>();
+        var coverUpdates = new List<(long PersonId, long CoverFaceId)>();
+
+        foreach (var c in clusters)
+        {
+            if (c.ExistingPersonId.HasValue)
+            {
+                long pid = c.ExistingPersonId.Value;
+                foreach (long fid in c.NewlyAssignedFaceIds)
+                    existingAssignments.Add((fid, pid));
+                if (c.CoverChanged && c.BestCoverFaceId > 0)
+                    coverUpdates.Add((pid, c.BestCoverFaceId));
+            }
+            else if (c.NewlyAssignedFaceIds.Count > 0)
+            {
+                long coverId = c.BestCoverFaceId > 0 ? c.BestCoverFaceId : c.NewlyAssignedFaceIds[0];
+                newPeople.Add(new VaultRepository.NewPersonClusterBatch(coverId, c.NewlyAssignedFaceIds));
+            }
+        }
+
+        _repo.ApplyFaceClusteringBatch(autoMerges, newPeople, existingAssignments, coverUpdates);
+        return (assignedCount, mergeCount);
     }
 
     private List<MediaItem> LoadAllUnscannedForPets(CancellationToken ct)
@@ -548,7 +887,17 @@ public sealed class LocalAiScanService : IDisposable
             return null;
         }
 
-        // Video chưa kịp sinh thumbnail (ví dụ PhoneStore.Thumbnail đang xử lý nền) -> chờ quét bù ở đợt sau
+        // Video chỉ có âm thanh (width/height = 0, ví dụ audioclip-*.mp4) hoặc đã nhập quá 10 phút
+        // mà vẫn không có thumbnail -> không có khung hình để nhận diện, đánh dấu hoàn tất để không lặp vô hạn!
+        bool hasNoVideoFrames = item.Width <= 0 && item.Height <= 0;
+        bool thumbPermanentlyMissing = (DateTime.UtcNow - item.ImportedAtUtc) > TimeSpan.FromMinutes(10);
+        if (hasNoVideoFrames || thumbPermanentlyMissing)
+        {
+            transientIoMissing = false;
+            return null;
+        }
+
+        // Video vừa mới nhập/đồng bộ chưa kịp sinh thumbnail -> chờ quét bù ở đợt sau
         transientIoMissing = true;
         return null;
     }
@@ -561,7 +910,18 @@ public sealed class LocalAiScanService : IDisposable
         return pixels.ToByteArray(PixelMapping.RGB) ?? Array.Empty<byte>();
     }
 
-    private string? SaveFaceAvatar(MagickImage sourceImg, DetectedFace face, long faceId)
+    private sealed record PreloadedAiItem(
+        MediaItem Item,
+        bool NeedPets,
+        bool NeedFaces,
+        MagickImage? ImageForAvatar,
+        byte[]? RgbPixels,
+        int Width,
+        int Height,
+        bool TransientIoMissing,
+        bool DecodeError);
+
+    private string? SaveFaceAvatar(MagickImage sourceImg, DetectedFace face, long mediaId, int faceIndex)
     {
         try
         {
@@ -584,7 +944,7 @@ public sealed class LocalAiScanService : IDisposable
             clone.Format = MagickFormat.WebP;
             clone.Quality = 82;
 
-            string rel = $"thumbnails/faces/face_{faceId}.webp";
+            string rel = $"thumbnails/faces/face_{mediaId}_{faceIndex}_{Guid.NewGuid().ToString("N")[..6]}.webp";
             string full = _paths.ToFullPath(rel);
             string? dir = Path.GetDirectoryName(full);
             if (!string.IsNullOrEmpty(dir))

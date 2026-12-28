@@ -127,11 +127,72 @@ public sealed partial class DocumentOcrService : IDisposable
         }
     }
 
+    public static bool IsScreenshotFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            return false;
+
+        string lower = fileName.Trim().ToLowerInvariant();
+        return lower.Contains("screenshot")
+            || lower.Contains("screen shot")
+            || lower.Contains("screen_shot")
+            || lower.Contains("screencap")
+            || lower.Contains("scrcpy")
+            || lower.StartsWith("snip")
+            || lower.StartsWith("capture")
+            || lower.Contains("anh chup man hinh")
+            || lower.Contains("ảnh chụp màn hình");
+    }
+
+    /// <summary>
+    /// Nhận diện ảnh chụp màn hình đa tín hiệu: tên tệp chuẩn + thiếu EXIF camera kết hợp tỷ lệ màn hình điện thoại (>= 1.85)
+    /// hoặc ảnh PNG không EXIF đúng độ phân giải màn hình phổ biến (iPhone / PC 16:9).
+    /// </summary>
+    public static bool IsLikelyScreenshot(MediaItem item)
+    {
+        if (item.MediaType != MediaKind.Image)
+            return false;
+
+        if (IsScreenshotFileName(item.OriginalFileName))
+            return true;
+
+        bool hasCameraExif = !string.IsNullOrWhiteSpace(item.CameraMake) || !string.IsNullOrWhiteSpace(item.CameraModel);
+        if (hasCameraExif || item.Width <= 0 || item.Height <= 0)
+            return false;
+
+        // Tỷ lệ màn hình smartphone dọc hiện đại (19:9, 19.5:9, 20:9, 21:9 -> 1.85..2.45) không có Camera EXIF
+        if (item.Height > item.Width && item.Width >= 360)
+        {
+            double portraitRatio = (double)item.Height / item.Width;
+            if (portraitRatio >= 1.85 && portraitRatio <= 2.45)
+                return true;
+        }
+
+        // Ảnh PNG không Camera EXIF có độ phân giải màn hình chuẩn (PC 16:9 / iPhone)
+        if (string.Equals(item.Extension, ".png", StringComparison.OrdinalIgnoreCase))
+        {
+            int w = item.Width;
+            int h = item.Height;
+            if ((w == 1920 && h == 1080) || (w == 1080 && h == 1920)
+                || (w == 2560 && h == 1440) || (w == 1440 && h == 2560)
+                || (w == 3840 && h == 2160) || (w == 2160 && h == 3840)
+                || (w == 1366 && h == 768) || (w == 1280 && h == 720)
+                || (w == 750 && h == 1334) || (w == 828 && h == 1792))
+                return true;
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Phân loại nhanh xem một văn bản OCR có phải ảnh Tài liệu (hóa đơn, giấy tờ, văn bản, ghi chú, bảng biểu...) hay không.
+    /// Loại trừ ảnh chụp màn hình điện thoại/máy tính (đã có mục Ảnh chụp màn hình riêng).
     /// </summary>
     public static bool ClassifyAsDocument(string? cleanedText, string? normalizedText, float meanConfidence, string? originalFileName = null)
     {
+        if (IsScreenshotFileName(originalFileName))
+            return false;
+
         if (string.IsNullOrWhiteSpace(cleanedText) || string.IsNullOrWhiteSpace(normalizedText))
             return false;
 
@@ -249,6 +310,38 @@ public sealed partial class DocumentOcrService : IDisposable
             int nextIndex = -1;
             int processedCount = 0;
             object dbWriteLock = new();
+            var pendingOcrBatch = new List<(long MediaId, string CleanedText, string NormalizedText, bool IsDocument)>(40);
+
+            void EnqueueOcrResult(long mediaId, string cleaned, string normalized, bool isDoc)
+            {
+                List<(long MediaId, string CleanedText, string NormalizedText, bool IsDocument)>? toFlush = null;
+                lock (dbWriteLock)
+                {
+                    pendingOcrBatch.Add((mediaId, cleaned, normalized, isDoc));
+                    if (pendingOcrBatch.Count >= 32)
+                    {
+                        toFlush = new List<(long, string, string, bool)>(pendingOcrBatch);
+                        pendingOcrBatch.Clear();
+                    }
+                }
+                if (toFlush is not null)
+                    _repo.SaveMediaOcrResultsBatch(toFlush);
+            }
+
+            void FlushOcrBatch()
+            {
+                List<(long MediaId, string CleanedText, string NormalizedText, bool IsDocument)>? toFlush = null;
+                lock (dbWriteLock)
+                {
+                    if (pendingOcrBatch.Count > 0)
+                    {
+                        toFlush = new List<(long, string, string, bool)>(pendingOcrBatch);
+                        pendingOcrBatch.Clear();
+                    }
+                }
+                if (toFlush is not null)
+                    _repo.SaveMediaOcrResultsBatch(toFlush);
+            }
 
             using var monitorCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var monitorTask = Task.Run(() =>
@@ -315,9 +408,10 @@ public sealed partial class DocumentOcrService : IDisposable
 
                         while (!ct.IsCancellationRequested)
                         {
-                            // Ưu tiên tuyệt đối cho UI: hễ giao diện đang đọc thumbnail hiển thị ảnh, tạm nhường đầu từ HDD ngay!
+                            // Ưu tiên tuyệt đối cho UI & Game: hễ giao diện bận hoặc đang chơi game toàn màn hình, tạm nhường ngay!
                             while (_shouldYieldForUi is not null && _shouldYieldForUi() && !ct.IsCancellationRequested)
                             {
+                                FlushOcrBatch();
                                 ct.WaitHandle.WaitOne(150);
                             }
 
@@ -336,17 +430,15 @@ public sealed partial class DocumentOcrService : IDisposable
                             try
                             {
                                 string fullPath = _paths.ToFullPath(item.RelativePath);
-                                if (item.MediaType == MediaKind.Video)
+                                if (item.MediaType == MediaKind.Video || IsLikelyScreenshot(item))
                                 {
-                                    lock (dbWriteLock)
-                                        _repo.SaveMediaOcrResult(item.Id, string.Empty, string.Empty, isDocument: false);
+                                    EnqueueOcrResult(item.Id, string.Empty, string.Empty, isDoc: false);
                                 }
                                 else if (File.Exists(fullPath))
                                 {
                                     var (cleaned, normalized, conf) = ExtractTextFromImage(engine, fullPath);
                                     bool isDoc = ClassifyAsDocument(cleaned, normalized, conf, item.OriginalFileName);
-                                    lock (dbWriteLock)
-                                        _repo.SaveMediaOcrResult(item.Id, cleaned, normalized, isDoc);
+                                    EnqueueOcrResult(item.Id, cleaned, normalized, isDoc);
                                     if (isDoc)
                                         Interlocked.Increment(ref docsFound);
                                 }
@@ -365,8 +457,7 @@ public sealed partial class DocumentOcrService : IDisposable
                                 // Đánh dấu đã quét cho ảnh hỏng cấu trúc giải mã để không kẹt lặp vô hạn
                                 try
                                 {
-                                    lock (dbWriteLock)
-                                        _repo.SaveMediaOcrResult(item.Id, string.Empty, string.Empty, isDocument: false);
+                                    EnqueueOcrResult(item.Id, string.Empty, string.Empty, isDoc: false);
                                 }
                                 catch { }
                             }
@@ -393,6 +484,7 @@ public sealed partial class DocumentOcrService : IDisposable
             }
             finally
             {
+                try { FlushOcrBatch(); } catch { }
                 monitorCts.Cancel();
                 try { monitorTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
             }

@@ -47,6 +47,9 @@ public sealed class VaultSession : IDisposable
     public bool IsViewerMediaActive => Volatile.Read(ref _activeViewerMediaOps) > 0 || _isViewerVideoPlaying;
     /// <summary>True khi UI đang tải thumbnail lưới, tải ảnh nét/Live Photo, hoặc đang đệm/phát video -> các luồng AI/OCR/Semantic tự nhường đầu từ HDD.</summary>
     public bool IsUiBusyWithDisk => IsUiLoadingThumbnails || IsViewerMediaActive;
+    /// <summary>True khi người dùng đang chơi game hoặc mở ứng dụng toàn màn hình khác -> tự động tạm dừng quét AI/OCR/Semantic để trả 100% GPU &amp; CPU.</summary>
+    public bool IsFullscreenAppActive => FullscreenGameDetector.IsExternalFullscreenActive();
+    public bool ShouldYieldBackgroundAi => IsUiBusyWithDisk || IsFullscreenAppActive;
 
     public void BeginUiThumbnailLoad() => Interlocked.Increment(ref _activeUiThumbnailLoads);
     public void EndUiThumbnailLoad() => Interlocked.Decrement(ref _activeUiThumbnailLoads);
@@ -80,9 +83,9 @@ public sealed class VaultSession : IDisposable
         RestoreService = new VaultRestoreService(Paths, ConnectionFactory, Repository, Config);
         UpdateService = new AppUpdateService(Paths, Config);
         TrashCleanup = new TrashCleanupService(Paths, Repository, Config);
-        AiScanner = new LocalAiScanService(Paths, Repository, () => IsUiBusyWithDisk);
-        DocumentScanner = new DocumentOcrService(Paths, Repository, () => IsUiBusyWithDisk);
-        SemanticSearch = new SiglipSemanticSearchService(Paths, Repository, () => IsUiBusyWithDisk);
+        AiScanner = new LocalAiScanService(Paths, Repository, () => ShouldYieldBackgroundAi);
+        DocumentScanner = new DocumentOcrService(Paths, Repository, () => ShouldYieldBackgroundAi);
+        SemanticSearch = new SiglipSemanticSearchService(Paths, Repository, () => ShouldYieldBackgroundAi);
 
         var recovery = new StartupRecoveryService(Paths, Repository);
         StartupRecoveryReport = recovery.RunReconciliation();

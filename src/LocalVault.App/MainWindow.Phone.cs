@@ -20,6 +20,8 @@ namespace LocalVault.App;
 public partial class MainWindow
 {
     PhoneHost? _phoneHost;
+    Task<PhoneHost>? _phoneHostInitTask;
+    bool _phoneQueueReloading;
     System.Windows.Forms.NotifyIcon? _phoneTray;
     bool _exitFromTray;
     void ShowPhoneTray()
@@ -33,13 +35,14 @@ public partial class MainWindow
                 Icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!),
                 ContextMenuStrip = menu
             };
-            void Restore() { Show(); WindowState = WindowState.Normal; Activate(); _phoneTray.Visible = false; }
+            void Restore() { Show(); WindowState = WindowState.Normal; Activate(); _phoneTray.Visible = false; RefreshPhoneQueue(); }
             _phoneTray.DoubleClick += (_, _) => Restore();
             menu.Items.Add("Mở LocalVault", null, (_, _) => Restore());
             menu.Items.Add("Thoát", null, (_, _) => { Restore(); _exitFromTray = true; Close(); _exitFromTray = false; });
         }
         _phoneTray.Visible = true;
         Hide();
+        TrimMemoryForBackgroundOrIdle(clearTimelineCache: true, thumbKeepCount: 150);
     }
     bool _phoneChanged;
     volatile bool _jobsChanged = true;
@@ -138,18 +141,35 @@ public partial class MainWindow
 
     void RefreshPhoneQueue()
     {
-        if (_phoneHost is not { } host) return;
+        if (_phoneHost is not { } host || !IsVisible) return;
         UpdateConnectedPhoneBadge(host);
         UpdateBulkSendToPhoneVisibility();
-        if (_jobsChanged)
+        if (_jobsChanged && !_phoneQueueReloading)
         {
             _jobsChanged = false;
-            try
+            _phoneQueueReloading = true;
+            _ = Task.Run(() =>
             {
-                _jobs = host.Store.Jobs();
-                _downloadJobs = host.Store.ListDownloadJobs();
-            }
-            catch (Exception ex) { _jobsChanged = true; BtnPhone.ToolTip = ex.Message; return; }
+                var jobs = host.Store.Jobs();
+                var downloads = host.Store.ListDownloadJobs();
+                return (jobs, downloads);
+            }).ContinueWith(t =>
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _phoneQueueReloading = false;
+                    if (t.IsFaulted)
+                    {
+                        _jobsChanged = true;
+                        BtnPhone.ToolTip = t.Exception?.GetBaseException().Message;
+                        return;
+                    }
+                    _jobs = t.Result.jobs;
+                    _downloadJobs = t.Result.downloads;
+                    if (!_isWindowClosing && IsLoaded)
+                        RefreshPhoneQueue();
+                });
+            }, TaskScheduler.Default);
         }
         var backupRows = _jobs.Select(job =>
         {
@@ -397,12 +417,32 @@ public partial class MainWindow
         debounce.Start();
     }
 
+    Task<PhoneHost> GetOrCreatePhoneHostAsync()
+    {
+        if (_phoneHost is { } existing)
+            return Task.FromResult(existing);
+        return _phoneHostInitTask ??= Task.Run(() => new PhoneHost(_session));
+    }
+
     async void StartPhoneSync(object sender, RoutedEventArgs e)
     {
         Loaded -= StartPhoneSync;
         try
         {
-            var host = _phoneHost = new PhoneHost(_session);
+            // Nhường I/O đĩa cho màn hình Thư viện hiển thị trước trên ổ HDD cơ,
+            // đồng thời khởi tạo PhoneHost / SQLite / Kestrel ở luồng nền để không chặn UI thread.
+            await Task.Delay(1200);
+            if (_isWindowClosing || !IsLoaded) return;
+
+            var host = await GetOrCreatePhoneHostAsync();
+            if (_isWindowClosing || !IsLoaded)
+            {
+                if (_phoneHost == null)
+                    try { host.Dispose(); } catch { }
+                return;
+            }
+            _phoneHost = host;
+
             WatchUsb(host);
             host.Store.QueueChanged += () => _jobsChanged = true;
             var jobs = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -421,7 +461,10 @@ public partial class MainWindow
             };
             refresh.Start();
             Closed += (_, _) => refresh.Stop();
-            if (host.Store.HasLanProfiles) await host.Start();
+
+            bool hasLan = await Task.Run(() => host.Store.HasLanProfiles);
+            if (!_isWindowClosing && hasLan)
+                await host.Start();
         }
         catch (Exception ex) { BtnPhone.ToolTip = ex.Message; }
     }
@@ -430,9 +473,13 @@ public partial class MainWindow
     {
         try
         {
-            var host = _phoneHost ??= new PhoneHost(_session);
             BtnPhone.IsEnabled = false;
-            if (!App.UsbDemo && host.Store.HasLanProfiles) await host.Start();
+            var host = _phoneHost ??= await GetOrCreatePhoneHostAsync();
+            if (!App.UsbDemo)
+            {
+                bool hasLan = await Task.Run(() => host.Store.HasLanProfiles);
+                if (hasLan) await host.Start();
+            }
             new PhonesWindow(host, _session) { Owner = this }.ShowDialog();
             RefreshPhoneQueue();
         }

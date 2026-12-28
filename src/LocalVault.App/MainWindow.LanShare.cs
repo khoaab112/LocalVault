@@ -94,6 +94,19 @@ public partial class MainWindow
             RefreshLanSharesPanel();
     }
 
+    private void OnViewerShareLanClick(object sender, RoutedEventArgs e)
+    {
+        ViewerMorePopup.IsOpen = false;
+        var item = _viewingMedia;
+        if (item == null || item.IsLocked || item.TrashedAtUtc.HasValue)
+            return;
+
+        string title = string.IsNullOrWhiteSpace(item.OriginalFileName)
+            ? Localization.Strings.T("Chia sẻ nhanh (1 mục)", "Quick Share (1 item)")
+            : item.OriginalFileName;
+        OpenLanShareDialog(0, title, existingSession: null, customMediaIds: new[] { item.Id });
+    }
+
     private void OnBulkShareLanClick(object sender, RoutedEventArgs e)
     {
         if (_selectedMediaIds.Count == 0) return;

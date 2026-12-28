@@ -35,6 +35,95 @@ using TextBlock = System.Windows.Controls.TextBlock;
 
 namespace LocalVault.App;
 
+public sealed class ViewerPlaylistRowItem : INotifyPropertyChanged
+{
+    private static readonly Brush TransparentBrush = Brushes.Transparent;
+    private static readonly Brush ActiveBlueBorderBrush = CreateFrozenBrush(255, 59, 130, 246);
+
+    private BitmapImage? _thumbnail;
+    private int _thumbRequested;
+    private bool _isCurrent;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public MediaItem Item { get; }
+    public string ToolTipText { get; }
+    public string DateTimeText { get; }
+    public string DurationText { get; }
+    public Visibility VideoBadgeVisibility { get; }
+    public Visibility LivePhotoBadgeVisibility { get; }
+
+    public BitmapImage? Thumbnail
+    {
+        get => _thumbnail;
+        set
+        {
+            if (ReferenceEquals(_thumbnail, value))
+                return;
+            _thumbnail = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
+        }
+    }
+
+    public bool IsCurrent
+    {
+        get => _isCurrent;
+        set
+        {
+            if (_isCurrent == value)
+                return;
+            _isCurrent = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsCurrent)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ActiveBorderBrush)));
+        }
+    }
+
+    public Brush ActiveBorderBrush => _isCurrent ? ActiveBlueBorderBrush : TransparentBrush;
+
+    public bool TryMarkThumbRequested() => Interlocked.CompareExchange(ref _thumbRequested, 1, 0) == 0;
+
+    public ViewerPlaylistRowItem(MediaItem item, BitmapImage? cachedThumb, bool isCurrent)
+    {
+        Item = item;
+        _thumbnail = cachedThumb;
+        if (cachedThumb is not null)
+            _thumbRequested = 1;
+        _isCurrent = isCurrent;
+
+        var takenLocal = (item.DateTakenUtc ?? item.ImportedAtUtc).ToLocalTime();
+        DateTimeText = takenLocal.ToString("dd/MM/yyyy HH:mm");
+        ToolTipText = $"{item.OriginalFileName}\n{DateTimeText}";
+
+        VideoBadgeVisibility = item.MediaType == MediaKind.Video ? Visibility.Visible : Visibility.Collapsed;
+        LivePhotoBadgeVisibility = item.MediaType == MediaKind.LivePhoto ? Visibility.Visible : Visibility.Collapsed;
+
+        if (item.MediaType == MediaKind.Video)
+        {
+            long ms = item.DurationMs ?? 0;
+            if (ms > 0)
+            {
+                var ts = TimeSpan.FromMilliseconds(ms);
+                DurationText = ts.Hours > 0 ? $"{ts.Hours}:{ts.Minutes:D2}:{ts.Seconds:D2}" : $"{ts.Minutes}:{ts.Seconds:D2}";
+            }
+            else
+            {
+                DurationText = "0:00";
+            }
+        }
+        else
+        {
+            DurationText = string.Empty;
+        }
+    }
+
+    private static Brush CreateFrozenBrush(byte a, byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+}
+
 public sealed class DuplicateRowViewModel : INotifyPropertyChanged
 {
     private static readonly Brush ExactBgBrush = CreateFrozenBrush(220, 252, 231);
@@ -462,6 +551,7 @@ public partial class MainWindow : FluentWindow
     private bool _isViewingQueueHistory;
     private readonly LruThumbnailCache _thumbCache = CreateAdaptiveThumbnailCache();
     private readonly SemaphoreSlim _thumbLoadConcurrency; // Tự nhận diện SSD (5 luồng) vs HDD cơ (2 luồng an toàn)
+    private readonly bool _isHddVault;
 
     private static LruThumbnailCache CreateAdaptiveThumbnailCache()
     {
@@ -630,13 +720,27 @@ public partial class MainWindow : FluentWindow
     private LibVLC? _libVlc;
     private readonly SemaphoreSlim _libVlcInitLock = new(1, 1);
     private readonly SemaphoreSlim _vlcOpLock = new(1, 1);
+    private MediaPlayer? _normalVlcPlayer;
+    private LibVLC? _rotatedLibVlc;
+    private MediaPlayer? _rotatedVlcPlayer;
+    private int _rotatedLibVlcAngle;
     private MediaPlayer? _vlcPlayer;
+    private volatile bool _isWindowClosing;
     private volatile int _vlcPlaybackVersion;
     private volatile bool _vlcIsLiveClip;
     private string? _activeLiveVideoPath;
     private string? _tempExtractedMotionMp4;
     private bool _isPlayingLiveClip;
     private int _viewerOpenVersion;
+    private int _viewerRotationDegrees;
+    private volatile bool _vlcPauseOnNextPlaying;
+    private int _vlcStartupLoadHeld;
+    private volatile bool _childMouseCaptureDisabledForCurrentPlay;
+    private readonly ObservableCollection<ViewerPlaylistRowItem> _viewerPlaylistRows = new();
+    private readonly SemaphoreSlim _playlistThumbLock = new(3, 3);
+    private int _playlistSessionVersion;
+    private bool _suppressPlaylistSelectionChanged;
+    private long _lastViewedMediaId;
 
     // Bộ đệm LRU ảnh nét Lightbox (tối đa 8 ảnh đã giải mã trên RAM) + cache MP4 trích xuất từ Motion Photo
     private const int FullImageCacheCapacity = 8;
@@ -681,6 +785,9 @@ public partial class MainWindow : FluentWindow
     private double _panStartHOffset;
     private double _panStartVOffset;
     private readonly DispatcherTimer _viewerToastTimer;
+    private readonly DispatcherTimer _ramIdleTrimTimer;
+    private DateTime _lastUserInteractionUtc = DateTime.UtcNow;
+    private bool _didIdleRamTrimSinceLastActivity;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint
@@ -706,6 +813,7 @@ public partial class MainWindow : FluentWindow
         InitializeComponent();
         _session = session;
         int thumbWorkers = DetectOptimalThumbnailConcurrency(_session.Paths.VaultRoot);
+        _isHddVault = thumbWorkers <= 2;
         _thumbLoadConcurrency = new SemaphoreSlim(thumbWorkers, thumbWorkers);
 
         _hidePillTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
@@ -749,6 +857,33 @@ public partial class MainWindow : FluentWindow
             ViewerTopToastPill.Visibility = Visibility.Collapsed;
         };
 
+        _ramIdleTrimTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
+        _ramIdleTrimTimer.Tick += (_, _) =>
+        {
+            if (_didIdleRamTrimSinceLastActivity || ViewerOverlay.Visibility == Visibility.Visible)
+                return;
+            if ((DateTime.UtcNow - _lastUserInteractionUtc) >= TimeSpan.FromMinutes(5))
+            {
+                _didIdleRamTrimSinceLastActivity = true;
+                TrimMemoryForBackgroundOrIdle(clearTimelineCache: false, thumbKeepCount: -1);
+            }
+        };
+        _ramIdleTrimTimer.Start();
+
+        PreviewMouseDown += (_, e) =>
+        {
+            MarkUserInteraction();
+            if (e.ChangedButton == MouseButton.XButton1 && TryNavigateBack())
+                e.Handled = true;
+        };
+        PreviewMouseWheel += (_, _) => MarkUserInteraction();
+        PreviewKeyDown += (_, _) => MarkUserInteraction();
+        StateChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Minimized)
+                TrimMemoryForBackgroundOrIdle(clearTimelineCache: false, thumbKeepCount: 250);
+        };
+
         NativeVideoHost.VideoClicked += OnNativeVideoHostClicked;
 
         TimelineListBox.ItemsSource = _timelineRows;
@@ -757,6 +892,7 @@ public partial class MainWindow : FluentWindow
 
         VaultRootLabel.Text = $"Vault: {_session.Paths.VaultRoot}";
         UpdateSidebarDriveCard();
+        ApplySavedGridDensityFromConfig();
         InitSettingsControls();
         ApplyLocalization();
 
@@ -797,7 +933,11 @@ public partial class MainWindow : FluentWindow
                 _session.TakeoutInboxWatcher.Start();
             }, DispatcherPriority.Background);
 
-            try { await Task.Delay(2500).ConfigureAwait(false); } catch { return; }
+            try { await Task.Delay(1200).ConfigureAwait(false); } catch { return; }
+            if (!_isWindowClosing)
+                await PrewarmVlcInBackgroundAsync().ConfigureAwait(false);
+
+            try { await Task.Delay(1300).ConfigureAwait(false); } catch { return; }
             _ = Dispatcher.BeginInvoke(() =>
             {
                 if (!IsLoaded) return;
@@ -806,16 +946,7 @@ public partial class MainWindow : FluentWindow
             }, DispatcherPriority.Background);
         });
 
-        // Báo cáo nếu lần tự cập nhật trước gặp sự cố và đã tự động khôi phục về bản cũ
-        string? lastUpdateError = _session.UpdateService.ConsumeLastUpdateError();
-        if (!string.IsNullOrWhiteSpace(lastUpdateError))
-        {
-            StatusText.Text = Strings.T(
-                "Cảnh báo: Bản cập nhật trước gặp sự cố và đã tự động giữ nguyên phiên bản cũ. Xem chi tiết trong logs/.",
-                "Warning: The previous app update failed and rolled back safely. See logs/ for details.");
-        }
-
-        // Báo cáo nếu có Crash Recovery vừa chạy lúc mở kho
+        // Báo cáo nếu có Crash Recovery vừa chạy lúc mở kho (dữ liệu đã sẵn trên RAM)
         var rec = _session.StartupRecoveryReport;
         if (rec.DeletedTempPartFiles > 0 || rec.RecoveredOrphanedRecords > 0 || rec.InterruptedJobsMarked > 0)
         {
@@ -824,17 +955,47 @@ public partial class MainWindow : FluentWindow
                 $"Startup recovery completed: cleaned {rec.DeletedTempPartFiles} .part files, reconciled {rec.RecoveredOrphanedRecords} records.");
         }
 
-        // Không bao giờ tự xóa rác! Nếu người dùng bật tùy chọn nhắc, chỉ báo nhẹ trên thanh trạng thái.
-        if (_session.Config.AutoEmptyTrashAfter30Days)
+        // Đẩy các kiểm tra I/O đĩa & SQLite phụ sang luồng nền để không chặn UI thread lúc mở app
+        _ = Task.Run(() =>
         {
-            int expired = _session.TrashCleanup.CountExpiredItems(_session.Config.TrashRetentionDays);
-            if (expired > 0)
+            string? statusMsg = null;
+            try
             {
-                StatusText.Text = Strings.T(
-                    $"Lưu ý: Có {expired} tệp trong Thùng rác đã quá {_session.Config.TrashRetentionDays} ngày (mở Thùng rác để kiểm tra & xác nhận nếu muốn xóa).",
-                    $"Notice: {expired} item(s) in Trash are over {_session.Config.TrashRetentionDays} days old (open Trash to review).");
+                string? lastUpdateError = _session.UpdateService.ConsumeLastUpdateError();
+                if (!string.IsNullOrWhiteSpace(lastUpdateError))
+                {
+                    statusMsg = Strings.T(
+                        "Cảnh báo: Bản cập nhật trước gặp sự cố và đã tự động giữ nguyên phiên bản cũ. Xem chi tiết trong logs/.",
+                        "Warning: The previous app update failed and rolled back safely. See logs/ for details.");
+                }
             }
-        }
+            catch { }
+
+            try
+            {
+                // Không bao giờ tự xóa rác! Nếu người dùng bật tùy chọn nhắc, chỉ báo nhẹ trên thanh trạng thái.
+                if (_session.Config.AutoEmptyTrashAfter30Days)
+                {
+                    int expired = _session.TrashCleanup.CountExpiredItems(_session.Config.TrashRetentionDays);
+                    if (expired > 0)
+                    {
+                        statusMsg = Strings.T(
+                            $"Lưu ý: Có {expired} tệp trong Thùng rác đã quá {_session.Config.TrashRetentionDays} ngày (mở Thùng rác để kiểm tra & xác nhận nếu muốn xóa).",
+                            $"Notice: {expired} item(s) in Trash are over {_session.Config.TrashRetentionDays} days old (open Trash to review).");
+                    }
+                }
+            }
+            catch { }
+
+            if (!string.IsNullOrWhiteSpace(statusMsg))
+            {
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_isWindowClosing && IsLoaded)
+                        StatusText.Text = statusMsg;
+                }, DispatcherPriority.Background);
+            }
+        });
         // Nếu phiên trước bị tắt ngang khi còn hàng đợi đang dở -> hỏi người dùng có muốn tiếp tục không!
         var recovered = _session.ImportQueue.RecoveredTasks;
         if (recovered.Count > 0)
@@ -1100,6 +1261,16 @@ public partial class MainWindow : FluentWindow
         else if (e.Key == Key.I && Keyboard.Modifiers == ModifierKeys.None && !InfoDescriptionBox.IsFocused)
         {
             OnViewerInfoToggleClick(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.L && Keyboard.Modifiers == ModifierKeys.None && !InfoDescriptionBox.IsFocused)
+        {
+            OnViewerPlaylistToggleClick(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.R && Keyboard.Modifiers == ModifierKeys.None && !InfoDescriptionBox.IsFocused)
+        {
+            OnViewerRotateClick(this, new RoutedEventArgs());
             e.Handled = true;
         }
         else if (e.Key == Key.Delete && !InfoDescriptionBox.IsFocused)
@@ -2102,18 +2273,34 @@ public partial class MainWindow : FluentWindow
         ApplyState(BtnDensityCompact, _currentDensityMode == "compact");
     }
 
-    private void OnDensityClick(object sender, RoutedEventArgs e)
+    private void ApplySavedGridDensityFromConfig()
     {
-        if (sender is not FrameworkElement fe || fe.Tag is not string mode)
-            return;
-
-        _currentDensityMode = mode;
-        _targetRowHeight = mode switch
+        string saved = (_session.Config.GridDensityMode ?? "medium").Trim().ToLowerInvariant();
+        _currentDensityMode = saved is "large" or "compact" ? saved : "medium";
+        _targetRowHeight = _currentDensityMode switch
         {
             "large" => 250.0,
             "compact" => 150.0,
             _ => 204.0
         };
+        UpdateDensityButtonsVisualState();
+    }
+
+    private void OnDensityClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not string mode)
+            return;
+
+        _currentDensityMode = mode is "large" or "compact" ? mode : "medium";
+        _targetRowHeight = _currentDensityMode switch
+        {
+            "large" => 250.0,
+            "compact" => 150.0,
+            _ => 204.0
+        };
+
+        _session.Config.GridDensityMode = _currentDensityMode;
+        _ = Task.Run(() => { try { _session.SaveConfig(); } catch { } });
 
         UpdateDensityButtonsVisualState();
         RebuildTimelineLayout(CaptureGridAnchor());
@@ -2345,6 +2532,7 @@ public partial class MainWindow : FluentWindow
         public int ScrubberTotalLivePhotos { get; set; }
         public int ScrubberTotalVideos { get; set; }
         public double SavedScrollOffset { get; set; }
+        public GridAnchor? SavedAnchor { get; set; }
         public long LastUsedTick { get; set; }
     }
 
@@ -2356,6 +2544,7 @@ public partial class MainWindow : FluentWindow
     private string _albumsCacheLanguage = string.Empty;
     private long _peopleCacheWriteVersion = -1;
     private bool _peopleCacheIncludeHidden;
+    private bool _peopleCacheIncludeSingletons;
     private string _peopleCacheLanguage = string.Empty;
     private long _placesCacheWriteVersion = -1;
     private string _placesCacheLanguage = string.Empty;
@@ -2395,6 +2584,7 @@ public partial class MainWindow : FluentWindow
 
         var sv = FindDescendantScrollViewer(TimelineListBox);
         double scrollOffset = sv?.VerticalOffset ?? 0;
+        var savedAnchor = CaptureGridAnchor();
 
         _timelineViewCache[_activeTimelineCacheKey] = new TimelineViewCacheEntry
         {
@@ -2413,6 +2603,7 @@ public partial class MainWindow : FluentWindow
             ScrubberTotalLivePhotos = _scrubberTotalLivePhotos,
             ScrubberTotalVideos = _scrubberTotalVideos,
             SavedScrollOffset = scrollOffset,
+            SavedAnchor = savedAnchor,
             LastUsedTick = Environment.TickCount64
         };
 
@@ -2488,7 +2679,9 @@ public partial class MainWindow : FluentWindow
         AiHeaderControls.Visibility = Visibility.Collapsed;
         AiPeoplePetsBanner.Visibility = Visibility.Collapsed;
         PetsFilterChipsPanel.Visibility = Visibility.Collapsed;
+        ChkShowSingleFacePeople.Visibility = Visibility.Collapsed;
         ChkShowHiddenPeople.Visibility = Visibility.Collapsed;
+        BtnPeopleRecluster.Visibility = Visibility.Collapsed;
         PersonDetailActionsBar.Visibility = Visibility.Collapsed;
         BtnBackToAlbums.Visibility = (isAlbumDetail || isPersonDetail || isPlaceDetail) ? Visibility.Visible : Visibility.Collapsed;
         BtnBackToAlbums.ToolTip = isPersonDetail
@@ -2669,6 +2862,7 @@ public partial class MainWindow : FluentWindow
             case "people":
             {
                 bool includeHidden = _showHiddenPeople;
+                bool includeSingletons = _showSingleFacePeople;
                 long? selectedPersonId = _selectedPersonId;
                 long curWriteVer = _session.ConnectionFactory.WriteVersion;
 
@@ -2676,6 +2870,7 @@ public partial class MainWindow : FluentWindow
                     && !selectedPersonId.HasValue
                     && _peopleCacheWriteVersion == curWriteVer
                     && _peopleCacheIncludeHidden == includeHidden
+                    && _peopleCacheIncludeSingletons == includeSingletons
                     && _peopleCacheLanguage == Strings.CurrentLanguage
                     && _peopleGroups.Count > 0
                     && PeopleCardsWrap.Children.Count > 0)
@@ -2684,7 +2879,12 @@ public partial class MainWindow : FluentWindow
                     SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count} người", $"{_peopleGroups.Count} people");
                     SectionBreakdownPanel.Visibility = Visibility.Collapsed;
                     AiHeaderControls.Visibility = Visibility.Visible;
+                    ChkShowSingleFacePeople.Content = Strings.T("Hiện nhóm 1 ảnh", "Show single-photo");
+                    ChkShowHiddenPeople.Content = Strings.T("Hiện người ẩn", "Show hidden");
+                    BtnPeopleRecluster.Content = Strings.T("Gom nhóm lại", "Re-cluster");
+                    ChkShowSingleFacePeople.Visibility = Visibility.Visible;
                     ChkShowHiddenPeople.Visibility = Visibility.Visible;
+                    BtnPeopleRecluster.Visibility = _session.AiScanner.IsRunning ? Visibility.Collapsed : Visibility.Visible;
                     UpdateAiBannerState();
                     PeopleOverviewPanel.Visibility = Visibility.Visible;
                     break;
@@ -2695,19 +2895,24 @@ public partial class MainWindow : FluentWindow
                     SectionTitle.Text = Strings.T("Người", "People");
                     SectionBreakdownPanel.Visibility = Visibility.Collapsed;
                     AiHeaderControls.Visibility = Visibility.Visible;
+                    ChkShowSingleFacePeople.Content = Strings.T("Hiện nhóm 1 ảnh", "Show single-photo");
+                    ChkShowHiddenPeople.Content = Strings.T("Hiện người ẩn", "Show hidden");
+                    BtnPeopleRecluster.Content = Strings.T("Gom nhóm lại", "Re-cluster");
+                    ChkShowSingleFacePeople.Visibility = Visibility.Visible;
                     ChkShowHiddenPeople.Visibility = Visibility.Visible;
+                    BtnPeopleRecluster.Visibility = _session.AiScanner.IsRunning ? Visibility.Collapsed : Visibility.Visible;
                     UpdateAiBannerState();
                     ShowSectionLoading(GetLoadingMessageForSection("people"));
                 }
 
                 _ = Task.Run(() =>
                 {
-                    var groups = _session.Repository.GetPeopleGroups(includeHidden: includeHidden);
+                    var groups = _session.Repository.GetPeopleGroups(includeHidden: includeHidden, includeSingletons: includeSingletons);
                     PersonGroup? selected = null;
                     if (selectedPersonId.HasValue)
                     {
                         selected = groups.FirstOrDefault(p => p.Id == selectedPersonId.Value)
-                            ?? _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == selectedPersonId.Value);
+                            ?? _session.Repository.GetPeopleGroups(includeHidden: true, includeSingletons: true).FirstOrDefault(p => p.Id == selectedPersonId.Value);
                     }
                     return (Groups: groups, Selected: selected);
                 }).ContinueWith(t =>
@@ -2728,6 +2933,7 @@ public partial class MainWindow : FluentWindow
                         _peopleGroups = t.Result.Groups;
                         _peopleCacheWriteVersion = curWriteVer;
                         _peopleCacheIncludeHidden = includeHidden;
+                        _peopleCacheIncludeSingletons = includeSingletons;
                         _peopleCacheLanguage = Strings.CurrentLanguage;
                         if (selectedPersonId.HasValue)
                         {
@@ -2953,6 +3159,35 @@ public partial class MainWindow : FluentWindow
         _albums.Clear();
         foreach (var alb in sorted)
             _albums.Add(alb);
+    }
+
+    private bool TryNavigateBack()
+    {
+        if (_isDraggingPersonCard)
+        {
+            EndPersonDragOverlay(commitDrop: false);
+            return true;
+        }
+
+        if (ViewerOverlay.Visibility == Visibility.Visible)
+        {
+            CloseViewer();
+            return true;
+        }
+
+        if (BtnBackToAlbums.Visibility == Visibility.Visible)
+        {
+            OnBackToAlbumsClick(this, new RoutedEventArgs());
+            return true;
+        }
+
+        if (_selectedMediaIds.Count > 0)
+        {
+            ClearSelection();
+            return true;
+        }
+
+        return false;
     }
 
     private void OnBackToAlbumsClick(object sender, RoutedEventArgs e)
@@ -3658,32 +3893,48 @@ public partial class MainWindow : FluentWindow
                 TrashNoticeBanner.Visibility = _currentMediaItems.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
             Interlocked.Increment(ref _timelineGeneration);
+            GridAnchor? restoreAnchor = cached.SavedAnchor;
+            double restoreOffset = Math.Max(0, cached.SavedScrollOffset);
             if (Math.Abs(cached.LayoutWidth - gridWidth) >= 24 || Math.Abs(cached.RowHeight - _targetRowHeight) >= 1)
             {
-                RebuildTimelineLayout();
+                RebuildTimelineLayout(restoreAnchor);
             }
             else
             {
                 _lastLayoutWidth = cached.LayoutWidth;
                 _currentTimeline = cached.Timeline;
-                _timelineRows = cached.Timeline.Rows;
-                TimelineListBox.ItemsSource = _timelineRows;
-                SyncTimelineSelectionVisuals();
-                RenderScrubberMarkers();
+                if (restoreAnchor is not null)
+                {
+                    ApplyGridRows(restoreAnchor);
+                    RenderScrubberMarkers();
+                }
+                else
+                {
+                    _timelineRows = cached.Timeline.Rows;
+                    TimelineListBox.ItemsSource = _timelineRows;
+                    SyncTimelineSelectionVisuals();
+                    RenderScrubberMarkers();
+                    var svImmediate = FindDescendantScrollViewer(TimelineListBox);
+                    svImmediate?.ScrollToVerticalOffset(restoreOffset);
+                }
             }
 
-            double restoreOffset = Math.Max(0, cached.SavedScrollOffset);
-            var svImmediate = FindDescendantScrollViewer(TimelineListBox);
-            svImmediate?.ScrollToVerticalOffset(restoreOffset);
-            if (restoreOffset <= 0 && cached.LoadedWindowStartOffset == 0)
+            if (restoreAnchor is null && restoreOffset <= 0 && cached.LoadedWindowStartOffset == 0)
                 UpdateScrubberThumbPosition(0);
 
             Dispatcher.BeginInvoke(() =>
             {
-                var sv = FindDescendantScrollViewer(TimelineListBox);
-                sv?.ScrollToVerticalOffset(restoreOffset);
-                if (restoreOffset <= 0 && _loadedWindowStartOffset == 0)
-                    UpdateScrubberThumbPosition(0);
+                if (restoreAnchor is { } anchorVal)
+                {
+                    RestoreTimelineScrollToAnchor(anchorVal);
+                }
+                else
+                {
+                    var sv = FindDescendantScrollViewer(TimelineListBox);
+                    sv?.ScrollToVerticalOffset(restoreOffset);
+                    if (restoreOffset <= 0 && _loadedWindowStartOffset == 0)
+                        UpdateScrubberThumbPosition(0);
+                }
             }, DispatcherPriority.Loaded);
             return;
         }
@@ -4027,6 +4278,8 @@ public partial class MainWindow : FluentWindow
                 _scrubberTotalVideos = _scrubberYearBuckets.Sum(b => b.VideoCount);
                 RenderScrubberMarkers();
                 UpdateSectionCountAndBreakdownLabels();
+                if (ViewerPlaylistPanel.Visibility == Visibility.Visible)
+                    AppendNewItemsToViewerPlaylist();
             }, DispatcherPriority.Background);
         }, TaskScheduler.Default);
     }
@@ -4383,6 +4636,8 @@ public partial class MainWindow : FluentWindow
                     RenderScrubberMarkers();
                 }
                 UpdateSectionCountAndBreakdownLabels();
+                if (ViewerPlaylistPanel.Visibility == Visibility.Visible)
+                    AppendNewItemsToViewerPlaylist();
             }, DispatcherPriority.Background);
         }, TaskScheduler.Default);
     }
@@ -5084,6 +5339,30 @@ public partial class MainWindow : FluentWindow
         finally { _restoringGrid = false; }
     }
 
+    private void RestoreTimelineScrollToAnchor(GridAnchor point)
+    {
+        var row = _timelineRows.FirstOrDefault(r => r.Tiles.Any(t => t.Item.Id == point.Id));
+        var scroll = FindDescendantScrollViewer(TimelineListBox);
+        if (row is null || scroll is null) return;
+        _restoringGrid = true;
+        try
+        {
+            TimelineListBox.UpdateLayout();
+            TimelineListBox.ScrollIntoView(row);
+            TimelineListBox.UpdateLayout();
+            for (int pass = 0; pass < 3; pass++)
+            {
+                if (TimelineListBox.ItemContainerGenerator.ContainerFromItem(row) is not FrameworkElement container) break;
+                double target = Math.Clamp(point.Top, 1 - container.ActualHeight, Math.Max(0, scroll.ViewportHeight - 1));
+                double delta = container.TranslatePoint(new Point(), TimelineListBox).Y - target;
+                if (Math.Abs(delta) < 0.75) break;
+                scroll.ScrollToVerticalOffset(Math.Clamp(scroll.VerticalOffset + delta, 0, scroll.ScrollableHeight));
+                TimelineListBox.UpdateLayout();
+            }
+        }
+        finally { _restoringGrid = false; }
+    }
+
     private void RebuildTimelineLayout(GridAnchor? anchor = null)
     {
         double gridWidth = TimelineListBox.ActualWidth;
@@ -5671,6 +5950,7 @@ public partial class MainWindow : FluentWindow
             UpdateBulkSendToPhoneVisibility();
             BtnBulkAddAlbum.Content = inLocked ? LockedAlbumActionText : Strings.T("Thêm album", "Add to album");
             BtnBulkShareLan.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
+            BtnBulkShareLan.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkAddAlbum.Visibility = inTrash ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkFav.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
             BtnBulkArchive.Visibility = (inTrash || inLocked) ? Visibility.Collapsed : Visibility.Visible;
@@ -6248,33 +6528,61 @@ public partial class MainWindow : FluentWindow
         if (_scrubberYearBuckets.Count > 0 && _scrubberTotalCount > 0)
         {
             int targetIdx = (int)Math.Round(ratio * Math.Max(0, _scrubberTotalCount - 1));
-            var matchedBucket = _scrubberYearBuckets[0];
-            foreach (var b in _scrubberYearBuckets)
+            int localIdx = targetIdx - _loadedWindowStartOffset;
+            if (localIdx >= 0 && localIdx < _currentMediaItems.Count)
             {
-                if (b.StartOffset <= targetIdx)
-                    matchedBucket = b;
-                else
-                    break;
-            }
-            if (matchedBucket.Year > 0 && matchedBucket.Month is >= 1 and <= 12)
-            {
+                var item = _currentMediaItems[localIdx];
+                var dt = (item.DateTakenUtc ?? item.ImportedAtUtc).ToLocalTime();
                 if (Strings.IsVietnamese)
                 {
-                    label = $"Thg {matchedBucket.Month}, {matchedBucket.Year}";
+                    label = $"{dt.Day} thg {dt.Month}, {dt.Year}";
                 }
                 else
                 {
                     var en = System.Globalization.CultureInfo.GetCultureInfo("en-US");
-                    label = new DateTime(matchedBucket.Year, matchedBucket.Month, 1).ToString("MMM, yyyy", en);
+                    label = dt.ToString("MMM d, yyyy", en);
                 }
-            }
-            else if (matchedBucket.Year > 0)
-            {
-                label = Strings.T($"Năm {matchedBucket.Year}", $"{matchedBucket.Year}");
             }
             else
             {
-                label = Strings.T("Chưa rõ", "Unknown");
+                var matchedBucket = _scrubberYearBuckets[0];
+                foreach (var b in _scrubberYearBuckets)
+                {
+                    if (b.StartOffset <= targetIdx)
+                        matchedBucket = b;
+                    else
+                        break;
+                }
+                if (matchedBucket.Year > 0 && matchedBucket.Month is >= 1 and <= 12)
+                {
+                    int daysInMonth = DateTime.DaysInMonth(matchedBucket.Year, matchedBucket.Month);
+                    var today = DateTime.Now;
+                    int maxDay = (matchedBucket.Year == today.Year && matchedBucket.Month == today.Month)
+                        ? Math.Min(daysInMonth, today.Day)
+                        : daysInMonth;
+                    double frac = matchedBucket.Count > 1
+                        ? Math.Clamp((double)(targetIdx - matchedBucket.StartOffset) / (matchedBucket.Count - 1), 0.0, 1.0)
+                        : 0.0;
+                    int day = Math.Clamp((int)Math.Round(maxDay - frac * (maxDay - 1)), 1, maxDay);
+
+                    if (Strings.IsVietnamese)
+                    {
+                        label = $"{day} thg {matchedBucket.Month}, {matchedBucket.Year}";
+                    }
+                    else
+                    {
+                        var en = System.Globalization.CultureInfo.GetCultureInfo("en-US");
+                        label = new DateTime(matchedBucket.Year, matchedBucket.Month, day).ToString("MMM d, yyyy", en);
+                    }
+                }
+                else if (matchedBucket.Year > 0)
+                {
+                    label = Strings.T($"Năm {matchedBucket.Year}", $"{matchedBucket.Year}");
+                }
+                else
+                {
+                    label = Strings.T("Chưa rõ", "Unknown");
+                }
             }
         }
         else
@@ -8086,6 +8394,9 @@ public partial class MainWindow : FluentWindow
 
     private void MainWindow_PreviewDragEnter(object sender, DragEventArgs e)
     {
+        if (e.Data.GetDataPresent(PersonDragFormat))
+            return;
+
         if (IsAlbumOverview && ViewerOverlay.Visibility != Visibility.Visible && e.Data.GetDataPresent(DataFormats.FileDrop))
         {
             DropOverlay.Visibility = Visibility.Collapsed;
@@ -8150,6 +8461,9 @@ public partial class MainWindow : FluentWindow
 
     private void MainWindow_PreviewDragOver(object sender, DragEventArgs e)
     {
+        if (e.Data.GetDataPresent(PersonDragFormat))
+            return;
+
         if (IsAlbumOverview && ViewerOverlay.Visibility != Visibility.Visible && e.Data.GetDataPresent(DataFormats.FileDrop))
         {
             DropOverlay.Visibility = Visibility.Collapsed;
@@ -8166,6 +8480,9 @@ public partial class MainWindow : FluentWindow
 
     private void MainWindow_PreviewDragLeave(object sender, DragEventArgs e)
     {
+        if (e.Data.GetDataPresent(PersonDragFormat))
+            return;
+
         var pos = e.GetPosition(this);
         if (pos.X <= 0 || pos.Y <= 0 || pos.X >= ActualWidth || pos.Y >= ActualHeight)
         {
@@ -8176,6 +8493,9 @@ public partial class MainWindow : FluentWindow
 
     private void MainWindow_PreviewDrop(object sender, DragEventArgs e)
     {
+        if (e.Data.GetDataPresent(PersonDragFormat))
+            return;
+
         DropOverlay.Visibility = Visibility.Collapsed;
 
         if (IsAlbumOverview && ViewerOverlay.Visibility != Visibility.Visible)
@@ -8244,34 +8564,98 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    private string GetVlcFileCachingOption() => _isHddVault ? "--file-caching=900" : "--file-caching=350";
+
+    private void BeginVlcStartupDiskPriority(int expectedVersion)
+    {
+        if (Interlocked.Exchange(ref _vlcStartupLoadHeld, 1) == 0)
+            _session.BeginViewerMediaLoad();
+
+        // Safety net: tự nhả cờ ưu tiên sau 2.5s nếu video không phát được hoặc bị dừng sớm
+        _ = Task.Delay(2500).ContinueWith(_ =>
+        {
+            if (_viewerOpenVersion == expectedVersion)
+                EndVlcStartupDiskPriority();
+        }, TaskScheduler.Default);
+    }
+
+    private void EndVlcStartupDiskPriority()
+    {
+        if (Interlocked.Exchange(ref _vlcStartupLoadHeld, 0) == 1)
+            _session.EndViewerMediaLoad();
+    }
+
     private async Task<LibVLC?> EnsureLibVlcAsync()
     {
+        if (_isWindowClosing)
+            return null;
+
         if (_libVlc is not null)
             return _libVlc;
 
         await _libVlcInitLock.WaitAsync();
         try
         {
+            if (_isWindowClosing)
+                return null;
+
             if (_libVlc is null)
             {
-                // v1.0.0: Lazy-init LibVLC native core lần đầu tiên khi thực sự phát video/Live Photo
-                _libVlc = await Task.Run(() =>
+                string fileCachingArg = GetVlcFileCachingOption();
+                // Khởi tạo LibVLC native core (được làm ấm nền sau khi Thư viện hiện xong, hoặc chạy ngay khi mở video)
+                var created = await Task.Run(() =>
                 {
                     LibVLCSharp.Shared.Core.Initialize();
-                    return new LibVLC("--no-video-title-show", "--file-caching=500");
+                    return new LibVLC("--no-video-title-show", fileCachingArg);
                 });
+
+                if (_isWindowClosing)
+                {
+                    try { created.Dispose(); } catch { }
+                    return null;
+                }
+
+                _libVlc = created;
             }
             return _libVlc;
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"Không thể khởi tạo trình phát video LibVLC: {ex.Message}";
+            _ = Dispatcher.BeginInvoke(() =>
+                StatusText.Text = $"Không thể khởi tạo trình phát video LibVLC: {ex.Message}");
             return null;
         }
         finally
         {
             _libVlcInitLock.Release();
         }
+    }
+
+    private async Task PrewarmVlcInBackgroundAsync()
+    {
+        try
+        {
+            if (_isWindowClosing)
+                return;
+
+            var vlc = await EnsureLibVlcAsync().ConfigureAwait(false);
+            if (vlc is null || _isWindowClosing)
+                return;
+
+            await _vlcOpLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!_isWindowClosing && _libVlc is not null && _vlcPlayer is null)
+                {
+                    EnsureSingleVlcPlayerLocked(vlc, IntPtr.Zero);
+                }
+            }
+            finally
+            {
+                _vlcOpLock.Release();
+            }
+        }
+        catch { }
     }
 
     private async Task OpenViewerAsync(MediaItem item, string? directFullPathOverride = null)
@@ -8281,11 +8665,13 @@ public partial class MainWindow : FluentWindow
         _viewingMedia = item;
         _viewingDirectPathOverride = directFullPathOverride;
         _viewerZoom = 1.0;
+        ResetViewerRotation();
         _videoSpeed = 1.0f;
         UpdateVideoSpeedBadge();
         _videoProgressTimer.Stop();
         _viewerIdleTimer.Stop();
         _viewerToastTimer.Stop();
+        HideSeekHoverPreview();
         ViewerTopToastPill.Visibility = Visibility.Collapsed;
         ResetImmersiveStateImmediate();
         SetViewerChromeFaded(false, immediate: true);
@@ -8306,6 +8692,8 @@ public partial class MainWindow : FluentWindow
         SetPlacesMapAirspaceHidden(true);
         ViewerOverlay.Visibility = Visibility.Visible;
         ApplyViewerZoomLayout();
+        if (ViewerPlaylistPanel.Visibility == Visibility.Visible)
+            SyncViewerPlaylistActiveItem(item);
 
         if (item.MediaType == MediaKind.Video)
         {
@@ -8506,6 +8894,7 @@ public partial class MainWindow : FluentWindow
         string mpPrefix = mp >= 0.1 ? $"{mp:F1}MP  " : string.Empty;
         string dimText = item.Width > 0 ? $"{item.Width} × {item.Height}  •  " : string.Empty;
         InfoFileSub.Text = $"{mpPrefix}{dimText}{sizeText} ({item.Extension.TrimStart('.').ToUpperInvariant()})";
+        UpdateInfoQualityBadge(item.Width, item.Height);
 
         if (!string.IsNullOrWhiteSpace(liveDescription))
         {
@@ -8552,6 +8941,44 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    private void UpdateInfoQualityBadge(int width, int height)
+    {
+        var badge = ResolveQualityBadge(width, height);
+        if (badge is null)
+        {
+            InfoQualityBadge.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        InfoQualityTopText.Text = badge.Value.Top;
+        InfoQualityBottomText.Text = badge.Value.Bottom;
+        InfoQualityBadge.ToolTip = $"{badge.Value.Top} {badge.Value.Bottom} ({width} × {height})";
+        InfoQualityBadge.Visibility = Visibility.Visible;
+    }
+
+    private static (string Top, string Bottom)? ResolveQualityBadge(int width, int height)
+    {
+        if (width <= 0 || height <= 0)
+            return null;
+
+        int shortSide = Math.Min(width, height);
+        int longSide = Math.Max(width, height);
+
+        if (shortSide >= 8640 && longSide >= 14000) return ("16K", "ULTRA HD");
+        if (shortSide >= 4320 && longSide >= 7000) return ("8K", "ULTRA HD");
+        if (shortSide >= 3160 && longSide >= 5800) return ("6K", "ULTRA HD");
+        if (shortSide >= 2880 && longSide >= 5000) return ("5K", "ULTRA HD");
+        if (shortSide >= 2160) return ("4K", "ULTRA HD");
+        if (shortSide >= 1440) return ("1440p", "QUAD HD");
+        if (shortSide >= 1080) return ("1080p", "FULL HD");
+        if (shortSide >= 720) return ("720p", "HD");
+        if (shortSide >= 480) return ("480p", "SD");
+        if (shortSide >= 360) return ("360p", "SD");
+        if (shortSide >= 240) return ("240p", "SD");
+        if (shortSide >= 144) return ("144p", "SD");
+        return null;
+    }
+
     private void UpdateViewerTopBarStates(MediaItem item)
     {
         IconViewerFav.Filled = item.IsFavorite;
@@ -8566,6 +8993,10 @@ public partial class MainWindow : FluentWindow
         TxtMenuAddToAlbum.Text = item.IsLocked ? LockedAlbumActionText : Strings.T("Thêm vào album", "Add to album");
         TxtMenuLock.Text = item.IsLocked ? Strings.T("Bỏ khóa", "Unlock") : Strings.T("Khóa", "Lock");
         TxtMenuDocument.Text = item.IsDocument ? "Bỏ đánh dấu Tài liệu" : "Đánh dấu là Tài liệu";
+        TxtMenuShareLan.Text = Strings.T("Chia sẻ qua LAN", "Share over LAN");
+        BtnViewerShareLan.Visibility = (item.IsLocked || item.TrashedAtUtc.HasValue)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
     }
 
     /// <summary>
@@ -8588,8 +9019,9 @@ public partial class MainWindow : FluentWindow
             ImageViewerScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
             FullViewerImage.Width = double.NaN;
             FullViewerImage.Height = double.NaN;
-            FullViewerImage.MaxWidth = stageW;
-            FullViewerImage.MaxHeight = stageH;
+            bool rotated90 = (_viewerRotationDegrees % 180) != 0;
+            FullViewerImage.MaxWidth = rotated90 ? stageH : stageW;
+            FullViewerImage.MaxHeight = rotated90 ? stageW : stageH;
             ViewerZoomControlsStrip.Visibility = Visibility.Collapsed;
             IconViewerZoom.Symbol = SymbolRegular.ZoomIn20;
         }
@@ -8747,14 +9179,24 @@ public partial class MainWindow : FluentWindow
 
         if (_activeVideoAspectWidth > 0 && _activeVideoAspectHeight > 0)
         {
-            double scale = Math.Min(stageW / _activeVideoAspectWidth, stageH / _activeVideoAspectHeight);
-            NativeVideoHost.Width = Math.Max(64, Math.Floor(_activeVideoAspectWidth * scale));
-            NativeVideoHost.Height = Math.Max(64, Math.Floor(_activeVideoAspectHeight * scale));
+            bool rotated90 = (_viewerRotationDegrees % 180) != 0;
+            double effW = rotated90 ? _activeVideoAspectHeight : _activeVideoAspectWidth;
+            double effH = rotated90 ? _activeVideoAspectWidth : _activeVideoAspectHeight;
+            double scale = Math.Min(stageW / effW, stageH / effH);
+            double newW = Math.Max(64, Math.Floor(effW * scale));
+            double newH = Math.Max(64, Math.Floor(effH * scale));
+            // Tránh gán lại Width/Height nếu không đổi -> ngăn Direct3D11 SwapChain reset/khựng ở khung hình đầu tiên!
+            if (double.IsNaN(NativeVideoHost.Width) || Math.Abs(NativeVideoHost.Width - newW) >= 1.0)
+                NativeVideoHost.Width = newW;
+            if (double.IsNaN(NativeVideoHost.Height) || Math.Abs(NativeVideoHost.Height - newH) >= 1.0)
+                NativeVideoHost.Height = newH;
         }
         else
         {
-            NativeVideoHost.Width = stageW;
-            NativeVideoHost.Height = stageH;
+            if (double.IsNaN(NativeVideoHost.Width) || Math.Abs(NativeVideoHost.Width - stageW) >= 1.0)
+                NativeVideoHost.Width = stageW;
+            if (double.IsNaN(NativeVideoHost.Height) || Math.Abs(NativeVideoHost.Height - stageH) >= 1.0)
+                NativeVideoHost.Height = stageH;
         }
     }
 
@@ -8825,11 +9267,326 @@ public partial class MainWindow : FluentWindow
     private void OnViewerInfoToggleClick(object sender, RoutedEventArgs e)
     {
         bool opening = ViewerInfoPanel.Visibility != Visibility.Visible;
+        if (opening && ViewerPlaylistPanel.Visibility == Visibility.Visible)
+            SetViewerPlaylistPanelVisible(false);
         ViewerInfoPanel.Visibility = opening ? Visibility.Visible : Visibility.Collapsed;
         if (opening && _viewingMedia is { Latitude: not null, Longitude: not null })
             LoadInfoMiniMapAsync(_viewingMedia.Latitude.Value, _viewingMedia.Longitude.Value);
         else if (!opening)
             CancelInfoMiniMapLoad();
+    }
+
+    private void ResetViewerRotation()
+    {
+        _viewerRotationDegrees = 0;
+        _vlcPauseOnNextPlaying = false;
+        if (FullViewerImage is not null)
+            FullViewerImage.LayoutTransform = Transform.Identity;
+        if (BtnViewerRotate is not null)
+            BtnViewerRotate.ClearValue(BackgroundProperty);
+        if (IconViewerRotate is not null)
+            IconViewerRotate.Foreground = Brushes.White;
+    }
+
+    private void OnViewerRotateClick(object sender, RoutedEventArgs e)
+    {
+        if (_viewingMedia is null || ViewerOverlay.Visibility != Visibility.Visible)
+            return;
+
+        WakeViewerChrome();
+        _viewerRotationDegrees = (_viewerRotationDegrees + 90) % 360;
+
+        if (_viewerRotationDegrees != 0)
+        {
+            BtnViewerRotate.Background = new SolidColorBrush(Color.FromArgb(46, 59, 130, 246));
+            IconViewerRotate.Foreground = new SolidColorBrush(Color.FromRgb(96, 165, 250));
+        }
+        else
+        {
+            BtnViewerRotate.ClearValue(BackgroundProperty);
+            IconViewerRotate.Foreground = Brushes.White;
+        }
+
+        if (_viewingMedia.MediaType == MediaKind.Video)
+        {
+            long resumeMs = 0;
+            bool wasPaused = false;
+            try
+            {
+                var p = _vlcPlayer;
+                if (p is not null)
+                {
+                    resumeMs = Math.Max(0, p.Time);
+                    wasPaused = p.State == VLCState.Paused;
+                }
+            }
+            catch { }
+
+            string full = !string.IsNullOrWhiteSpace(_viewingDirectPathOverride)
+                ? _viewingDirectPathOverride
+                : _session.Paths.ToFullPath(_viewingMedia.RelativePath);
+
+            ApplyVideoHostAspectLayout();
+            ViewerTopLoadingText.Text = _viewerRotationDegrees == 0
+                ? "Đang đặt lại hướng video..."
+                : $"Đang xoay {_viewerRotationDegrees}°...";
+            ViewerTopLoadingPill.Visibility = Visibility.Visible;
+
+            int ver = _viewerOpenVersion;
+            _ = StartVlcPlaybackAsync(full, ver, isLiveClip: false, resumeMs: resumeMs, startPaused: wasPaused, rateOverride: _videoSpeed);
+        }
+        else
+        {
+            FullViewerImage.LayoutTransform = _viewerRotationDegrees == 0
+                ? Transform.Identity
+                : new RotateTransform(_viewerRotationDegrees);
+            _viewerZoom = 1.0;
+            ApplyViewerZoomLayout();
+        }
+    }
+
+    private void OnViewerPlaylistToggleClick(object sender, RoutedEventArgs e)
+    {
+        WakeViewerChrome();
+        bool opening = ViewerPlaylistPanel.Visibility != Visibility.Visible;
+        SetViewerPlaylistPanelVisible(opening);
+    }
+
+    private void SetViewerPlaylistPanelVisible(bool visible)
+    {
+        if (visible)
+        {
+            if (ViewerInfoPanel.Visibility == Visibility.Visible)
+            {
+                ViewerInfoPanel.Visibility = Visibility.Collapsed;
+                CancelInfoMiniMapLoad();
+            }
+            ViewerPlaylistPanel.Visibility = Visibility.Visible;
+            BtnViewerPlaylistToggle.Background = new SolidColorBrush(Color.FromArgb(46, 59, 130, 246));
+            IconViewerPlaylist.Foreground = new SolidColorBrush(Color.FromRgb(96, 165, 250));
+            PopulateViewerPlaylist();
+        }
+        else
+        {
+            ViewerPlaylistPanel.Visibility = Visibility.Collapsed;
+            BtnViewerPlaylistToggle.ClearValue(BackgroundProperty);
+            IconViewerPlaylist.Foreground = Brushes.White;
+            Interlocked.Increment(ref _playlistSessionVersion);
+        }
+    }
+
+    private void PopulateViewerPlaylist()
+    {
+        int sessionVer = Interlocked.Increment(ref _playlistSessionVersion);
+        _suppressPlaylistSelectionChanged = true;
+        try
+        {
+            _viewerPlaylistRows.Clear();
+            long activeId = _viewingMedia?.Id ?? -1;
+            ViewerPlaylistRowItem? activeRow = null;
+            int activeIdx = -1;
+
+            for (int i = 0; i < _currentMediaItems.Count; i++)
+            {
+                var m = _currentMediaItems[i];
+                bool isCur = m.Id == activeId;
+                var cached = TryGetCachedThumbnailOnly(m.ThumbnailRelativePath);
+                var row = new ViewerPlaylistRowItem(m, cached, isCur);
+                _viewerPlaylistRows.Add(row);
+                if (isCur)
+                {
+                    activeRow = row;
+                    activeIdx = i;
+                }
+            }
+
+            if (ViewerPlaylistList.ItemsSource != _viewerPlaylistRows)
+                ViewerPlaylistList.ItemsSource = _viewerPlaylistRows;
+
+            ViewerPlaylistTitle.Text = Strings.T("Danh sách", "Playlist");
+            UpdateViewerPlaylistSubtitle(activeIdx);
+
+            if (activeRow is not null)
+            {
+                ViewerPlaylistList.SelectedItem = activeRow;
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (_playlistSessionVersion == sessionVer && ViewerPlaylistPanel.Visibility == Visibility.Visible)
+                        ViewerPlaylistList.ScrollIntoView(activeRow);
+                }, DispatcherPriority.Loaded);
+            }
+        }
+        finally
+        {
+            _suppressPlaylistSelectionChanged = false;
+        }
+    }
+
+    private void SyncViewerPlaylistActiveItem(MediaItem activeItem)
+    {
+        if (_viewerPlaylistRows.Count != _currentMediaItems.Count)
+        {
+            PopulateViewerPlaylist();
+            return;
+        }
+
+        _suppressPlaylistSelectionChanged = true;
+        try
+        {
+            ViewerPlaylistRowItem? activeRow = null;
+            int activeIdx = -1;
+            for (int i = 0; i < _viewerPlaylistRows.Count; i++)
+            {
+                var row = _viewerPlaylistRows[i];
+                bool isCur = row.Item.Id == activeItem.Id;
+                row.IsCurrent = isCur;
+                if (isCur)
+                {
+                    activeRow = row;
+                    activeIdx = i;
+                }
+            }
+
+            UpdateViewerPlaylistSubtitle(activeIdx);
+
+            if (activeRow is not null)
+            {
+                ViewerPlaylistList.SelectedItem = activeRow;
+                ViewerPlaylistList.ScrollIntoView(activeRow);
+            }
+        }
+        finally
+        {
+            _suppressPlaylistSelectionChanged = false;
+        }
+    }
+
+    private void UpdateViewerPlaylistSubtitle(int activeIdx)
+    {
+        bool hasExactTotal = _scrubberTotalCount > 0;
+        int totalCount = hasExactTotal ? _scrubberTotalCount : _currentMediaItems.Count;
+        string suffix = (!hasExactTotal && _hasMoreMediaItems) ? "+" : string.Empty;
+
+        if (activeIdx >= 0)
+        {
+            int globalPos = _loadedWindowStartOffset + activeIdx + 1;
+            if (totalCount < globalPos) totalCount = globalPos;
+            ViewerPlaylistSubtitle.Text = $"{globalPos:N0} / {totalCount:N0}{suffix}";
+        }
+        else
+        {
+            ViewerPlaylistSubtitle.Text = Strings.T($"{totalCount:N0}{suffix} mục", $"{totalCount:N0}{suffix} items");
+        }
+    }
+
+    private void AppendNewItemsToViewerPlaylist()
+    {
+        if (_currentMediaItems.Count <= _viewerPlaylistRows.Count)
+        {
+            int idx = _viewingMedia is not null ? _currentMediaItems.FindIndex(m => m.Id == _viewingMedia.Id) : -1;
+            UpdateViewerPlaylistSubtitle(idx);
+            return;
+        }
+
+        long activeId = _viewingMedia?.Id ?? -1;
+        for (int i = _viewerPlaylistRows.Count; i < _currentMediaItems.Count; i++)
+        {
+            var m = _currentMediaItems[i];
+            var cached = TryGetCachedThumbnailOnly(m.ThumbnailRelativePath);
+            _viewerPlaylistRows.Add(new ViewerPlaylistRowItem(m, cached, m.Id == activeId));
+        }
+
+        int activeIdx = activeId > 0 ? _currentMediaItems.FindIndex(m => m.Id == activeId) : -1;
+        UpdateViewerPlaylistSubtitle(activeIdx);
+    }
+
+    private void ViewerPlaylistList_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (ViewerPlaylistPanel.Visibility != Visibility.Visible || !_hasMoreMediaItems || _isLoadingMoreMedia)
+            return;
+
+        if (e.ExtentHeight > 0 && (e.VerticalOffset + e.ViewportHeight) >= e.ExtentHeight - 450)
+        {
+            LoadMoreMediaZoneAsync(_mediaLoadVersion, _currentSection, BlueZoneChunkSize);
+        }
+    }
+
+    private void ViewerPlaylistList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressPlaylistSelectionChanged)
+            return;
+        if (ViewerPlaylistList.SelectedItem is ViewerPlaylistRowItem row && row.Item.Id != _viewingMedia?.Id)
+        {
+            _ = OpenViewerAsync(row.Item);
+        }
+    }
+
+    private void ViewerPlaylistRow_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.DataContext is ViewerPlaylistRowItem row && row.Item.Id != _viewingMedia?.Id)
+        {
+            _ = OpenViewerAsync(row.Item);
+        }
+    }
+
+    private void ViewerPlaylistRow_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.DataContext is ViewerPlaylistRowItem row)
+            QueuePlaylistRowThumbnail(row);
+    }
+
+    private void ViewerPlaylistRow_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is ViewerPlaylistRowItem row)
+            QueuePlaylistRowThumbnail(row);
+    }
+
+    private void QueuePlaylistRowThumbnail(ViewerPlaylistRowItem row)
+    {
+        if (row.Thumbnail is not null || !row.TryMarkThumbRequested())
+            return;
+
+        string? relThumb = row.Item.ThumbnailRelativePath;
+        if (string.IsNullOrWhiteSpace(relThumb))
+            return;
+
+        var cached = TryGetCachedThumbnailOnly(relThumb);
+        if (cached is not null)
+        {
+            row.Thumbnail = cached;
+            return;
+        }
+
+        int sessionVer = _playlistSessionVersion;
+        string fullThumb = _session.Paths.ToFullPath(relThumb);
+        _ = Task.Run(async () =>
+        {
+            await _playlistThumbLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_playlistSessionVersion != sessionVer || _isWindowClosing)
+                    return;
+
+                var bmp = LoadBitmapFromFile(fullThumb);
+                if (bmp is not null)
+                {
+                    _thumbCache.Set(relThumb, bmp);
+                    if (_playlistSessionVersion == sessionVer)
+                    {
+                        _ = Dispatcher.BeginInvoke(() =>
+                        {
+                            if (_playlistSessionVersion == sessionVer)
+                                row.Thumbnail = bmp;
+                        }, DispatcherPriority.Background);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                _playlistThumbLock.Release();
+            }
+        });
     }
 
     private void OnViewerMoreClick(object sender, RoutedEventArgs e)
@@ -9134,6 +9891,22 @@ public partial class MainWindow : FluentWindow
 
         try
         {
+            // Khi LibVLC đã chạy hết (Ended), p.Time thường dừng sớm hơn p.Length vài trăm ms
+            // (do timestamp khung hình cuối). Giữ nguyên thanh tiến trình ở 100% thay vì kéo lùi lại.
+            if (p.State == VLCState.Ended)
+            {
+                if (_seekRatio < 1.0)
+                    SetSeekBarVisualRatio(1.0);
+                long totalMs = GetActiveVideoDurationMs();
+                if (totalMs > 0)
+                {
+                    string totalText = FormatShortTime(totalMs);
+                    VideoTimeText.Text = $"{totalText} / {totalText}";
+                }
+                IconVideoPlayPause.Symbol = SymbolRegular.Play20;
+                return;
+            }
+
             long len = p.Length;
             long cur = p.Time;
             if (len > 0)
@@ -9145,8 +9918,12 @@ public partial class MainWindow : FluentWindow
             IconVideoPlayPause.Symbol = p.IsPlaying ? SymbolRegular.Pause20 : SymbolRegular.Play20;
             if (p.IsPlaying)
             {
-                // Đảm bảo cửa sổ con Direct3D11 nội bộ của LibVLC không nuốt cú click chuột (để click 3 lần luôn ăn!)
-                NativeVideoHost.DisableChildMouseCapture();
+                // Chỉ gọi DisableChildMouseCapture() đúng 1 lần sau khi cửa sổ con Direct3D11 đã sẵn sàng (không lặp 5 lần/giây)
+                if (!_childMouseCaptureDisabledForCurrentPlay)
+                {
+                    _childMouseCaptureDisabledForCurrentPlay = true;
+                    NativeVideoHost.DisableChildMouseCapture();
+                }
                 if (ViewerLoadingOverlay.Visibility == Visibility.Visible)
                     ViewerLoadingOverlay.Visibility = Visibility.Collapsed;
                 if (ViewerTopLoadingPill.Visibility == Visibility.Visible)
@@ -9162,16 +9939,21 @@ public partial class MainWindow : FluentWindow
     {
         _isSeekingVideo = true;
         CustomSeekBarTrack.CaptureMouse();
-        double ratio = ComputeSeekRatioFromPoint(e.GetPosition(CustomSeekBarTrack));
+        var pt = e.GetPosition(CustomSeekBarTrack);
+        double ratio = ComputeSeekRatioFromPoint(pt);
         SetSeekBarVisualRatio(ratio);
+        UpdateSeekHoverPreview(pt, ratio);
         SeekVlcToRatio(ratio);
         e.Handled = true;
     }
 
     private void CustomSeekBar_MouseMove(object sender, MouseEventArgs e)
     {
+        var pt = e.GetPosition(CustomSeekBarTrack);
+        double ratio = ComputeSeekRatioFromPoint(pt);
+        UpdateSeekHoverPreview(pt, ratio);
+
         if (!_isSeekingVideo) return;
-        double ratio = ComputeSeekRatioFromPoint(e.GetPosition(CustomSeekBarTrack));
         SetSeekBarVisualRatio(ratio);
         SeekVlcToRatio(ratio);
     }
@@ -9181,10 +9963,79 @@ public partial class MainWindow : FluentWindow
         if (!_isSeekingVideo) return;
         _isSeekingVideo = false;
         CustomSeekBarTrack.ReleaseMouseCapture();
-        double ratio = ComputeSeekRatioFromPoint(e.GetPosition(CustomSeekBarTrack));
+        var pt = e.GetPosition(CustomSeekBarTrack);
+        double ratio = ComputeSeekRatioFromPoint(pt);
         SetSeekBarVisualRatio(ratio);
         SeekVlcToRatio(ratio);
+
+        if (!CustomSeekBarTrack.IsMouseOver)
+            HideSeekHoverPreview();
+        else
+            UpdateSeekHoverPreview(pt, ratio);
+
         e.Handled = true;
+    }
+
+    private void CustomSeekBar_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (!_isSeekingVideo)
+            HideSeekHoverPreview();
+    }
+
+    private long GetActiveVideoDurationMs()
+    {
+        try
+        {
+            long len = _vlcPlayer?.Length ?? 0;
+            if (len > 0) return len;
+        }
+        catch { }
+
+        return _viewingMedia?.DurationMs ?? 0;
+    }
+
+    private static string FormatHoverTime(long ms)
+    {
+        if (ms <= 0) return "00:00";
+        var ts = TimeSpan.FromMilliseconds(ms);
+        return ts.Hours > 0 ? $"{ts.Hours}:{ts.Minutes:D2}:{ts.Seconds:D2}" : $"{ts.Minutes:D2}:{ts.Seconds:D2}";
+    }
+
+    private void UpdateSeekHoverPreview(Point pt, double ratio)
+    {
+        double w = CustomSeekBarTrack.ActualWidth;
+        long totalMs = GetActiveVideoDurationMs();
+        if (w <= 1 || totalMs <= 0 || VideoControlsPanel.Visibility != Visibility.Visible || _isImmersiveChromeHidden)
+        {
+            HideSeekHoverPreview();
+            return;
+        }
+
+        double x = Math.Clamp(ratio * w, 0, w);
+        CustomSeekHoverIndicatorTranslate.X = x - (CustomSeekHoverIndicator.Width / 2.0);
+        CustomSeekHoverIndicator.Visibility = Visibility.Visible;
+
+        long hoverMs = (long)Math.Round(ratio * totalMs);
+        SeekHoverTimeText.Text = FormatHoverTime(hoverMs);
+
+        if (!SeekHoverTimePopup.IsOpen)
+            SeekHoverTimePopup.IsOpen = true;
+
+        SeekHoverTooltipContent.UpdateLayout();
+        double popupW = SeekHoverTooltipContent.ActualWidth > 1 ? SeekHoverTooltipContent.ActualWidth : 48.0;
+        double popupH = SeekHoverTooltipContent.ActualHeight > 1 ? SeekHoverTooltipContent.ActualHeight : 30.0;
+
+        double clampedX = Math.Clamp(x - popupW / 2.0, 0, Math.Max(0, w - popupW));
+        SeekHoverTimePopup.HorizontalOffset = clampedX;
+        SeekHoverTimePopup.VerticalOffset = -popupH - 4.0;
+    }
+
+    private void HideSeekHoverPreview()
+    {
+        if (CustomSeekHoverIndicator is not null)
+            CustomSeekHoverIndicator.Visibility = Visibility.Collapsed;
+        if (SeekHoverTimePopup is not null && SeekHoverTimePopup.IsOpen)
+            SeekHoverTimePopup.IsOpen = false;
     }
 
     private double ComputeSeekRatioFromPoint(Point pt)
@@ -9443,6 +10294,7 @@ public partial class MainWindow : FluentWindow
             || _isSeekingVideo
             || _isDraggingVolume
             || ViewerInfoPanel.Visibility == Visibility.Visible
+            || ViewerPlaylistPanel.IsMouseOver
             || ViewerTopBar.IsMouseOver
             || VideoControlsPanel.IsMouseOver
             || ViewerMorePopup.IsOpen
@@ -9510,15 +10362,25 @@ public partial class MainWindow : FluentWindow
             _stageClickCount = 0;
             _stageClickIgnoreUntilUtc = DateTime.UtcNow.AddMilliseconds(380);
             EnterImmersiveFullView();
+            return;
+        }
+
+        // Nhấn trực tiếp vào vùng video (hoặc vùng đen 2 bên) để Phát / Tạm dừng ngay
+        if (_viewingMedia?.MediaType == MediaKind.Video)
+        {
+            WakeViewerChrome();
+            OnVideoPlayPauseClick(this, new RoutedEventArgs());
         }
     }
 
     private void EnterImmersiveFullView()
     {
+        HideSeekHoverPreview();
         _isImmersiveChromeHidden = true;
         int transVer = ++_immersiveTransitionVersion;
 
         ViewerInfoPanel.Visibility = Visibility.Collapsed;
+        SetViewerPlaylistPanelVisible(false);
         BtnViewerPrev.Visibility = Visibility.Collapsed;
         BtnViewerNext.Visibility = Visibility.Collapsed;
 
@@ -9623,6 +10485,8 @@ public partial class MainWindow : FluentWindow
     private void SetViewerChromeFaded(bool faded, bool immediate)
     {
         _viewerChromeFaded = faded;
+        if (faded)
+            HideSeekHoverPreview();
         double targetOpacity = faded ? 0.0 : 1.0;
 
         if (immediate)
@@ -9713,20 +10577,24 @@ public partial class MainWindow : FluentWindow
         return ts.Hours > 0 ? $"{ts.Hours}:{ts.Minutes:D2}:{ts.Seconds:D2}" : $"{ts.Minutes}:{ts.Seconds:D2}";
     }
 
-    private MediaPlayer EnsureSingleVlcPlayerLocked(LibVLC vlc, IntPtr hwnd)
+    private MediaPlayer CreateVlcPlayerWithEvents(LibVLC vlc, IntPtr hwnd)
     {
-        if (_vlcPlayer is null)
+        var player = new MediaPlayer(vlc)
         {
-            var player = new MediaPlayer(vlc)
-            {
-                Hwnd = hwnd,
-                EnableMouseInput = false,
-                EnableKeyInput = false
-            };
+            EnableMouseInput = false,
+            EnableKeyInput = false
+        };
+        if (hwnd != IntPtr.Zero)
+            player.Hwnd = hwnd;
 
-            player.Playing += (_, _) =>
+        player.Playing += (_, _) =>
+        {
+            int playVer = _vlcPlaybackVersion;
+            EndVlcStartupDiskPriority();
+
+            // Không đọc player.Size / player.Media.Tracks trực tiếp trên native callback thread của LibVLC (tránh khựng khung đầu)
+            _ = Task.Run(() =>
             {
-                int playVer = _vlcPlaybackVersion;
                 uint vw = 0, vh = 0;
                 try
                 {
@@ -9755,16 +10623,26 @@ public partial class MainWindow : FluentWindow
                 {
                     if (_viewerOpenVersion == playVer)
                     {
-                        if (vw > 0 && vh > 0)
+                        if (_viewerRotationDegrees == 0 && vw > 0 && vh > 0)
                         {
                             _activeVideoAspectWidth = vw;
                             _activeVideoAspectHeight = vh;
-                            ApplyVideoHostAspectLayout();
                         }
+                        ApplyVideoHostAspectLayout();
                         NativeVideoHost.DisableChildMouseCapture();
                         ViewerLoadingOverlay.Visibility = Visibility.Collapsed;
                         ViewerTopLoadingPill.Visibility = Visibility.Collapsed;
-                        IconVideoPlayPause.Symbol = SymbolRegular.Pause20;
+
+                        if (_vlcPauseOnNextPlaying)
+                        {
+                            _vlcPauseOnNextPlaying = false;
+                            IconVideoPlayPause.Symbol = SymbolRegular.Play20;
+                            _ = Task.Run(() => { try { player.SetPause(true); } catch { } });
+                        }
+                        else
+                        {
+                            IconVideoPlayPause.Symbol = SymbolRegular.Pause20;
+                        }
 
                         if (_vlcIsLiveClip && _isPlayingLiveClip)
                         {
@@ -9778,36 +10656,83 @@ public partial class MainWindow : FluentWindow
                         }
                     }
                 });
-            };
+            });
+        };
 
-            player.EndReached += (_, _) =>
+        player.EndReached += (_, _) =>
+        {
+            int playVer = _vlcPlaybackVersion;
+            bool wasLive = _vlcIsLiveClip;
+            Dispatcher.BeginInvoke(() =>
             {
-                int playVer = _vlcPlaybackVersion;
-                bool wasLive = _vlcIsLiveClip;
-                Dispatcher.BeginInvoke(() =>
+                if (_viewerOpenVersion != playVer)
+                    return;
+
+                if (wasLive && _isPlayingLiveClip)
                 {
-                    if (_viewerOpenVersion != playVer)
-                        return;
-
-                    if (wasLive && _isPlayingLiveClip)
+                    StopLivePhotoClip();
+                }
+                else
+                {
+                    SetSeekBarVisualRatio(1.0);
+                    long totalMs = GetActiveVideoDurationMs();
+                    if (totalMs > 0)
                     {
-                        StopLivePhotoClip();
+                        string totalText = FormatShortTime(totalMs);
+                        VideoTimeText.Text = $"{totalText} / {totalText}";
                     }
-                    else
-                    {
-                        SetSeekBarVisualRatio(1.0);
-                        IconVideoPlayPause.Symbol = SymbolRegular.Play20;
-                    }
-                });
-            };
+                    IconVideoPlayPause.Symbol = SymbolRegular.Play20;
+                }
+            });
+        };
 
-            _vlcPlayer = player;
-        }
-
-        return _vlcPlayer;
+        return player;
     }
 
-    private async Task StartVlcPlaybackAsync(string videoFullPath, int expectedVersion, bool isLiveClip)
+    private MediaPlayer EnsureSingleVlcPlayerLocked(LibVLC vlc, IntPtr hwnd)
+    {
+        if (_normalVlcPlayer is null)
+        {
+            _normalVlcPlayer = CreateVlcPlayerWithEvents(vlc, hwnd);
+            _vlcPlayer ??= _normalVlcPlayer;
+        }
+        return _normalVlcPlayer;
+    }
+
+    private (LibVLC Vlc, MediaPlayer Player) EnsureRotatedVlcPlayerLocked(int angle, IntPtr hwnd)
+    {
+        if (_rotatedLibVlc is not null && _rotatedVlcPlayer is not null && _rotatedLibVlcAngle == angle)
+            return (_rotatedLibVlc, _rotatedVlcPlayer);
+
+        if (_rotatedVlcPlayer is not null)
+        {
+            try { _rotatedVlcPlayer.Stop(); } catch { }
+            try { _rotatedVlcPlayer.Hwnd = IntPtr.Zero; } catch { }
+            try { _rotatedVlcPlayer.Dispose(); } catch { }
+            _rotatedVlcPlayer = null;
+        }
+        if (_rotatedLibVlc is not null)
+        {
+            try { _rotatedLibVlc.Dispose(); } catch { }
+            _rotatedLibVlc = null;
+        }
+
+        // LibVLC 3.x: --video-filter=transform và --transform-type CHỈ có hiệu lực khi truyền qua constructor LibVLC
+        // (Media.AddOption bỏ qua vì không phải safe per-media option), kèm --avcodec-hw=none để bộ lọc chạy thật trên mọi video.
+        var rotVlc = new LibVLC(
+            "--no-video-title-show",
+            GetVlcFileCachingOption(),
+            "--avcodec-hw=none",
+            "--video-filter=transform",
+            $"--transform-type={angle}");
+        var rotPlayer = CreateVlcPlayerWithEvents(rotVlc, hwnd);
+        _rotatedLibVlc = rotVlc;
+        _rotatedVlcPlayer = rotPlayer;
+        _rotatedLibVlcAngle = angle;
+        return (rotVlc, rotPlayer);
+    }
+
+    private async Task StartVlcPlaybackAsync(string videoFullPath, int expectedVersion, bool isLiveClip, long resumeMs = 0, bool startPaused = false, float? rateOverride = null)
     {
         if (!File.Exists(videoFullPath))
         {
@@ -9816,6 +10741,9 @@ public partial class MainWindow : FluentWindow
             StatusText.Text = $"Không tìm thấy tệp video: {videoFullPath}";
             return;
         }
+
+        // Khởi chạy nạp LibVLC song song trong lúc chờ Win32VideoHost tạo xong child HWND
+        var vlcTask = EnsureLibVlcAsync();
 
         // Chờ 1 nhịp render để Win32VideoHost chắc chắn đã tạo xong child HWND
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Loaded);
@@ -9833,7 +10761,7 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        var vlc = await EnsureLibVlcAsync();
+        var vlc = await vlcTask;
         if (vlc is null || _viewerOpenVersion != expectedVersion || ViewerOverlay.Visibility != Visibility.Visible)
         {
             ViewerLoadingOverlay.Visibility = Visibility.Collapsed;
@@ -9848,43 +10776,77 @@ public partial class MainWindow : FluentWindow
         {
             // Tuần tự hóa 100% thao tác Stop cũ -> Play mới trên CÙNG 1 MediaPlayer + CÙNG 1 HWND
             // Loại bỏ tuyệt đối xung đột Direct3D11 SwapChain gây bung cửa sổ rời "VLC (Direct3D11 output)"!
+            // Giữ cờ ưu tiên đầu từ đĩa cho đến khi player.Playing thực sự bật (hoặc tối đa 2.5s) để HDD USB không bị nghẽn giây đầu.
+            _childMouseCaptureDisabledForCurrentPlay = false;
+            BeginVlcStartupDiskPriority(expectedVersion);
             await Task.Run(async () =>
             {
-                _session.BeginViewerMediaLoad();
                 await _vlcOpLock.WaitAsync();
                 try
                 {
                     if (_viewerOpenVersion != expectedVersion)
+                    {
+                        EndVlcStartupDiskPriority();
                         return;
-
-                    var player = EnsureSingleVlcPlayerLocked(vlc, hwnd);
+                    }
 
                     // Dừng dứt điểm luồng cũ trước khi nạp luồng mới vào cùng HWND
-                    if (player.State is VLCState.Playing or VLCState.Paused or VLCState.Opening or VLCState.Buffering or VLCState.Ended)
+                    var prevPlayer = _vlcPlayer;
+                    if (prevPlayer is not null && prevPlayer.State is VLCState.Playing or VLCState.Paused or VLCState.Opening or VLCState.Buffering or VLCState.Ended)
                     {
-                        player.Stop();
+                        prevPlayer.Stop();
                     }
 
                     if (_viewerOpenVersion != expectedVersion)
+                    {
+                        EndVlcStartupDiskPriority();
                         return;
+                    }
 
+                    int rot = _viewerRotationDegrees;
+                    LibVLC targetVlc;
+                    MediaPlayer player;
+                    if (!isLiveClip && rot is 90 or 180 or 270)
+                    {
+                        if (prevPlayer is not null && !ReferenceEquals(prevPlayer, _rotatedVlcPlayer))
+                            try { prevPlayer.Hwnd = IntPtr.Zero; } catch { }
+                        (targetVlc, player) = EnsureRotatedVlcPlayerLocked(rot, hwnd);
+                    }
+                    else
+                    {
+                        if (prevPlayer is not null && ReferenceEquals(prevPlayer, _rotatedVlcPlayer))
+                            try { prevPlayer.Hwnd = IntPtr.Zero; } catch { }
+                        targetVlc = vlc;
+                        player = EnsureSingleVlcPlayerLocked(vlc, hwnd);
+                    }
+
+                    _vlcPlayer = player;
                     if (player.Hwnd != hwnd)
                         player.Hwnd = hwnd;
 
                     _vlcPlaybackVersion = expectedVersion;
                     _vlcIsLiveClip = isLiveClip;
+                    _vlcPauseOnNextPlaying = startPaused;
 
                     player.Volume = targetVolume;
                     player.Mute = targetMuted;
-                    player.SetRate(1.0f);
+                    player.SetRate(rateOverride ?? 1.0f);
 
-                    using var vlcMedia = new LibVLCSharp.Shared.Media(vlc, new Uri(videoFullPath));
+                    using var vlcMedia = new LibVLCSharp.Shared.Media(targetVlc, new Uri(videoFullPath));
+                    if (!isLiveClip && resumeMs > 250)
+                    {
+                        vlcMedia.AddOption($":start-time={(resumeMs / 1000.0).ToString("F2", CultureInfo.InvariantCulture)}");
+                    }
                     player.Play(vlcMedia);
+                }
+                catch
+                {
+                    EndVlcStartupDiskPriority();
+                    throw;
                 }
                 finally
                 {
                     _vlcOpLock.Release();
-                    _session.EndViewerMediaLoad();
                 }
             });
         }
@@ -10159,19 +11121,24 @@ public partial class MainWindow : FluentWindow
     private void CloseViewer()
     {
         ViewerMorePopup.IsOpen = false;
+        HideSeekHoverPreview();
         if (_isViewerTrueFullscreen)
             ExitViewerTrueFullscreen();
         int closeVersion = Interlocked.Increment(ref _viewerOpenVersion);
         _videoProgressTimer.Stop();
         _viewerIdleTimer.Stop();
         _viewerToastTimer.Stop();
+        HideSeekHoverPreview();
         ViewerTopToastPill.Visibility = Visibility.Collapsed;
         ResetImmersiveStateImmediate();
         SetViewerChromeFaded(false, immediate: true);
         _isPlayingLiveClip = false;
         _session.SetViewerVideoPlaying(false);
         _viewerZoom = 1.0;
+        ResetViewerRotation();
+        EndVlcStartupDiskPriority();
         StopVlcInBackgroundSerialized(closeVersion);
+        ReleaseViewerHeavyMemory();
         CleanupTempLivePreview();
         _activeLiveVideoPath = null;
         BtnPlayLivePhoto.Visibility = Visibility.Collapsed;
@@ -10181,9 +11148,11 @@ public partial class MainWindow : FluentWindow
         ViewerTopLoadingPill.Visibility = Visibility.Collapsed;
         VideoHostContainer.Visibility = Visibility.Collapsed;
         ViewerInfoPanel.Visibility = Visibility.Collapsed;
+        SetViewerPlaylistPanelVisible(false);
         FullViewerImage.Source = null;
         ViewerOverlay.Visibility = Visibility.Collapsed;
         SetPlacesMapAirspaceHidden(false);
+        long lastViewedId = _viewingMedia?.Id ?? 0;
         _viewingMedia = null;
 
         if (_viewerRemovedIds.Count > 0)
@@ -10200,6 +11169,53 @@ public partial class MainWindow : FluentWindow
             _needsGridRefreshOnViewerClose = false;
             RefreshCurrentView();
         }
+
+        if (lastViewedId > 0)
+        {
+            HighlightAndScrollToLastViewedMedia(lastViewedId);
+        }
+    }
+
+    private void HighlightAndScrollToLastViewedMedia(long mediaId)
+    {
+        _lastViewedMediaId = mediaId;
+        foreach (var tile in _currentTimeline.AllTilesInOrder)
+            tile.IsLastViewed = tile.Item.Id == mediaId;
+
+        var targetRow = _timelineRows.FirstOrDefault(r => r.Tiles.Any(t => t.Item.Id == mediaId));
+        if (targetRow is null)
+            return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            var scroll = FindDescendantScrollViewer(TimelineListBox);
+            if (scroll is null)
+                return;
+
+            TimelineListBox.UpdateLayout();
+            TimelineListBox.ScrollIntoView(targetRow);
+            TimelineListBox.UpdateLayout();
+
+            // Căn hàng chứa tệp vừa xem vào gần giữa khung nhìn để dễ thấy ngay lập tức
+            for (int pass = 0; pass < 3; pass++)
+            {
+                if (TimelineListBox.ItemContainerGenerator.ContainerFromItem(targetRow) is not FrameworkElement container)
+                    break;
+
+                double currentY = container.TranslatePoint(new Point(), TimelineListBox).Y;
+                double desiredY = Math.Max(12, (scroll.ViewportHeight - container.ActualHeight) * 0.42);
+                double delta = currentY - desiredY;
+                if (Math.Abs(delta) < 1.5)
+                    break;
+
+                double nextOffset = Math.Clamp(scroll.VerticalOffset + delta, 0, scroll.ScrollableHeight);
+                if (Math.Abs(nextOffset - scroll.VerticalOffset) < 0.5)
+                    break;
+
+                scroll.ScrollToVerticalOffset(nextOffset);
+                TimelineListBox.UpdateLayout();
+            }
+        }, DispatcherPriority.Loaded);
     }
 
     /// <summary>
@@ -10229,23 +11245,126 @@ public partial class MainWindow : FluentWindow
         });
     }
 
+    private void MarkUserInteraction()
+    {
+        _lastUserInteractionUtc = DateTime.UtcNow;
+        _didIdleRamTrimSinceLastActivity = false;
+    }
+
+    private void ClearFullImageCache()
+    {
+        lock (_fullImageCacheLock)
+        {
+            _fullImageCacheMap.Clear();
+            _fullImageCacheLru.Clear();
+        }
+    }
+
+    private void ReleaseRotatedVlcInBackground()
+    {
+        if (_rotatedLibVlc is null && _rotatedVlcPlayer is null)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            await _vlcOpLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_viewerRotationDegrees != 0 && ViewerOverlay.Visibility == Visibility.Visible)
+                    return;
+
+                var rotPlayer = _rotatedVlcPlayer;
+                _rotatedVlcPlayer = null;
+                if (ReferenceEquals(_vlcPlayer, rotPlayer))
+                    _vlcPlayer = _normalVlcPlayer;
+
+                var rotVlc = _rotatedLibVlc;
+                _rotatedLibVlc = null;
+                _rotatedLibVlcAngle = 0;
+
+                if (rotPlayer is not null)
+                {
+                    try { rotPlayer.Stop(); } catch { }
+                    try { rotPlayer.Hwnd = IntPtr.Zero; } catch { }
+                    try { rotPlayer.Dispose(); } catch { }
+                }
+                if (rotVlc is not null)
+                {
+                    try { rotVlc.Dispose(); } catch { }
+                }
+            }
+            finally
+            {
+                _vlcOpLock.Release();
+            }
+        });
+    }
+
+    private void ReleaseViewerHeavyMemory()
+    {
+        ClearFullImageCache();
+        ReleaseRotatedVlcInBackground();
+    }
+
+    internal void TrimMemoryForBackgroundOrIdle(bool clearTimelineCache, int thumbKeepCount)
+    {
+        ClearFullImageCache();
+        ReleaseRotatedVlcInBackground();
+        if (clearTimelineCache)
+            _timelineViewCache.Clear();
+        if (thumbKeepCount >= 0)
+            _thumbCache.TrimTo(thumbKeepCount);
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+                SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+            }
+            catch { }
+        });
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
     private void DisposeVlcOnClosing()
     {
-        // LV-023: Synchronize with _vlcOpLock (bounded wait) so background Stop/Play tasks cannot race native Dispose().
-        bool acquired = false;
-        try { acquired = _vlcOpLock.Wait(TimeSpan.FromSeconds(2)); } catch (ObjectDisposedException) { }
+        _isWindowClosing = true;
+        // LV-023: Synchronize with _libVlcInitLock & _vlcOpLock (bounded wait) so background Prewarm/Stop/Play tasks cannot race native Dispose().
+        bool initAcquired = false;
+        bool opAcquired = false;
+        try { initAcquired = _libVlcInitLock.Wait(TimeSpan.FromSeconds(2)); } catch (ObjectDisposedException) { }
+        try { opAcquired = _vlcOpLock.Wait(TimeSpan.FromSeconds(2)); } catch (ObjectDisposedException) { }
         try
         {
-            var p = _vlcPlayer;
+            var pNormal = _normalVlcPlayer;
+            _normalVlcPlayer = null;
+            var pRot = _rotatedVlcPlayer;
+            _rotatedVlcPlayer = null;
             _vlcPlayer = null;
             var vlc = _libVlc;
             _libVlc = null;
+            var rotVlc = _rotatedLibVlc;
+            _rotatedLibVlc = null;
 
-            if (p is not null)
+            foreach (var p in new[] { pNormal, pRot })
             {
-                try { p.Stop(); } catch { }
-                try { p.Hwnd = IntPtr.Zero; } catch { }
-                try { p.Dispose(); } catch { }
+                if (p is not null)
+                {
+                    try { p.Stop(); } catch { }
+                    try { p.Hwnd = IntPtr.Zero; } catch { }
+                    try { p.Dispose(); } catch { }
+                }
+            }
+            if (rotVlc is not null)
+            {
+                try { rotVlc.Dispose(); } catch { }
             }
             if (vlc is not null)
             {
@@ -10254,9 +11373,13 @@ public partial class MainWindow : FluentWindow
         }
         finally
         {
-            if (acquired)
+            if (opAcquired)
             {
                 try { _vlcOpLock.Release(); } catch (ObjectDisposedException) { }
+            }
+            if (initAcquired)
+            {
+                try { _libVlcInitLock.Release(); } catch (ObjectDisposedException) { }
             }
         }
     }
@@ -11062,11 +12185,81 @@ public partial class MainWindow : FluentWindow
     private long? _selectedPersonId;
     private string _selectedPetKind = "all";
     private bool _showHiddenPeople;
+    private bool _showSingleFacePeople;
+    private bool _isReclusteringPeople;
     private List<PersonGroup> _peopleGroups = new();
     private LocalVault.Core.AI.AiScanProgress? _latestAiProgress;
     private int _aiUiDispatchScheduled;
     private DispatcherTimer? _aiAutoScanDebounceTimer;
     private volatile bool _aiYieldedToImport;
+    private bool _aiFullCycleActive;
+    private bool _aiCycleDonePeoplePets;
+    private bool _aiCycleDoneOcr;
+    private bool _aiCycleDoneSemantic;
+    private int _aiCycleFacesFound;
+    private int _aiCyclePetsFound;
+    private int _aiCycleDocsFound;
+    private int _aiCycleSemanticIndexed;
+
+    private bool IsAnyAiPipelineRunning =>
+        _session.AiScanner.IsRunning || _session.DocumentScanner.IsRunning || _session.SemanticSearch.IsIndexing;
+
+    private void SetStatusBarIndicator(bool isBusy, bool isError = false, bool isWarning = false)
+    {
+        if (isBusy)
+        {
+            StatusBusySpinner.Visibility = Visibility.Visible;
+            StatusIcon.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        StatusBusySpinner.Visibility = Visibility.Collapsed;
+        StatusIcon.Visibility = Visibility.Visible;
+        if (isError)
+        {
+            StatusIcon.Symbol = SymbolRegular.DismissCircle20;
+            StatusIcon.Foreground = CreateFrozenBrush(Color.FromRgb(239, 68, 68));
+        }
+        else if (isWarning)
+        {
+            StatusIcon.Symbol = SymbolRegular.Warning20;
+            StatusIcon.Foreground = CreateFrozenBrush(Color.FromRgb(245, 158, 11));
+        }
+        else
+        {
+            StatusIcon.Symbol = SymbolRegular.CheckmarkCircle20;
+            StatusIcon.Foreground = CreateFrozenBrush(Color.FromRgb(34, 197, 94));
+        }
+    }
+
+    private string BuildAiCycleCompletionSummary()
+    {
+        var parts = new List<string>(4);
+        if (_aiCycleFacesFound > 0)
+            parts.Add(Strings.T($"{_aiCycleFacesFound:N0} khuôn mặt", $"{_aiCycleFacesFound:N0} face(s)"));
+        if (_aiCyclePetsFound > 0)
+            parts.Add(Strings.T($"{_aiCyclePetsFound:N0} thú cưng", $"{_aiCyclePetsFound:N0} pet(s)"));
+        if (_aiCycleDocsFound > 0)
+            parts.Add(Strings.T($"{_aiCycleDocsFound:N0} tài liệu", $"{_aiCycleDocsFound:N0} document(s)"));
+        if (_aiCycleSemanticIndexed > 0)
+            parts.Add(Strings.T($"{_aiCycleSemanticIndexed:N0} chỉ mục tìm kiếm", $"{_aiCycleSemanticIndexed:N0} search index(es)"));
+
+        return parts.Count > 0
+            ? Strings.T($"Quét AI hoàn tất toàn bộ chu trình: {string.Join(", ", parts)}.", $"All AI scan cycles complete: {string.Join(", ", parts)}.")
+            : Strings.T("Quét AI hoàn tất toàn bộ chu trình (thư viện đã cập nhật đầy đủ).", "All AI scan cycles complete (library up to date).");
+    }
+
+    private void ResetAiCycleCounters()
+    {
+        _aiFullCycleActive = false;
+        _aiCycleDonePeoplePets = false;
+        _aiCycleDoneOcr = false;
+        _aiCycleDoneSemantic = false;
+        _aiCycleFacesFound = 0;
+        _aiCyclePetsFound = 0;
+        _aiCycleDocsFound = 0;
+        _aiCycleSemanticIndexed = 0;
+    }
 
     private void ScheduleProactiveAiAutoScan(int delayMs = 2500)
     {
@@ -11093,36 +12286,106 @@ public partial class MainWindow : FluentWindow
 
     private void TriggerProactiveAiAutoScanIfNeeded()
     {
-        if (!_session.Config.AutoScanAiAfterImport || _session.AiScanner.IsRunning || _session.ImportQueue.GetSnapshot().IsBusy)
+        if (!_session.Config.AutoScanAiAfterImport || IsAnyAiPipelineRunning || _session.ImportQueue.GetSnapshot().IsBusy)
             return;
+
+        bool skipPeoplePets = _aiCycleDonePeoplePets;
+        bool skipOcr = _aiCycleDoneOcr;
+        bool skipSemantic = _aiCycleDoneSemantic;
 
         _ = Task.Run(() =>
         {
             try
             {
-                var (uf, up, _) = _session.Repository.GetAiScanPendingCounts();
-                bool needFaces = _session.AiScanner.HasFaceModels && uf > 0;
-                bool needPets = _session.AiScanner.HasPetModels && up > 0;
-                if (needFaces || needPets)
+                // Chu trình 1: Người & Thú cưng (chỉ chạy tối đa 1 lượt trong mỗi phiên tự động để tuyệt đối không lặp vô hạn)
+                if (!skipPeoplePets)
                 {
-                    _session.AiScanner.TryStartScan(scanFaces: needFaces, scanPets: needPets, rescanAll: false);
+                    var (uf, up, _) = _session.Repository.GetAiScanPendingCounts();
+                    bool needFaces = _session.AiScanner.HasFaceModels && uf > 0;
+                    bool needPets = _session.AiScanner.HasPetModels && up > 0;
+                    if (needFaces || needPets)
+                    {
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (!_aiFullCycleActive)
+                            {
+                                ResetAiCycleCounters();
+                                _aiFullCycleActive = true;
+                            }
+                            _aiCycleDonePeoplePets = true;
+                            SetStatusBarIndicator(isBusy: true);
+                            StatusText.Text = Strings.T(
+                                "Đang thực thi quét AI [1/3 • Người & Thú cưng]...",
+                                "Running AI scan [1/3 • People & Pets]...");
+                        });
+                        _session.AiScanner.TryStartScan(scanFaces: needFaces, scanPets: needPets, rescanAll: false);
+                        return;
+                    }
                 }
-                else if (_session.DocumentScanner.HasOcrModels && !_session.DocumentScanner.IsRunning)
+
+                // Chu trình 2: OCR Tài liệu
+                if (!skipOcr && _session.DocumentScanner.HasOcrModels && !_session.DocumentScanner.IsRunning)
                 {
                     var (unscannedDocs, _) = _session.Repository.GetDocumentScanPendingCounts();
                     if (unscannedDocs > 0)
                     {
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (!_aiFullCycleActive)
+                            {
+                                ResetAiCycleCounters();
+                                _aiFullCycleActive = true;
+                            }
+                            _aiCycleDonePeoplePets = true;
+                            _aiCycleDoneOcr = true;
+                            SetStatusBarIndicator(isBusy: true);
+                            StatusText.Text = Strings.T(
+                                $"Đang thực thi quét AI [2/3 • OCR Tài liệu]: còn {unscannedDocs:N0} mục...",
+                                $"Running AI scan [2/3 • Document OCR]: {unscannedDocs:N0} item(s) left...");
+                        });
                         _session.DocumentScanner.TryStartScan(rescanAll: false);
                         return;
                     }
                 }
 
-                if (_session.SemanticSearch.HasModels && !_session.SemanticSearch.IsIndexing && !_session.DocumentScanner.IsRunning)
+                // Chu trình 3: Tìm kiếm thông minh (SigLIP)
+                if (!skipSemantic && _session.SemanticSearch.HasModels && !_session.SemanticSearch.IsIndexing)
                 {
                     var (idxSem, totalSem) = _session.SemanticSearch.GetIndexCounts();
                     if (idxSem < totalSem)
+                    {
+                        int remainSem = totalSem - idxSem;
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (!_aiFullCycleActive)
+                            {
+                                ResetAiCycleCounters();
+                                _aiFullCycleActive = true;
+                            }
+                            _aiCycleDonePeoplePets = true;
+                            _aiCycleDoneOcr = true;
+                            _aiCycleDoneSemantic = true;
+                            SetStatusBarIndicator(isBusy: true);
+                            StatusText.Text = Strings.T(
+                                $"Đang thực thi quét AI [3/3 • Tìm kiếm thông minh]: còn {remainSem:N0} mục...",
+                                $"Running AI scan [3/3 • Smart Search]: {remainSem:N0} item(s) left...");
+                        });
                         _session.SemanticSearch.TryStartIndex(reindexAll: false);
+                        return;
+                    }
                 }
+
+                // Đã hoàn tất TẤT CẢ các chu trình quét AI!
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (_aiFullCycleActive && !IsAnyAiPipelineRunning)
+                    {
+                        string summary = BuildAiCycleCompletionSummary();
+                        ResetAiCycleCounters();
+                        SetStatusBarIndicator(isBusy: false);
+                        StatusText.Text = summary;
+                    }
+                });
             }
             catch { }
         });
@@ -11148,28 +12411,50 @@ public partial class MainWindow : FluentWindow
         Dispatcher.BeginInvoke(() =>
         {
             ApplyAiProgressToUi(result);
-            if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
-            {
-                StatusText.Text = Strings.T($"Lỗi quét AI: {result.ErrorMessage}", $"AI scan error: {result.ErrorMessage}");
-            }
-            else if (result.StageName == "Cancelled")
-            {
-                StatusText.Text = Strings.T("Đã dừng quét AI (kết quả đã quét vẫn được lưu).", "AI scan stopped (progress saved).");
-            }
-            else
-            {
-                StatusText.Text = Strings.T(
-                    $"Quét AI hoàn tất ({result.ProviderLabel}): phát hiện {result.FacesFound} khuôn mặt, {result.PetsFound} thú cưng.",
-                    $"AI scan complete ({result.ProviderLabel}): {result.FacesFound} face(s), {result.PetsFound} pet(s).");
-            }
 
             if (_currentSection is "people" or "pets")
                 RefreshCurrentView();
 
-            // Sau khi People/Pets quét xong -> tự tiếp nối OCR Tài liệu (chạy thuần CPU, không tốn VRAM!)
-            if (string.IsNullOrWhiteSpace(result.ErrorMessage) && result.StageName == "Done" && _session.Config.AutoScanAiAfterImport && !_session.ImportQueue.GetSnapshot().IsBusy)
+            if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
             {
-                ScheduleProactiveAiAutoScan(delayMs: 1200);
+                ResetAiCycleCounters();
+                SetStatusBarIndicator(isBusy: IsAnyAiPipelineRunning, isError: true);
+                StatusText.Text = Strings.T($"Lỗi quét AI (Người & Thú cưng): {result.ErrorMessage}", $"AI scan error (People & Pets): {result.ErrorMessage}");
+                return;
+            }
+
+            if (result.StageName == "Cancelled")
+            {
+                ResetAiCycleCounters();
+                SetStatusBarIndicator(isBusy: IsAnyAiPipelineRunning, isWarning: true);
+                StatusText.Text = Strings.T("Đã dừng quét AI (kết quả đã quét vẫn được lưu).", "AI scan stopped (progress saved).");
+                return;
+            }
+
+            _aiCycleFacesFound += result.FacesFound;
+            _aiCyclePetsFound += result.PetsFound;
+
+            bool continueAutoChain = result.StageName == "Done"
+                && _session.Config.AutoScanAiAfterImport
+                && !_session.ImportQueue.GetSnapshot().IsBusy;
+
+            if (continueAutoChain)
+            {
+                // KHÔNG báo "Quét AI hoàn tất" sớm! Kiểm tra tiếp OCR & Tìm kiếm thông minh trước khi chốt hoàn tất.
+                _aiFullCycleActive = true;
+                _aiCycleDonePeoplePets = true;
+                SetStatusBarIndicator(isBusy: true);
+                StatusText.Text = Strings.T(
+                    "Đang thực thi quét AI: xong bước Người & Thú cưng, đang kiểm tra chu trình tiếp theo...",
+                    "AI scan running: People & Pets step done, checking next cycle...");
+                ScheduleProactiveAiAutoScan(delayMs: 600);
+            }
+            else if (!IsAnyAiPipelineRunning)
+            {
+                SetStatusBarIndicator(isBusy: false);
+                StatusText.Text = Strings.T(
+                    $"Quét Người & Thú cưng hoàn tất ({result.ProviderLabel}): phát hiện {result.FacesFound} khuôn mặt, {result.PetsFound} thú cưng.",
+                    $"People & Pets scan complete ({result.ProviderLabel}): {result.FacesFound} face(s), {result.PetsFound} pet(s).");
             }
         });
     }
@@ -11196,12 +12481,16 @@ public partial class MainWindow : FluentWindow
             BtnAiScanNow.Icon = new SymbolIcon(isRunning ? SymbolRegular.Stop20 : SymbolRegular.Sparkle20);
             BtnAiScanNow.Appearance = isRunning ? ControlAppearance.Danger : ControlAppearance.Primary;
             BtnAiRescan.Visibility = (!isRunning && hasModels) ? Visibility.Visible : Visibility.Collapsed;
+            BtnPeopleRecluster.Visibility = (_currentSection == "people" && !_selectedPersonId.HasValue && !isRunning)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
 
             if (isRunning)
             {
                 AiPeoplePetsBanner.Visibility = Visibility.Visible;
                 string stageLabel = p.StageName switch
                 {
+                    "PeoplePets" => Strings.T("Đang nhận diện người & thú cưng", "Detecting people & pets"),
                     "Pets" => Strings.T("Đang nhận diện thú cưng (YOLOv8n)", "Detecting pets (YOLOv8n)"),
                     "People" => Strings.T("Đang nhận diện khuôn mặt (SCRFD + MobileFaceNet)", "Detecting faces (SCRFD + MobileFaceNet)"),
                     "Clustering" => Strings.T("Đang gom nhóm khuôn mặt...", "Clustering faces..."),
@@ -11235,7 +12524,20 @@ public partial class MainWindow : FluentWindow
 
         if (isRunning && !_session.ImportQueue.GetSnapshot().IsBusy && !_isTrashPurging)
         {
-            StatusText.Text = $"[AI {p.StageName} • {p.ProviderLabel}] {p.Processed}/{Math.Max(1, p.Total)} — {p.CurrentItemName}";
+            SetStatusBarIndicator(isBusy: true);
+            string stageText = p.StageName switch
+            {
+                "PeoplePets" => Strings.T("Người & Thú cưng", "People & Pets"),
+                "People" => Strings.T("Người", "People"),
+                "Pets" => Strings.T("Thú cưng", "Pets"),
+                "Clustering" => Strings.T("Gom nhóm khuôn mặt", "Clustering faces"),
+                _ => p.StageName
+            };
+            StatusText.Text = p.StageName == "Clustering"
+                ? Strings.T($"Đang thực thi quét AI [{stageText}]...", $"Running AI scan [{stageText}]...")
+                : Strings.T(
+                    $"Đang thực thi quét AI [{stageText} • {p.ProviderLabel}]: {p.Processed:N0}/{Math.Max(1, p.Total):N0} — {p.CurrentItemName}",
+                    $"Running AI scan [{stageText} • {p.ProviderLabel}]: {p.Processed:N0}/{Math.Max(1, p.Total):N0} — {p.CurrentItemName}");
         }
     }
 
@@ -11290,12 +12592,13 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        // Quét cả People + Pets tuần tự (từng model một để tiết kiệm VRAM!)
+        // Quét cả People + Pets trong 1 lượt đọc ảnh (kèm Prefetch)
         bool started = _session.AiScanner.TryStartScan(scanFaces: true, scanPets: true, rescanAll: false);
         if (started)
         {
             UpdateAiBannerState();
-            StatusText.Text = Strings.T("Đang chạy quét AI Local (People & Pets) ở nền...", "Running Local AI scan (People & Pets) in background...");
+            SetStatusBarIndicator(isBusy: true);
+            StatusText.Text = Strings.T("Đang thực thi quét AI [Người & Thú cưng]...", "Running AI scan [People & Pets]...");
         }
     }
 
@@ -11315,7 +12618,8 @@ public partial class MainWindow : FluentWindow
             if (askDoc && _session.DocumentScanner.TryStartScan(rescanAll: true))
             {
                 UpdateDocOcrBannerState();
-                StatusText.Text = Strings.T("Đang quét lại OCR toàn bộ ảnh...", "Rescanning OCR across library...");
+                SetStatusBarIndicator(isBusy: true);
+                StatusText.Text = Strings.T("Đang thực thi quét AI [OCR Tài liệu]...", "Running AI scan [Document OCR]...");
             }
             return;
         }
@@ -11339,7 +12643,8 @@ public partial class MainWindow : FluentWindow
         if (_session.AiScanner.TryStartScan(scanFaces: true, scanPets: true, rescanAll: true))
         {
             UpdateAiBannerState();
-            StatusText.Text = Strings.T("Đang quét lại toàn bộ thư viện bằng AI Local...", "Rescanning entire library with Local AI...");
+            SetStatusBarIndicator(isBusy: true);
+            StatusText.Text = Strings.T("Đang thực thi quét lại AI [Người & Thú cưng]...", "Rescanning AI [People & Pets]...");
         }
     }
 
@@ -11350,6 +12655,62 @@ public partial class MainWindow : FluentWindow
             RefreshCurrentView();
     }
 
+    private void OnShowSingleFacePeopleChanged(object sender, RoutedEventArgs e)
+    {
+        _showSingleFacePeople = ChkShowSingleFacePeople.IsChecked == true;
+        if (_currentSection == "people" && !_selectedPersonId.HasValue)
+            RefreshCurrentView();
+    }
+
+    private async void OnPeopleReclusterClick(object sender, RoutedEventArgs e)
+    {
+        if (_isReclusteringPeople || _session.AiScanner.IsRunning)
+            return;
+
+        _isReclusteringPeople = true;
+        BtnPeopleRecluster.IsEnabled = false;
+        SetStatusBarIndicator(isBusy: true);
+        StatusText.Text = Strings.T("Đang gom nhóm khuôn mặt...", "Re-clustering faces...");
+
+        try
+        {
+            await Task.Run(() => _session.AiScanner.ReclusterAllAutoFaces());
+
+            SetStatusBarIndicator(isBusy: IsAnyAiPipelineRunning);
+            StatusText.Text = Strings.T("Đã gom nhóm khuôn mặt xong.", "Face re-clustering complete.");
+
+            if (_currentSection == "people")
+                RefreshCurrentView(forceReload: true);
+        }
+        catch (Exception ex)
+        {
+            SetStatusBarIndicator(isBusy: IsAnyAiPipelineRunning, isError: true);
+            StatusText.Text = Strings.T($"Lỗi gom nhóm khuôn mặt: {ex.Message}", $"Face re-cluster error: {ex.Message}");
+        }
+        finally
+        {
+            _isReclusteringPeople = false;
+            BtnPeopleRecluster.IsEnabled = true;
+        }
+    }
+
+    private sealed record PersonCardVisual(
+        Border Card,
+        Ellipse Avatar,
+        TextBlock CountText,
+        Border DropOverlay,
+        Border SuccessOverlay,
+        double BaseOpacity);
+
+    private const string PersonDragFormat = "LocalVault.PersonGroupDrag";
+    private readonly Dictionary<long, PersonCardVisual> _personCardRefs = new();
+    private Point _personDragStartPoint;
+    private Point _personDragGrabOffset;
+    private PersonGroup? _personDragCandidate;
+    private PersonGroup? _personDraggingSource;
+    private PersonGroup? _personDragHoveredTarget;
+    private bool _isDraggingPersonCard;
+    private bool _suppressNextPersonCardClick;
     private PersonGroup? _popupContextPerson;
 
     private void OnPopupPersonRenameClick(object sender, RoutedEventArgs e)
@@ -11376,6 +12737,7 @@ public partial class MainWindow : FluentWindow
     private void BuildPeopleCardsGrid(int navVer = -1)
     {
         PeopleCardsWrap.Children.Clear();
+        _personCardRefs.Clear();
         bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
         int expectedNav = navVer >= 0 ? navVer : _navVersion;
         var groupsSnapshot = _peopleGroups.ToList();
@@ -11474,15 +12836,98 @@ public partial class MainWindow : FluentWindow
                     Margin = new Thickness(0, 10, 0, 2)
                 });
 
-                stack.Children.Add(new TextBlock
+                var countTextBlock = new TextBlock
                 {
                     Text = Strings.T($"{person.MediaCount} mục", $"{person.MediaCount} items"),
                     FontSize = 11.5,
                     Opacity = 0.60,
                     HorizontalAlignment = HorizontalAlignment.Center
-                });
+                };
+                stack.Children.Add(countTextBlock);
 
                 cardRoot.Children.Add(stack);
+
+                // Lớp overlay "Thả ra để gộp" hiện khi kéo 1 thẻ Người khác đè lên thẻ này
+                var dropOverlay = new Border
+                {
+                    Margin = new Thickness(-12, -14, -12, -12),
+                    CornerRadius = new CornerRadius(12),
+                    Background = new SolidColorBrush(Color.FromArgb(218, 37, 99, 235)),
+                    Visibility = Visibility.Collapsed,
+                    Opacity = 0.0,
+                    IsHitTestVisible = false,
+                    Child = new StackPanel
+                    {
+                        VerticalAlignment = VerticalAlignment.Center,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Thickness(8),
+                        Children =
+                        {
+                            new SymbolIcon
+                            {
+                                Symbol = SymbolRegular.PeopleTeam20,
+                                FontSize = 28,
+                                Foreground = Brushes.White,
+                                HorizontalAlignment = HorizontalAlignment.Center,
+                                Margin = new Thickness(0, 0, 0, 6)
+                            },
+                            new TextBlock
+                            {
+                                Text = Strings.T("Thả ra để gộp", "Drop to merge"),
+                                FontSize = 13,
+                                FontWeight = FontWeights.Bold,
+                                Foreground = Brushes.White,
+                                TextAlignment = TextAlignment.Center,
+                                TextWrapping = TextWrapping.Wrap
+                            }
+                        }
+                    }
+                };
+                Panel.SetZIndex(dropOverlay, 20);
+                cardRoot.Children.Add(dropOverlay);
+
+                // Lớp overlay "Đã gộp thành công" hiện ngắn trên thẻ đích sau khi gộp xong
+                var successOverlay = new Border
+                {
+                    Margin = new Thickness(-12, -14, -12, -12),
+                    CornerRadius = new CornerRadius(12),
+                    Background = new SolidColorBrush(Color.FromArgb(224, 22, 163, 74)),
+                    Visibility = Visibility.Collapsed,
+                    Opacity = 0.0,
+                    IsHitTestVisible = false,
+                    Child = new StackPanel
+                    {
+                        VerticalAlignment = VerticalAlignment.Center,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Thickness(8),
+                        Children =
+                        {
+                            new SymbolIcon
+                            {
+                                Symbol = SymbolRegular.CheckmarkCircle24,
+                                FontSize = 30,
+                                Foreground = Brushes.White,
+                                HorizontalAlignment = HorizontalAlignment.Center,
+                                Margin = new Thickness(0, 0, 0, 6)
+                            },
+                            new TextBlock
+                            {
+                                Text = Strings.T("Đã gộp thành công", "Merged successfully"),
+                                FontSize = 12.5,
+                                FontWeight = FontWeights.Bold,
+                                Foreground = Brushes.White,
+                                TextAlignment = TextAlignment.Center,
+                                TextWrapping = TextWrapping.Wrap
+                            }
+                        }
+                    }
+                };
+                Panel.SetZIndex(successOverlay, 25);
+                cardRoot.Children.Add(successOverlay);
+
+                _personCardRefs[captured.Id] = new PersonCardVisual(
+                    cardBorder, avatarCircle, countTextBlock, dropOverlay, successOverlay, cardBorder.Opacity);
+                cardBorder.Tag = captured;
 
                 var moreBtn = new Wpf.Ui.Controls.Button
                 {
@@ -11514,18 +12959,36 @@ public partial class MainWindow : FluentWindow
 
                 cardBorder.MouseEnter += (_, _) =>
                 {
+                    if (_isDraggingPersonCard) return;
                     cardBorder.BorderBrush = new SolidColorBrush(Color.FromRgb(147, 197, 253));
                     moreBtn.Opacity = 0.95;
                 };
                 cardBorder.MouseLeave += (_, _) =>
                 {
+                    if (_isDraggingPersonCard) return;
                     cardBorder.SetResourceReference(Border.BorderBrushProperty, "ControlElevationBorderBrush");
                     moreBtn.Opacity = 0.0;
                 };
-                cardBorder.MouseLeftButtonUp += (_, _) =>
+                cardBorder.PreviewMouseLeftButtonDown += (_, ev) =>
                 {
                     if (moreBtn.IsMouseOver)
+                    {
+                        _personDragCandidate = null;
                         return;
+                    }
+                    _suppressNextPersonCardClick = false;
+                    _personDragStartPoint = ev.GetPosition(PersonDragOverlayCanvas);
+                    _personDragGrabOffset = ev.GetPosition(cardBorder);
+                    _personDragCandidate = captured;
+                };
+                cardBorder.MouseLeftButtonUp += (_, _) =>
+                {
+                    _personDragCandidate = null;
+                    if (moreBtn.IsMouseOver || _isDraggingPersonCard || _suppressNextPersonCardClick)
+                    {
+                        _suppressNextPersonCardClick = false;
+                        return;
+                    }
                     _selectedPersonId = captured.Id;
                     RefreshCurrentView();
                 };
@@ -11540,6 +13003,191 @@ public partial class MainWindow : FluentWindow
         }
 
         AppendBatch(0);
+    }
+
+    private void PeopleOverviewPanel_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            if (_isDraggingPersonCard)
+                EndPersonDragOverlay(commitDrop: false);
+            _personDragCandidate = null;
+            return;
+        }
+
+        Point canvasPos = e.GetPosition(PersonDragOverlayCanvas);
+
+        if (!_isDraggingPersonCard)
+        {
+            if (_personDragCandidate is null)
+                return;
+
+            if (Math.Abs(canvasPos.X - _personDragStartPoint.X) < 8 && Math.Abs(canvasPos.Y - _personDragStartPoint.Y) < 8)
+                return;
+
+            BeginPersonDragOverlay(_personDragCandidate, canvasPos);
+            return;
+        }
+
+        UpdatePersonDragOverlayPosition(canvasPos);
+        UpdatePersonDragHoverTarget(e.GetPosition(PeopleCardsWrap), canvasPos);
+    }
+
+    private void PeopleOverviewPanel_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        _personDragCandidate = null;
+        if (_isDraggingPersonCard)
+        {
+            e.Handled = true;
+            EndPersonDragOverlay(commitDrop: true);
+        }
+    }
+
+    private void PeopleOverviewPanel_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (_isDraggingPersonCard)
+            EndPersonDragOverlay(commitDrop: false);
+    }
+
+    private void BeginPersonDragOverlay(PersonGroup source, Point canvasPos)
+    {
+        _isDraggingPersonCard = true;
+        _suppressNextPersonCardClick = true;
+        _personDraggingSource = source;
+        _personDragCandidate = null;
+        _personDragHoveredTarget = null;
+
+        if (_personCardRefs.TryGetValue(source.Id, out var srcVis))
+        {
+            PersonDragOverlayAvatar.Fill = srcVis.Avatar.Fill;
+            PersonDragOverlayName.Text = source.IsHidden ? $"{source.DisplayName} (Ẩn)" : source.DisplayName;
+            PersonDragOverlayCount.Text = srcVis.CountText.Text;
+            srcVis.Card.Opacity = 0.28;
+        }
+
+        PersonDragOverlayCanvas.Visibility = Visibility.Visible;
+        UpdatePersonDragOverlayPosition(canvasPos);
+        Mouse.Capture(PeopleOverviewPanel);
+        Mouse.OverrideCursor = Cursors.Hand;
+    }
+
+    private void UpdatePersonDragOverlayPosition(Point canvasPos)
+    {
+        Canvas.SetLeft(PersonDragOverlayCard, canvasPos.X - _personDragGrabOffset.X);
+        Canvas.SetTop(PersonDragOverlayCard, canvasPos.Y - _personDragGrabOffset.Y);
+
+        // Cuộn mượt khi kéo gần mép trên/dưới của lưới Người
+        const double edgeZone = 48.0;
+        if (canvasPos.Y < edgeZone && PeopleOverviewPanel.VerticalOffset > 0)
+            PeopleOverviewPanel.ScrollToVerticalOffset(Math.Max(0, PeopleOverviewPanel.VerticalOffset - 18));
+        else if (canvasPos.Y > PeopleOverviewPanel.ActualHeight - edgeZone && PeopleOverviewPanel.VerticalOffset < PeopleOverviewPanel.ScrollableHeight)
+            PeopleOverviewPanel.ScrollToVerticalOffset(Math.Min(PeopleOverviewPanel.ScrollableHeight, PeopleOverviewPanel.VerticalOffset + 18));
+    }
+
+    private void UpdatePersonDragHoverTarget(Point wrapPos, Point canvasPos)
+    {
+        PersonGroup? hitTarget = null;
+        if (_personDraggingSource is not null
+            && canvasPos.X >= 0 && canvasPos.Y >= 0
+            && canvasPos.X <= PeopleOverviewPanel.ActualWidth
+            && canvasPos.Y <= PeopleOverviewPanel.ActualHeight)
+        {
+            foreach (var (pid, vis) in _personCardRefs)
+            {
+                if (pid == _personDraggingSource.Id || vis.Card.Tag is not PersonGroup candidate)
+                    continue;
+                var topLeft = vis.Card.TranslatePoint(new Point(0, 0), PeopleCardsWrap);
+                if (wrapPos.X >= topLeft.X && wrapPos.X <= topLeft.X + vis.Card.ActualWidth
+                    && wrapPos.Y >= topLeft.Y && wrapPos.Y <= topLeft.Y + vis.Card.ActualHeight)
+                {
+                    hitTarget = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (_personDragHoveredTarget?.Id == hitTarget?.Id)
+            return;
+
+        if (_personDragHoveredTarget is not null && _personCardRefs.TryGetValue(_personDragHoveredTarget.Id, out var oldVis))
+            SetPersonCardDropOverlayVisible(oldVis, false);
+
+        _personDragHoveredTarget = hitTarget;
+
+        if (hitTarget is not null && _personCardRefs.TryGetValue(hitTarget.Id, out var newVis))
+            SetPersonCardDropOverlayVisible(newVis, true);
+    }
+
+    private static void SetPersonCardDropOverlayVisible(PersonCardVisual vis, bool visible)
+    {
+        var dur = TimeSpan.FromMilliseconds(120);
+        var (scale, _) = EnsureTileTransforms(vis.Card);
+        if (visible)
+        {
+            vis.Card.BorderBrush = new SolidColorBrush(Color.FromRgb(37, 99, 235));
+            vis.Card.BorderThickness = new Thickness(2);
+            vis.DropOverlay.Visibility = Visibility.Visible;
+            vis.DropOverlay.BeginAnimation(OpacityProperty, new DoubleAnimation(vis.DropOverlay.Opacity, 1.0, dur));
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.03, dur));
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.03, dur));
+        }
+        else
+        {
+            vis.Card.BorderThickness = new Thickness(1);
+            vis.Card.SetResourceReference(Border.BorderBrushProperty, "ControlElevationBorderBrush");
+            vis.DropOverlay.BeginAnimation(OpacityProperty, null);
+            vis.DropOverlay.Opacity = 0.0;
+            vis.DropOverlay.Visibility = Visibility.Collapsed;
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, dur));
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, dur));
+        }
+    }
+
+    private void EndPersonDragOverlay(bool commitDrop)
+    {
+        var dragged = _personDraggingSource;
+        var target = _personDragHoveredTarget;
+
+        _isDraggingPersonCard = false;
+        _personDraggingSource = null;
+        _personDragHoveredTarget = null;
+
+        if (Mouse.Captured == PeopleOverviewPanel)
+            Mouse.Capture(null);
+        Mouse.OverrideCursor = null;
+        PersonDragOverlayCanvas.Visibility = Visibility.Collapsed;
+
+        if (target is not null && _personCardRefs.TryGetValue(target.Id, out var tgtVis))
+            SetPersonCardDropOverlayVisible(tgtVis, false);
+
+        if (commitDrop && dragged is not null && target is not null && dragged.Id != target.Id)
+        {
+            _ = MergePersonInPlaceAsync(dragged, target);
+        }
+        else if (dragged is not null && _personCardRefs.TryGetValue(dragged.Id, out var srcVis))
+        {
+            srcVis.Card.Opacity = srcVis.BaseOpacity;
+        }
+    }
+
+    private async Task ShowPersonMergedSuccessOverlayAsync(PersonCardVisual vis)
+    {
+        try
+        {
+            vis.SuccessOverlay.Visibility = Visibility.Visible;
+            vis.SuccessOverlay.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(150)));
+            await Task.Delay(1250);
+            if (!PeopleCardsWrap.Children.Contains(vis.Card))
+                return;
+
+            var fadeOut = new DoubleAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(280));
+            fadeOut.Completed += (_, _) =>
+            {
+                vis.SuccessOverlay.Visibility = Visibility.Collapsed;
+            };
+            vis.SuccessOverlay.BeginAnimation(OpacityProperty, fadeOut);
+        }
+        catch { }
     }
 
     private void OnCurrentPersonRenameClick(object sender, RoutedEventArgs e)
@@ -11599,11 +13247,16 @@ public partial class MainWindow : FluentWindow
             : Strings.T($"Đã hiện lại \"{person.DisplayName}\".", $"Unhidden \"{person.DisplayName}\".");
     }
 
-    private void OnPersonMergeClick(PersonGroup sourcePerson)
+    private async void OnPersonMergeClick(PersonGroup sourcePerson)
     {
-        var others = _session.Repository.GetPeopleGroups(includeHidden: true)
-            .Where(p => p.Id != sourcePerson.Id)
-            .ToList();
+        bool includeSingletons = _showSingleFacePeople;
+        var others = await Task.Run(() =>
+            _session.Repository.GetPeopleGroups(includeHidden: true, includeSingletons: includeSingletons)
+                .Where(p => p.Id != sourcePerson.Id)
+                .ToList());
+
+        if (_isWindowClosing || !IsLoaded)
+            return;
 
         if (others.Count == 0)
         {
@@ -11615,17 +13268,136 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        // Hộp thoại Gộp Người hiện đại (đúng mẫu Ảnh 3: tìm kiếm live, radio tròn, avatar, pill số mục & xác nhận gộp)
-        var dlg = new MergePersonDialog(sourcePerson, others, LoadCachedThumbnailBitmap) { Owner = this };
+        // Hộp thoại Gộp Người dạng lưới thẻ lớn ảo hóa (mở tức thì, nạp avatar bất đồng bộ)
+        var dlg = new MergePersonDialog(
+            sourcePerson,
+            others,
+            LoadCachedThumbnailBitmap,
+            TryGetCachedThumbnailOnly,
+            owner: this);
+
         if (dlg.ShowDialog() == true && dlg.SelectedTarget is { } chosenTarget)
         {
-            _session.Repository.MergePeople(sourcePerson.Id, chosenTarget.Id);
-            if (_selectedPersonId == sourcePerson.Id)
-                _selectedPersonId = chosenTarget.Id;
-            RefreshCurrentView();
-            StatusText.Text = Strings.T(
-                $"Đã gộp \"{sourcePerson.DisplayName}\" vào \"{chosenTarget.DisplayName}\".",
-                $"Merged \"{sourcePerson.DisplayName}\" into \"{chosenTarget.DisplayName}\".");
+            await MergePersonInPlaceAsync(sourcePerson, chosenTarget);
+        }
+    }
+
+    private async Task MergePersonInPlaceAsync(PersonGroup sourcePerson, PersonGroup targetPerson)
+    {
+        if (sourcePerson.Id == targetPerson.Id)
+            return;
+
+        bool isPeopleOverview = _currentSection == "people" && !_selectedPersonId.HasValue;
+        Border? sourceCard = null;
+        if (isPeopleOverview && _personCardRefs.TryGetValue(sourcePerson.Id, out var srcRef) && PeopleCardsWrap.Children.Contains(srcRef.Card))
+        {
+            sourceCard = srcRef.Card;
+        }
+
+        // Chạy ghi SQLite gộp người ở nền song song với hiệu ứng xóa thẻ mượt mà (giống hiệu ứng xóa ảnh ở Thư viện!)
+        var dbTask = Task.Run(() =>
+        {
+            _session.Repository.MergePeople(sourcePerson.Id, targetPerson.Id);
+            var updatedTarget = _session.Repository
+                .GetPeopleGroups(includeHidden: true, includeSingletons: true)
+                .FirstOrDefault(p => p.Id == targetPerson.Id);
+            return updatedTarget?.MediaCount ?? (targetPerson.MediaCount + sourcePerson.MediaCount);
+        });
+
+        if (sourceCard is not null)
+        {
+            var fadeEase = new CubicEase { EasingMode = EasingMode.EaseInOut };
+            var fadeDur = TimeSpan.FromMilliseconds(170);
+            sourceCard.IsHitTestVisible = false;
+            var (scale, translate) = EnsureTileTransforms(sourceCard);
+            sourceCard.BeginAnimation(OpacityProperty, new DoubleAnimation(sourceCard.Opacity, 0.0, fadeDur) { EasingFunction = fadeEase });
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 0.90, fadeDur) { EasingFunction = fadeEase });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 0.90, fadeDur) { EasingFunction = fadeEase });
+            translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, 8.0, fadeDur) { EasingFunction = fadeEase });
+
+            await Task.WhenAll(dbTask, Task.Delay(fadeDur));
+        }
+        else
+        {
+            await dbTask;
+        }
+
+        int newTargetCount = dbTask.Result;
+        StatusText.Text = Strings.T(
+            $"Đã gộp \"{sourcePerson.DisplayName}\" vào \"{targetPerson.DisplayName}\".",
+            $"Merged \"{sourcePerson.DisplayName}\" into \"{targetPerson.DisplayName}\".");
+
+        if (_selectedPersonId == sourcePerson.Id)
+        {
+            _selectedPersonId = targetPerson.Id;
+            RefreshCurrentView(forceReload: true);
+            return;
+        }
+
+        if (!isPeopleOverview || _currentSection != "people" || _selectedPersonId.HasValue)
+            return;
+
+        // Cập nhật trực tiếp tại chỗ (KHÔNG load lại trang, KHÔNG hiện loading spinner!) + hiệu ứng FLIP trượt thẻ kế cận mượt mà
+        double vpTop = PeopleOverviewPanel.VerticalOffset - 220;
+        double vpBottom = PeopleOverviewPanel.VerticalOffset + PeopleOverviewPanel.ViewportHeight + 220;
+        var beforePositions = new Dictionary<Border, Point>();
+        foreach (UIElement child in PeopleCardsWrap.Children)
+        {
+            if (child is Border b && !ReferenceEquals(b, sourceCard))
+            {
+                var pt = b.TranslatePoint(new Point(0, 0), PeopleCardsWrap);
+                if (pt.Y >= vpTop && pt.Y <= vpBottom)
+                    beforePositions[b] = pt;
+            }
+        }
+
+        if (sourceCard is not null)
+            PeopleCardsWrap.Children.Remove(sourceCard);
+        _personCardRefs.Remove(sourcePerson.Id);
+        _peopleGroups.RemoveAll(p => p.Id == sourcePerson.Id);
+
+        var targetInList = _peopleGroups.FirstOrDefault(p => p.Id == targetPerson.Id);
+        if (targetInList is not null)
+            targetInList.MediaCount = newTargetCount;
+
+        if (_personCardRefs.TryGetValue(targetPerson.Id, out var tgtRef))
+        {
+            tgtRef.CountText.Text = Strings.T($"{newTargetCount} mục", $"{newTargetCount} items");
+        }
+
+        SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count} người", $"{_peopleGroups.Count} people");
+        _peopleCacheWriteVersion = _session.ConnectionFactory.WriteVersion;
+
+        PeopleCardsWrap.UpdateLayout();
+
+        // Hiệu ứng FLIP trượt mượt các thẻ xung quanh lấp vào chỗ trống
+        var shiftEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var shiftDur = TimeSpan.FromMilliseconds(220);
+        foreach (var (card, oldPt) in beforePositions)
+        {
+            var newPt = card.TranslatePoint(new Point(0, 0), PeopleCardsWrap);
+            double dx = oldPt.X - newPt.X;
+            double dy = oldPt.Y - newPt.Y;
+            if (Math.Abs(dx) > 0.5 || Math.Abs(dy) > 0.5)
+            {
+                var (_, tr) = EnsureTileTransforms(card);
+                tr.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(dx, 0.0, shiftDur) { EasingFunction = shiftEase });
+                tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(dy, 0.0, shiftDur) { EasingFunction = shiftEase });
+            }
+        }
+
+        // Nhấn nhẹ vào thẻ đích + hiện lớp overlay "Đã gộp thành công"
+        if (_personCardRefs.TryGetValue(targetPerson.Id, out var pulseRef))
+        {
+            var (tScale, _) = EnsureTileTransforms(pulseRef.Card);
+            var pulseAnim = new DoubleAnimation(1.0, 1.05, TimeSpan.FromMilliseconds(120))
+            {
+                AutoReverse = true,
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+            };
+            tScale.BeginAnimation(ScaleTransform.ScaleXProperty, pulseAnim);
+            tScale.BeginAnimation(ScaleTransform.ScaleYProperty, pulseAnim);
+            _ = ShowPersonMergedSuccessOverlayAsync(pulseRef);
         }
     }
 
@@ -11802,27 +13574,49 @@ public partial class MainWindow : FluentWindow
         Dispatcher.BeginInvoke(() =>
         {
             ApplyDocOcrProgressToUi(result);
-            if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
-            {
-                StatusText.Text = Strings.T($"Lỗi quét OCR: {result.ErrorMessage}", $"OCR scan error: {result.ErrorMessage}");
-            }
-            else if (result.StageName == "Cancelled")
-            {
-                StatusText.Text = Strings.T("Đã dừng quét OCR (kết quả đã quét vẫn được lưu).", "OCR scan stopped (progress saved).");
-            }
-            else if (result.Total > 0)
-            {
-                StatusText.Text = Strings.T(
-                    $"Quét OCR hoàn tất ({result.Total} ảnh): phát hiện {result.DocumentsFound} tài liệu mới.",
-                    $"OCR scan complete ({result.Total} images): {result.DocumentsFound} document(s) detected.");
-            }
 
             if (_currentSection == "documents")
                 RefreshCurrentView();
 
-            if (string.IsNullOrWhiteSpace(result.ErrorMessage) && result.StageName == "Done" && _session.Config.AutoScanAiAfterImport && !_session.ImportQueue.GetSnapshot().IsBusy)
+            if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
             {
-                ScheduleProactiveAiAutoScan(delayMs: 1200);
+                ResetAiCycleCounters();
+                SetStatusBarIndicator(isBusy: IsAnyAiPipelineRunning, isError: true);
+                StatusText.Text = Strings.T($"Lỗi quét OCR Tài liệu: {result.ErrorMessage}", $"Document OCR error: {result.ErrorMessage}");
+                return;
+            }
+
+            if (result.StageName == "Cancelled")
+            {
+                ResetAiCycleCounters();
+                SetStatusBarIndicator(isBusy: IsAnyAiPipelineRunning, isWarning: true);
+                StatusText.Text = Strings.T("Đã dừng quét OCR Tài liệu (kết quả đã quét vẫn được lưu).", "Document OCR stopped (progress saved).");
+                return;
+            }
+
+            _aiCycleDocsFound += result.DocumentsFound;
+
+            bool continueAutoChain = result.StageName == "Done"
+                && _session.Config.AutoScanAiAfterImport
+                && !_session.ImportQueue.GetSnapshot().IsBusy;
+
+            if (continueAutoChain)
+            {
+                _aiFullCycleActive = true;
+                _aiCycleDonePeoplePets = true;
+                _aiCycleDoneOcr = true;
+                SetStatusBarIndicator(isBusy: true);
+                StatusText.Text = Strings.T(
+                    "Đang thực thi quét AI: xong bước OCR Tài liệu, đang kiểm tra chu trình Tìm kiếm thông minh...",
+                    "AI scan running: Document OCR step done, checking Smart Search cycle...");
+                ScheduleProactiveAiAutoScan(delayMs: 600);
+            }
+            else if (!IsAnyAiPipelineRunning && result.Total > 0)
+            {
+                SetStatusBarIndicator(isBusy: false);
+                StatusText.Text = Strings.T(
+                    $"Quét OCR Tài liệu hoàn tất ({result.Total:N0} ảnh): phát hiện {result.DocumentsFound:N0} tài liệu mới.",
+                    $"Document OCR complete ({result.Total:N0} images): {result.DocumentsFound:N0} document(s) detected.");
             }
         });
     }
@@ -11895,9 +13689,42 @@ public partial class MainWindow : FluentWindow
         {
             ApplySemanticProgressToUi(p);
             if (!string.IsNullOrWhiteSpace(p.ErrorMessage))
-                StatusText.Text = Strings.T($"Lỗi lập chỉ mục tìm kiếm AI: {p.ErrorMessage}", $"Semantic index error: {p.ErrorMessage}");
-            else if (p.StageName == "Done" && p.IndexedCount > 0)
-                StatusText.Text = Strings.T($"Đã lập chỉ mục tìm kiếm thông minh cho {p.IndexedCount:N0} mục mới.", $"Indexed {p.IndexedCount:N0} new items for smart search.");
+            {
+                ResetAiCycleCounters();
+                SetStatusBarIndicator(isBusy: IsAnyAiPipelineRunning, isError: true);
+                StatusText.Text = Strings.T($"Lỗi lập chỉ mục Tìm kiếm thông minh: {p.ErrorMessage}", $"Smart Search index error: {p.ErrorMessage}");
+            }
+            else if (p.StageName == "Cancelled")
+            {
+                ResetAiCycleCounters();
+                SetStatusBarIndicator(isBusy: IsAnyAiPipelineRunning, isWarning: true);
+                StatusText.Text = Strings.T("Đã dừng lập chỉ mục Tìm kiếm thông minh.", "Smart Search indexing stopped.");
+            }
+            else if (p.StageName == "Done")
+            {
+                _aiCycleSemanticIndexed += p.IndexedCount;
+                if (!IsAnyAiPipelineRunning)
+                {
+                    if (_aiFullCycleActive)
+                    {
+                        string summary = BuildAiCycleCompletionSummary();
+                        ResetAiCycleCounters();
+                        SetStatusBarIndicator(isBusy: false);
+                        StatusText.Text = summary;
+                    }
+                    else if (p.IndexedCount > 0)
+                    {
+                        SetStatusBarIndicator(isBusy: false);
+                        StatusText.Text = Strings.T(
+                            $"Lập chỉ mục Tìm kiếm thông minh hoàn tất ({p.IndexedCount:N0} mục mới).",
+                            $"Smart Search indexing complete ({p.IndexedCount:N0} new items).");
+                    }
+                    else
+                    {
+                        SetStatusBarIndicator(isBusy: false);
+                    }
+                }
+            }
 
             if (_currentSection == "settings")
                 RefreshSemanticSettingsCardAsync();
@@ -11915,6 +13742,14 @@ public partial class MainWindow : FluentWindow
                 $"Indexing smart search ({p.Processed:N0}/{p.Total:N0}): {p.CurrentItemName}");
             BtnSemanticIndexToggle.Content = Strings.T("Dừng lập chỉ mục", "Stop indexing");
             BtnSemanticIndexToggle.Appearance = ControlAppearance.Danger;
+
+            if (!_session.ImportQueue.GetSnapshot().IsBusy && !_session.AiScanner.IsRunning && !_session.DocumentScanner.IsRunning && !_isTrashPurging)
+            {
+                SetStatusBarIndicator(isBusy: true);
+                StatusText.Text = Strings.T(
+                    $"Đang thực thi quét AI [Tìm kiếm thông minh]: {p.Processed:N0}/{Math.Max(1, p.Total):N0} — {p.CurrentItemName}",
+                    $"Running AI scan [Smart Search]: {p.Processed:N0}/{Math.Max(1, p.Total):N0} — {p.CurrentItemName}");
+            }
         }
         else
         {
@@ -11942,6 +13777,9 @@ public partial class MainWindow : FluentWindow
             BtnAiScanNow.Icon = new SymbolIcon(isRunning ? SymbolRegular.Stop20 : SymbolRegular.DocumentText20);
             BtnAiScanNow.Appearance = isRunning ? ControlAppearance.Danger : ControlAppearance.Primary;
             BtnAiRescan.Visibility = (!isRunning && hasModels) ? Visibility.Visible : Visibility.Collapsed;
+            BtnPeopleRecluster.Visibility = (_currentSection == "people" && !_selectedPersonId.HasValue && !isRunning)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
 
             if (isRunning)
             {
@@ -11971,7 +13809,10 @@ public partial class MainWindow : FluentWindow
 
         if (isRunning && !_session.ImportQueue.GetSnapshot().IsBusy && !_session.AiScanner.IsRunning && !_isTrashPurging)
         {
-            StatusText.Text = $"[OCR {p.Processed}/{Math.Max(1, p.Total)}] {p.CurrentItemName}";
+            SetStatusBarIndicator(isBusy: true);
+            StatusText.Text = Strings.T(
+                $"Đang thực thi quét AI [OCR Tài liệu]: {p.Processed:N0}/{Math.Max(1, p.Total):N0} — {p.CurrentItemName}",
+                $"Running AI scan [Document OCR]: {p.Processed:N0}/{Math.Max(1, p.Total):N0} — {p.CurrentItemName}");
         }
     }
 

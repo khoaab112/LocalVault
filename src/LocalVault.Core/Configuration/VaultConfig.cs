@@ -13,6 +13,7 @@ public sealed class VaultConfig
     public string Language { get; set; } = "vi";
     public bool PhoneSyncTray { get; set; }
     public string Theme { get; set; } = "Dark";
+    public string GridDensityMode { get; set; } = "medium"; // "large", "medium", "compact"
     public bool RoundThumbnailCorners { get; set; } = false;
     public bool LanShareWithoutPin { get; set; } = false; // Chia sẻ LAN mặc định không yêu cầu mã PIN 6 số
     public bool IsExploreExpanded { get; set; } = true;
