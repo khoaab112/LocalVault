@@ -4,7 +4,7 @@ namespace LocalVault.Core.Data;
 
 public static class SchemaMigrator
 {
-    public const int LatestSchemaVersion = 13;
+    public const int LatestSchemaVersion = 16;
 
     public static void EnsureSchema(SqliteConnectionFactory factory, string? backupsDirectory = null)
     {
@@ -106,6 +106,21 @@ public static class SchemaMigrator
         if (currentVersion < 13)
         {
             factory.ExecuteWriteTransaction(ApplyV13);
+        }
+
+        if (currentVersion < 14)
+        {
+            factory.ExecuteWriteTransaction(ApplyV14);
+        }
+
+        if (currentVersion < 15)
+        {
+            factory.ExecuteWriteTransaction(ApplyV15);
+        }
+
+        if (currentVersion < 16)
+        {
+            factory.ExecuteWriteTransaction(ApplyV16);
         }
     }
 
@@ -539,6 +554,81 @@ public static class SchemaMigrator
                 ON album_media(media_id, album_id);
             INSERT INTO schema_migrations(version, applied_at_utc) VALUES (13, datetime('now'));
             """;
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void ApplyV14(SqliteConnection conn, SqliteTransaction tx)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS person_negative_faces (
+                person_id INTEGER NOT NULL,
+                face_id INTEGER NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                PRIMARY KEY (person_id, face_id),
+                FOREIGN KEY (person_id) REFERENCES people(id) ON DELETE CASCADE,
+                FOREIGN KEY (face_id) REFERENCES media_faces(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_person_neg_person ON person_negative_faces(person_id);
+            INSERT INTO schema_migrations(version, applied_at_utc) VALUES (14, datetime('now'));
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void ApplyV15(SqliteConnection conn, SqliteTransaction tx)
+    {
+        bool hasCol = false;
+        using (var check = conn.CreateCommand())
+        {
+            check.Transaction = tx;
+            check.CommandText = "PRAGMA table_info(people);";
+            using var r = check.ExecuteReader();
+            while (r.Read())
+            {
+                if (string.Equals(r.GetString(1), "cover_is_manual", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasCol = true;
+                    break;
+                }
+            }
+        }
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        var sb = new System.Text.StringBuilder();
+        if (!hasCol)
+            sb.AppendLine("ALTER TABLE people ADD COLUMN cover_is_manual INTEGER NOT NULL DEFAULT 0;");
+        sb.AppendLine("INSERT INTO schema_migrations(version, applied_at_utc) VALUES (15, datetime('now'));");
+        cmd.CommandText = sb.ToString();
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void ApplyV16(SqliteConnection conn, SqliteTransaction tx)
+    {
+        bool hasCol = false;
+        using (var check = conn.CreateCommand())
+        {
+            check.Transaction = tx;
+            check.CommandText = "PRAGMA table_info(people);";
+            using var r = check.ExecuteReader();
+            while (r.Read())
+            {
+                if (string.Equals(r.GetString(1), "demoted_order", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasCol = true;
+                    break;
+                }
+            }
+        }
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        var sb = new System.Text.StringBuilder();
+        if (!hasCol)
+            sb.AppendLine("ALTER TABLE people ADD COLUMN demoted_order INTEGER NOT NULL DEFAULT 0;");
+        sb.AppendLine("INSERT INTO schema_migrations(version, applied_at_utc) VALUES (16, datetime('now'));");
+        cmd.CommandText = sb.ToString();
         cmd.ExecuteNonQuery();
     }
 }

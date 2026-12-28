@@ -2998,6 +2998,109 @@ public sealed class VaultRepository
         cmd.ExecuteNonQuery();
     });
 
+    /// <summary>
+    /// Đưa một người xuống vị trí cuối cùng của danh sách Người (gán demoted_order = MAX + 1).
+    /// </summary>
+    public int MovePersonToBottom(long personId) => _factory.ExecuteWrite(conn =>
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE people
+            SET demoted_order = COALESCE((SELECT MAX(demoted_order) FROM people), 0) + 1
+            WHERE id = $id;
+            SELECT COALESCE(demoted_order, 0) FROM people WHERE id = $id;
+            """;
+        cmd.Parameters.AddWithValue("$id", personId);
+        return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+    });
+
+    /// <summary>
+    /// Đưa người đã bị đẩy xuống cuối trở về thứ tự sắp xếp bình thường.
+    /// </summary>
+    public void RestorePersonSortOrder(long personId) => _factory.ExecuteWrite(conn =>
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE people SET demoted_order = 0 WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", personId);
+        cmd.ExecuteNonQuery();
+    });
+
+    /// <summary>
+    /// Loại bỏ hoàn toàn nhóm người này khỏi mục Người (KHÔNG xóa ảnh/video gốc).
+    /// Toàn bộ khuôn mặt thuộc nhóm được đánh dấu is_manual_override = 1 và person_id = NULL để AI không tự gom lại.
+    /// </summary>
+    public void DismissPersonGroup(long personId) => _factory.ExecuteWriteTransaction((conn, tx) =>
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE media_faces
+            SET person_id = NULL, is_manual_override = 1
+            WHERE person_id = $pid;
+            DELETE FROM people WHERE id = $pid;
+            """;
+        cmd.Parameters.AddWithValue("$pid", personId);
+        cmd.ExecuteNonQuery();
+    });
+
+    public sealed record PersonFaceOption(
+        long FaceId,
+        long MediaId,
+        string AvatarRelativePath,
+        DateTime? DateTakenUtc,
+        bool IsCurrentCover);
+
+    public List<PersonFaceOption> GetFaceAvatarsForPerson(long personId, int limit = 600)
+    {
+        var list = new List<PersonFaceOption>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT f.id, f.media_id, f.avatar_relative_path,
+                   COALESCE(m.date_taken_utc, m.imported_at_utc) AS sort_date,
+                   CASE WHEN f.id = p.cover_face_id THEN 1 ELSE 0 END AS is_cover
+            FROM media_faces f
+            INNER JOIN people p ON p.id = f.person_id
+            INNER JOIN media_items m ON m.id = f.media_id
+            WHERE f.person_id = $pid
+              AND m.trashed_at_utc IS NULL
+              AND COALESCE(m.is_locked, 0) = 0
+              AND f.avatar_relative_path IS NOT NULL
+              AND TRIM(f.avatar_relative_path) != ''
+            ORDER BY is_cover DESC,
+                     (f.bbox_w * f.bbox_h) DESC,
+                     f.confidence DESC,
+                     sort_date DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$pid", personId);
+        cmd.Parameters.AddWithValue("$limit", limit);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new PersonFaceOption(
+                FaceId: r.GetInt64(0),
+                MediaId: r.GetInt64(1),
+                AvatarRelativePath: r.GetString(2),
+                DateTakenUtc: ParseIso(r.IsDBNull(3) ? null : r.GetString(3)),
+                IsCurrentCover: r.GetInt32(4) == 1));
+        }
+        return list;
+    }
+
+    public void SetPersonCoverFace(long personId, long faceId) => _factory.ExecuteWriteTransaction((conn, tx) =>
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE people SET cover_face_id = $fid, cover_is_manual = 1 WHERE id = $pid;
+            UPDATE media_faces SET is_manual_override = 1 WHERE id = $fid AND person_id = $pid;
+            """;
+        cmd.Parameters.AddWithValue("$fid", faceId);
+        cmd.Parameters.AddWithValue("$pid", personId);
+        cmd.ExecuteNonQuery();
+    });
+
     public void MergePeople(long sourcePersonId, long targetPersonId)
     {
         if (sourcePersonId == targetPersonId)
@@ -3005,21 +3108,121 @@ public sealed class VaultRepository
 
         _factory.ExecuteWriteTransaction((conn, tx) =>
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                UPDATE media_faces SET person_id = $target, is_manual_override = 1 WHERE person_id = $source;
-                DELETE FROM people WHERE id = $source;
-                """;
-            cmd.Parameters.AddWithValue("$target", targetPersonId);
-            cmd.Parameters.AddWithValue("$source", sourcePersonId);
-            cmd.ExecuteNonQuery();
+            string? srcName = null, tgtName = null;
+            long? srcCover = null, tgtCover = null;
+            bool srcManualCover = false, tgtManualCover = false;
+            int srcFaces = 0, tgtFaces = 0;
+
+            using (var infoCmd = conn.CreateCommand())
+            {
+                infoCmd.Transaction = tx;
+                infoCmd.CommandText = """
+                    SELECT p.id, p.name, p.cover_face_id, COALESCE(p.cover_is_manual, 0),
+                           (SELECT COUNT(*) FROM media_faces f WHERE f.person_id = p.id) AS fcnt
+                    FROM people p
+                    WHERE p.id IN ($source, $target);
+                    """;
+                infoCmd.Parameters.AddWithValue("$source", sourcePersonId);
+                infoCmd.Parameters.AddWithValue("$target", targetPersonId);
+                using var r = infoCmd.ExecuteReader();
+                while (r.Read())
+                {
+                    long pid = r.GetInt64(0);
+                    string? name = r.IsDBNull(1) ? null : r.GetString(1);
+                    long? cover = r.IsDBNull(2) ? null : r.GetInt64(2);
+                    bool manualCover = r.GetInt32(3) == 1;
+                    int fcnt = r.GetInt32(4);
+                    if (pid == sourcePersonId)
+                    {
+                        srcName = name;
+                        srcCover = cover;
+                        srcManualCover = manualCover;
+                        srcFaces = fcnt;
+                    }
+                    else if (pid == targetPersonId)
+                    {
+                        tgtName = name;
+                        tgtCover = cover;
+                        tgtManualCover = manualCover;
+                        tgtFaces = fcnt;
+                    }
+                }
+            }
+
+            // Bảo toàn ảnh bìa: ưu tiên ảnh bìa do người dùng tự chọn (cover_is_manual = 1),
+            // sau đó giữ ảnh bìa của nhóm lớn hơn (tránh kéo nhóm lớn vào nhóm nhỏ làm mất ảnh bìa đẹp!)
+            bool adoptSourceCover = srcCover.HasValue && (
+                !tgtCover.HasValue
+                || (!tgtManualCover && srcManualCover)
+                || (!tgtManualCover && !srcManualCover && srcFaces > tgtFaces));
+            bool adoptSourceName = string.IsNullOrWhiteSpace(tgtName) && !string.IsNullOrWhiteSpace(srcName);
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    DELETE FROM person_negative_faces
+                    WHERE person_id = $target
+                      AND face_id IN (SELECT id FROM media_faces WHERE person_id = $source);
+                    INSERT OR IGNORE INTO person_negative_faces (person_id, face_id, created_at_utc)
+                    SELECT $target, face_id, created_at_utc
+                    FROM person_negative_faces
+                    WHERE person_id = $source
+                      AND face_id NOT IN (SELECT id FROM media_faces WHERE person_id = $target);
+                    UPDATE media_faces SET person_id = $target, is_manual_override = 1 WHERE person_id = $source;
+                    """;
+                cmd.Parameters.AddWithValue("$target", targetPersonId);
+                cmd.Parameters.AddWithValue("$source", sourcePersonId);
+                cmd.ExecuteNonQuery();
+            }
+
+            if (adoptSourceCover || adoptSourceName)
+            {
+                using var updCmd = conn.CreateCommand();
+                updCmd.Transaction = tx;
+                updCmd.CommandText = """
+                    UPDATE people
+                    SET cover_face_id = CASE WHEN $adoptCover = 1 THEN $srcCover ELSE cover_face_id END,
+                        cover_is_manual = CASE WHEN $adoptCover = 1 AND $srcManualCover = 1 THEN 1 ELSE cover_is_manual END,
+                        name = CASE WHEN $adoptName = 1 THEN $srcName ELSE name END
+                    WHERE id = $target;
+                    """;
+                updCmd.Parameters.AddWithValue("$adoptCover", adoptSourceCover ? 1 : 0);
+                updCmd.Parameters.AddWithValue("$srcCover", (object?)srcCover ?? DBNull.Value);
+                updCmd.Parameters.AddWithValue("$srcManualCover", srcManualCover ? 1 : 0);
+                updCmd.Parameters.AddWithValue("$adoptName", adoptSourceName ? 1 : 0);
+                updCmd.Parameters.AddWithValue("$srcName", (object?)srcName ?? DBNull.Value);
+                updCmd.Parameters.AddWithValue("$target", targetPersonId);
+                updCmd.ExecuteNonQuery();
+            }
+
+            using (var delCmd = conn.CreateCommand())
+            {
+                delCmd.Transaction = tx;
+                delCmd.CommandText = "DELETE FROM people WHERE id = $source;";
+                delCmd.Parameters.AddWithValue("$source", sourcePersonId);
+                delCmd.ExecuteNonQuery();
+            }
         });
     }
 
-    public void RemoveMediaFromPerson(long personId, long mediaId) => _factory.ExecuteWrite(conn =>
+    public void RemoveMediaFromPerson(long personId, long mediaId) => _factory.ExecuteWriteTransaction((conn, tx) =>
     {
+        using (var negCmd = conn.CreateCommand())
+        {
+            negCmd.Transaction = tx;
+            negCmd.CommandText = """
+                INSERT OR IGNORE INTO person_negative_faces (person_id, face_id, created_at_utc)
+                SELECT $pid, id, $now FROM media_faces WHERE person_id = $pid AND media_id = $mid;
+                """;
+            negCmd.Parameters.AddWithValue("$pid", personId);
+            negCmd.Parameters.AddWithValue("$mid", mediaId);
+            negCmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+            negCmd.ExecuteNonQuery();
+        }
+
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             UPDATE media_faces
             SET person_id = NULL, is_manual_override = 1
@@ -3029,6 +3232,57 @@ public sealed class VaultRepository
         cmd.Parameters.AddWithValue("$mid", mediaId);
         cmd.ExecuteNonQuery();
     });
+
+    /// <summary>
+    /// Ghi nhận phản hồi âm: các khuôn mặt của nhóm rejectedPersonId KHÔNG PHẢI là personId.
+    /// Giúp AI tự học ranh giới giữa hai người giống nhau và không gợi ý/gộp nhầm về sau.
+    /// </summary>
+    public void RecordPersonRejectedGroup(long personId, long rejectedPersonId)
+    {
+        if (personId == rejectedPersonId)
+            return;
+
+        _factory.ExecuteWriteTransaction((conn, tx) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO person_negative_faces (person_id, face_id, created_at_utc)
+                SELECT $pid, id, $now FROM media_faces WHERE person_id = $rej
+                ORDER BY (bbox_w * bbox_h) DESC, confidence DESC
+                LIMIT 24;
+                INSERT OR IGNORE INTO person_negative_faces (person_id, face_id, created_at_utc)
+                SELECT $rej, id, $now FROM media_faces WHERE person_id = $pid
+                ORDER BY (bbox_w * bbox_h) DESC, confidence DESC
+                LIMIT 24;
+                """;
+            cmd.Parameters.AddWithValue("$pid", personId);
+            cmd.Parameters.AddWithValue("$rej", rejectedPersonId);
+            cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+            cmd.ExecuteNonQuery();
+        });
+    }
+
+    public Dictionary<long, HashSet<long>> GetAllPersonNegativeFaces()
+    {
+        var map = new Dictionary<long, HashSet<long>>();
+        using var conn = _factory.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT person_id, face_id FROM person_negative_faces;";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            long pid = r.GetInt64(0);
+            long fid = r.GetInt64(1);
+            if (!map.TryGetValue(pid, out var set))
+            {
+                set = new HashSet<long>();
+                map[pid] = set;
+            }
+            set.Add(fid);
+        }
+        return map;
+    }
 
     public HashSet<long> GetProtectedPersonIds()
     {
@@ -3163,7 +3417,12 @@ public sealed class VaultRepository
             {
                 using var coverCmd = conn.CreateCommand();
                 coverCmd.Transaction = tx;
-                coverCmd.CommandText = "UPDATE people SET cover_face_id = $cover WHERE id = $pid;";
+                coverCmd.CommandText = """
+                    UPDATE people
+                    SET cover_face_id = $cover
+                    WHERE id = $pid
+                      AND COALESCE(cover_is_manual, 0) = 0;
+                    """;
                 var pCovFace = coverCmd.Parameters.Add("$cover", SqliteType.Integer);
                 var pCovPid = coverCmd.Parameters.Add("$pid", SqliteType.Integer);
                 foreach (var (pid, coverFid) in coverUpdates)
@@ -3235,14 +3494,15 @@ public sealed class VaultRepository
                           AND f2.avatar_relative_path IS NOT NULL
                         ORDER BY (f2.bbox_w * f2.bbox_h) DESC, f2.confidence DESC
                         LIMIT 1)
-                   ) AS cover_avatar
+                   ) AS cover_avatar,
+                   COALESCE(p.demoted_order, 0) AS demoted_order
             FROM people p
             INNER JOIN media_faces f ON f.person_id = p.id
             INNER JOIN media_items m ON m.id = f.media_id AND m.trashed_at_utc IS NULL AND m.is_locked = 0
             WHERE {(includeHidden ? "1=1" : "p.is_hidden = 0")}
             GROUP BY p.id
             {havingClause}
-            ORDER BY CASE WHEN p.name IS NOT NULL AND p.name != '' THEN 0 ELSE 1 END, media_count DESC, p.id ASC;
+            ORDER BY {(includeHidden ? "p.is_hidden DESC, " : "")}CASE WHEN COALESCE(p.demoted_order, 0) > 0 THEN 1 ELSE 0 END ASC, COALESCE(p.demoted_order, 0) ASC, CASE WHEN p.name IS NOT NULL AND p.name != '' THEN 0 ELSE 1 END, media_count DESC, p.id ASC;
             """;
         using var r = cmd.ExecuteReader();
         while (r.Read())
@@ -3256,7 +3516,8 @@ public sealed class VaultRepository
                 CreatedAtUtc = ParseIso(r.IsDBNull(4) ? null : r.GetString(4)) ?? DateTime.UtcNow,
                 MediaCount = r.GetInt32(5),
                 FaceCount = r.GetInt32(6),
-                CoverAvatarRelativePath = r.IsDBNull(7) ? null : r.GetString(7)
+                CoverAvatarRelativePath = r.IsDBNull(7) ? null : r.GetString(7),
+                DemotedOrder = r.GetInt32(8)
             });
         }
         return list;
@@ -3502,21 +3763,28 @@ public sealed class VaultRepository
         using var conn = _factory.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
+            WITH agg AS (
+                SELECT
+                    COALESCE(NULLIF(TRIM(place_city), ''), '__unknown_gps__') AS pkey,
+                    COALESCE(NULLIF(TRIM(place_country), ''), '') AS pcountry,
+                    COUNT(*) AS cnt,
+                    MAX(CASE WHEN thumbnail_relative_path IS NOT NULL
+                             THEN COALESCE(date_taken_utc, imported_at_utc, '') || char(1) || thumbnail_relative_path
+                        END) AS latest_packed
+                FROM media_items
+                WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+                  AND trashed_at_utc IS NULL AND is_locked = 0
+                GROUP BY pkey
+            )
             SELECT
-                COALESCE(NULLIF(TRIM(place_city), ''), '__unknown_gps__') AS pkey,
-                COALESCE(NULLIF(TRIM(place_country), ''), '') AS pcountry,
-                COUNT(*) AS cnt,
-                (SELECT m2.thumbnail_relative_path FROM media_items m2
-                 WHERE COALESCE(NULLIF(TRIM(m2.place_city), ''), '__unknown_gps__') = COALESCE(NULLIF(TRIM(m.place_city), ''), '__unknown_gps__')
-                   AND m2.latitude IS NOT NULL AND m2.longitude IS NOT NULL
-                   AND m2.trashed_at_utc IS NULL AND m2.is_locked = 0
-                   AND m2.thumbnail_relative_path IS NOT NULL
-                 ORDER BY COALESCE(m2.date_taken_utc, m2.imported_at_utc) DESC
-                 LIMIT 1) AS cover_thumb
-            FROM media_items m
-            WHERE m.latitude IS NOT NULL AND m.longitude IS NOT NULL
-              AND m.trashed_at_utc IS NULL AND m.is_locked = 0
-            GROUP BY pkey
+                pkey,
+                pcountry,
+                cnt,
+                CASE WHEN latest_packed IS NOT NULL
+                     THEN SUBSTR(latest_packed, INSTR(latest_packed, char(1)) + 1)
+                     ELSE NULL
+                END AS cover_thumb
+            FROM agg
             ORDER BY CASE WHEN pkey = '__unknown_gps__' THEN 1 ELSE 0 END, cnt DESC, pkey ASC;
             """;
         using var r = cmd.ExecuteReader();
@@ -3543,7 +3811,7 @@ public sealed class VaultRepository
         using var cmd = conn.CreateCommand();
         string placeClause = placeKey == "__unknown_gps__"
             ? "(place_city IS NULL OR TRIM(place_city) = '')"
-            : "TRIM(place_city) = $placeKey";
+            : "place_city = $placeKey";
         string searchSql = string.IsNullOrWhiteSpace(searchQuery)
             ? string.Empty
             : " AND (original_file_name LIKE $q OR COALESCE(description,'') LIKE $q)";

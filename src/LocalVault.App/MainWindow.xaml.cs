@@ -1203,6 +1203,11 @@ public partial class MainWindow : FluentWindow
                     OnBulkTrashClick(this, new RoutedEventArgs());
                     e.Handled = true;
                 }
+                else if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
+                {
+                    OnBulkCopyClick(this, new RoutedEventArgs());
+                    e.Handled = true;
+                }
                 else if (e.Key == Key.D && Keyboard.Modifiers == ModifierKeys.Shift)
                 {
                     OnBulkDownloadClick(this, new RoutedEventArgs());
@@ -1276,6 +1281,11 @@ public partial class MainWindow : FluentWindow
         else if (e.Key == Key.Delete && !InfoDescriptionBox.IsFocused)
         {
             OnViewerTrashClick(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control && !InfoDescriptionBox.IsFocused)
+        {
+            OnViewerCopyClick(this, new RoutedEventArgs());
             e.Handled = true;
         }
         else if (e.Key == Key.D && (Keyboard.Modifiers == ModifierKeys.Control || Keyboard.Modifiers == ModifierKeys.Shift) && !InfoDescriptionBox.IsFocused)
@@ -2542,12 +2552,17 @@ public partial class MainWindow : FluentWindow
     private bool _albumsCacheIsLocked;
     private string _albumsCacheSortMode = string.Empty;
     private string _albumsCacheLanguage = string.Empty;
+    private int _albumsGridGeneration;
     private long _peopleCacheWriteVersion = -1;
     private bool _peopleCacheIncludeHidden;
     private bool _peopleCacheIncludeSingletons;
     private string _peopleCacheLanguage = string.Empty;
+    private bool _peopleCardsBuildComplete;
+    private int _peopleGridGeneration;
     private long _placesCacheWriteVersion = -1;
     private string _placesCacheLanguage = string.Empty;
+    private bool _placesCardsBuildComplete;
+    private int _placesGridGeneration;
 
     private string BuildCurrentTimelineCacheKey()
     {
@@ -2683,6 +2698,8 @@ public partial class MainWindow : FluentWindow
         ChkShowHiddenPeople.Visibility = Visibility.Collapsed;
         BtnPeopleRecluster.Visibility = Visibility.Collapsed;
         PersonDetailActionsBar.Visibility = Visibility.Collapsed;
+        PersonSuggestionsBanner.Visibility = Visibility.Collapsed;
+        PersonSuggestionsWrap.Children.Clear();
         BtnBackToAlbums.Visibility = (isAlbumDetail || isPersonDetail || isPlaceDetail) ? Visibility.Visible : Visibility.Collapsed;
         BtnBackToAlbums.ToolTip = isPersonDetail
             ? Strings.T("Quay lại danh sách Người", "Back to People")
@@ -2765,6 +2782,7 @@ public partial class MainWindow : FluentWindow
                     SectionBreakdownPanel.Visibility = Visibility.Collapsed;
                     BtnAlbumSort.Visibility = Visibility.Visible;
                     AlbumsGridPanel.Visibility = Visibility.Visible;
+                    ResumePendingAlbumCovers(navVer);
                     break;
                 }
 
@@ -2872,8 +2890,7 @@ public partial class MainWindow : FluentWindow
                     && _peopleCacheIncludeHidden == includeHidden
                     && _peopleCacheIncludeSingletons == includeSingletons
                     && _peopleCacheLanguage == Strings.CurrentLanguage
-                    && _peopleGroups.Count > 0
-                    && PeopleCardsWrap.Children.Count > 0)
+                    && _peopleGroups.Count > 0)
                 {
                     SectionTitle.Text = Strings.T("Người", "People");
                     SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count} người", $"{_peopleGroups.Count} people");
@@ -2887,6 +2904,15 @@ public partial class MainWindow : FluentWindow
                     BtnPeopleRecluster.Visibility = _session.AiScanner.IsRunning ? Visibility.Collapsed : Visibility.Visible;
                     UpdateAiBannerState();
                     PeopleOverviewPanel.Visibility = Visibility.Visible;
+                    if (!_peopleCardsBuildComplete || PeopleCardsWrap.Children.Count != _peopleGroups.Count)
+                    {
+                        BuildPeopleCardsGrid(navVer);
+                    }
+                    else
+                    {
+                        LoadVisiblePeopleAvatars(navVer);
+                        Dispatcher.BeginInvoke(() => LoadVisiblePeopleAvatars(navVer), DispatcherPriority.Loaded);
+                    }
                     break;
                 }
 
@@ -2947,14 +2973,47 @@ public partial class MainWindow : FluentWindow
 
                             SectionTitle.Text = selectedPerson.DisplayName;
                             PersonDetailActionsBar.Visibility = Visibility.Visible;
+                            BtnPersonChangeCover.Content = Strings.T("Đổi ảnh bìa", "Change cover");
+                            BtnPersonMoveBottom.Content = selectedPerson.IsDemoted
+                                ? Strings.T("Đưa lại vị trí cũ", "Restore order")
+                                : Strings.T("Đưa xuống cuối", "Move to bottom");
+                            BtnPersonMoveBottom.Icon = new SymbolIcon(selectedPerson.IsDemoted ? SymbolRegular.ArrowUp20 : SymbolRegular.ArrowDown20);
                             BtnPersonHide.Content = selectedPerson.IsHidden ? Strings.T("Hiện lại", "Unhide") : Strings.T("Ẩn", "Hide");
                             BtnPersonHide.Icon = new SymbolIcon(selectedPerson.IsHidden ? SymbolRegular.Eye20 : SymbolRegular.EyeOff20);
+                            BtnPersonDismiss.Content = Strings.T("Loại bỏ", "Remove");
                             MediaGridPanel.Visibility = Visibility.Visible;
                             LoadMediaGrid();
+                            LoadPersonMergeSuggestionsAsync(selectedPerson, navVer);
                         }
                         else
                         {
-                            SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count} người", $"{_peopleGroups.Count} people");
+                            int singleCount = includeSingletons ? _peopleGroups.Count(p => p.MediaCount == 1) : 0;
+                            int hiddenCount = includeHidden ? _peopleGroups.Count(p => p.IsHidden) : 0;
+
+                            if (includeSingletons && singleCount > 0)
+                            {
+                                SectionCountLabel.Text = Strings.T(
+                                    $"{_peopleGroups.Count:N0} người ({singleCount:N0} nhóm 1 ảnh)",
+                                    $"{_peopleGroups.Count:N0} people ({singleCount:N0} single-photo)");
+                            }
+                            else
+                            {
+                                SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count:N0} người", $"{_peopleGroups.Count:N0} people");
+                            }
+
+                            if (includeHidden)
+                            {
+                                StatusText.Text = hiddenCount > 0
+                                    ? Strings.T($"Đang hiện {hiddenCount:N0} người ẩn ở đầu danh sách.", $"Showing {hiddenCount:N0} hidden person(s) at the top.")
+                                    : Strings.T("Hiện chưa có người nào đang bị ẩn.", "No hidden people right now.");
+                            }
+                            else if (includeSingletons)
+                            {
+                                StatusText.Text = singleCount > 0
+                                    ? Strings.T($"Đang hiện {_peopleGroups.Count:N0} người (gồm {singleCount:N0} nhóm 1 ảnh ở cuối danh sách).", $"Showing {_peopleGroups.Count:N0} people (including {singleCount:N0} single-photo groups at the bottom).")
+                                    : Strings.T("Không có nhóm 1 ảnh nào thêm.", "No additional single-photo groups.");
+                            }
+
                             if (_peopleGroups.Count == 0)
                             {
                                 MediaGridPanel.Visibility = Visibility.Visible;
@@ -3013,6 +3072,22 @@ public partial class MainWindow : FluentWindow
                     break;
                 }
 
+                // Mở chi tiết 1 địa điểm NGAY LẬP TỨC từ _placeGroups đã có (không chạy lại Geocoder / GetPlaceGroups!)
+                if (!string.IsNullOrEmpty(selectedPlaceKey))
+                {
+                    var cachedPlace = _placeGroups.FirstOrDefault(p => p.PlaceKey == selectedPlaceKey);
+                    if (cachedPlace is not null)
+                    {
+                        SectionTitle.Text = string.IsNullOrWhiteSpace(cachedPlace.Country)
+                            ? cachedPlace.DisplayName
+                            : $"{cachedPlace.DisplayName}, {cachedPlace.Country}";
+                        MediaGridPanel.Visibility = Visibility.Visible;
+                        LoadMediaGrid(forceReload);
+                        break;
+                    }
+                    ShowSectionLoading(GetLoadingMessageForSection("places"));
+                }
+
                 if (!forceReload
                     && string.IsNullOrEmpty(selectedPlaceKey)
                     && _placesCacheWriteVersion == curWriteVer
@@ -3028,10 +3103,19 @@ public partial class MainWindow : FluentWindow
                         ShowPlacesMapAsync(navVer, forceReload: false);
                         break;
                     }
-                    else if (PlacesCardsWrap.Children.Count > 0)
+                    else
                     {
                         SectionCountLabel.Text = FormatPlacesCountLabel(_placeGroups);
                         PlacesOverviewPanel.Visibility = Visibility.Visible;
+                        if (!_placesCardsBuildComplete || PlacesCardsWrap.Children.Count != _placeGroups.Count)
+                        {
+                            BuildPlacesCardsGrid(navVer);
+                        }
+                        else
+                        {
+                            LoadVisiblePlaceCovers(navVer);
+                            Dispatcher.BeginInvoke(() => LoadVisiblePlaceCovers(navVer), DispatcherPriority.Loaded);
+                        }
                         break;
                     }
                 }
@@ -3227,11 +3311,59 @@ public partial class MainWindow : FluentWindow
         RefreshCurrentView();
     }
 
-    private sealed record AlbumCardVisualEntry(
-        Album Album,
-        Border CardBorder,
-        Border DropTargetBadge,
-        ScaleTransform ScaleTransform);
+    private sealed class AlbumCardVisualEntry
+    {
+        private int _coverState; // 0 = NotLoaded, >0 = Loading for navVer, -1 = Loaded, -2 = Failed
+
+        public Album Album { get; }
+        public Border CardBorder { get; }
+        public Border DropTargetBadge { get; }
+        public ScaleTransform ScaleTransform { get; }
+        public System.Windows.Controls.Image? CoverImage { get; }
+        public string? CoverRelativePath { get; }
+
+        public AlbumCardVisualEntry(
+            Album album,
+            Border cardBorder,
+            Border dropTargetBadge,
+            ScaleTransform scaleTransform,
+            System.Windows.Controls.Image? coverImage,
+            string? coverRelativePath,
+            bool alreadyLoaded)
+        {
+            Album = album;
+            CardBorder = cardBorder;
+            DropTargetBadge = dropTargetBadge;
+            ScaleTransform = scaleTransform;
+            CoverImage = coverImage;
+            CoverRelativePath = coverRelativePath;
+            _coverState = alreadyLoaded ? -1 : 0;
+        }
+
+        public bool NeedsCoverLoadFor(int navVer)
+        {
+            if (CoverImage is null || string.IsNullOrWhiteSpace(CoverRelativePath))
+                return false;
+            int s = Volatile.Read(ref _coverState);
+            return s >= 0 && s != navVer;
+        }
+
+        public bool TryBeginCoverLoad(int navVer)
+        {
+            while (true)
+            {
+                int cur = Volatile.Read(ref _coverState);
+                if (cur < 0 || cur == navVer)
+                    return false;
+                if (Interlocked.CompareExchange(ref _coverState, navVer, cur) == cur)
+                    return true;
+            }
+        }
+
+        public void MarkCoverLoaded() => Volatile.Write(ref _coverState, -1);
+        public void MarkCoverFailed(int navVer) => Interlocked.CompareExchange(ref _coverState, -2, navVer);
+        public void ResetCoverLoading(int navVer) => Interlocked.CompareExchange(ref _coverState, 0, navVer);
+    }
 
     private readonly List<AlbumCardVisualEntry> _albumCardVisuals = new();
     private Grid? _createAlbumCardVisual;
@@ -3242,8 +3374,97 @@ public partial class MainWindow : FluentWindow
         (_currentSection == "albums" && !_selectedAlbumId.HasValue)
         || (_currentSection == "locked_albums" && !_selectedLockedAlbumId.HasValue);
 
+    private void EnsureAlbumCardCoverLoaded(AlbumCardVisualEntry entry, int expectedNav, int expectedGen)
+    {
+        if (!entry.NeedsCoverLoadFor(expectedNav) || entry.CoverImage is null || string.IsNullOrWhiteSpace(entry.CoverRelativePath))
+            return;
+
+        string relCover = entry.CoverRelativePath;
+        var cached = TryGetCachedThumbnailOnly(relCover);
+        if (cached is not null)
+        {
+            entry.CoverImage.Source = cached;
+            entry.MarkCoverLoaded();
+            return;
+        }
+
+        if (!entry.TryBeginCoverLoad(expectedNav))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            if (expectedNav != _navVersion || expectedGen != _albumsGridGeneration)
+            {
+                entry.ResetCoverLoading(expectedNav);
+                return;
+            }
+
+            await _thumbLoadConcurrency.WaitAsync();
+            _session.BeginUiThumbnailLoad();
+            try
+            {
+                if (expectedNav != _navVersion || expectedGen != _albumsGridGeneration)
+                {
+                    entry.ResetCoverLoading(expectedNav);
+                    return;
+                }
+
+                var bmp = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(relCover), decodePixelHeight: 260);
+                if (bmp is null)
+                {
+                    entry.MarkCoverFailed(expectedNav);
+                    return;
+                }
+
+                _thumbCache.Set(relCover, bmp);
+                if (expectedNav != _navVersion || expectedGen != _albumsGridGeneration)
+                {
+                    entry.ResetCoverLoading(expectedNav);
+                    return;
+                }
+
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_isWindowClosing && expectedNav == _navVersion && expectedGen == _albumsGridGeneration)
+                    {
+                        entry.CoverImage.Source = bmp;
+                        entry.MarkCoverLoaded();
+                    }
+                    else
+                    {
+                        entry.ResetCoverLoading(expectedNav);
+                    }
+                }, DispatcherPriority.Loaded);
+            }
+            catch
+            {
+                entry.ResetCoverLoading(expectedNav);
+            }
+            finally
+            {
+                _session.EndUiThumbnailLoad();
+                _thumbLoadConcurrency.Release();
+            }
+        });
+    }
+
+    private void ResumePendingAlbumCovers(int expectedNav)
+    {
+        if (expectedNav != _navVersion || !IsAlbumOverview)
+            return;
+
+        int gen = _albumsGridGeneration;
+        foreach (var entry in _albumCardVisuals)
+        {
+            if (entry.NeedsCoverLoadFor(expectedNav))
+                EnsureAlbumCardCoverLoaded(entry, expectedNav, gen);
+        }
+    }
+
     private void BuildAlbumCardsGrid(int navVer = -1)
     {
+        int expectedNav = navVer >= 0 ? navVer : _navVersion;
+        int gridGen = Interlocked.Increment(ref _albumsGridGeneration);
         AlbumsCardsWrap.Children.Clear();
         _albumCardVisuals.Clear();
         _hoveredDropAlbum = null;
@@ -3375,48 +3596,15 @@ public partial class MainWindow : FluentWindow
                 ? TryGetCachedThumbnailOnly(alb.CoverThumbnailRelativePath)
                 : null;
 
+            System.Windows.Controls.Image? coverImg = null;
             if (!string.IsNullOrWhiteSpace(alb.CoverThumbnailRelativePath))
             {
-                var coverImg = new System.Windows.Controls.Image
+                coverImg = new System.Windows.Controls.Image
                 {
                     Source = coverThumb,
                     Stretch = Stretch.UniformToFill
                 };
                 coverBorder.Child = coverImg;
-
-                if (coverThumb is null)
-                {
-                    string relCover = alb.CoverThumbnailRelativePath;
-                    int expectedNav = navVer >= 0 ? navVer : _navVersion;
-                    _ = Task.Run(async () =>
-                    {
-                        if (expectedNav != _navVersion) return null;
-                        await _thumbLoadConcurrency.WaitAsync();
-                        _session.BeginUiThumbnailLoad();
-                        try
-                        {
-                            if (expectedNav != _navVersion) return null;
-                            var bmp = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(relCover), decodePixelHeight: 260);
-                            if (bmp is not null)
-                                _thumbCache.Set(relCover, bmp);
-                            return bmp;
-                        }
-                        finally
-                        {
-                            _session.EndUiThumbnailLoad();
-                            _thumbLoadConcurrency.Release();
-                        }
-                    }).ContinueWith(t =>
-                    {
-                        if (!t.IsCompletedSuccessfully || t.Result is null || expectedNav != _navVersion)
-                            return;
-                        Dispatcher.BeginInvoke(() =>
-                        {
-                            if (expectedNav == _navVersion)
-                                coverImg.Source = t.Result;
-                        }, DispatcherPriority.Background);
-                    }, TaskScheduler.Default);
-                }
             }
             else
             {
@@ -3621,8 +3809,18 @@ public partial class MainWindow : FluentWindow
                 RefreshCurrentView();
             };
 
-            _albumCardVisuals.Add(new AlbumCardVisualEntry(capturedAlbum, cardBorder, dropBadge, cardScale));
+            var albumEntry = new AlbumCardVisualEntry(
+                capturedAlbum,
+                cardBorder,
+                dropBadge,
+                cardScale,
+                coverImg,
+                alb.CoverThumbnailRelativePath,
+                alreadyLoaded: coverThumb is not null);
+            _albumCardVisuals.Add(albumEntry);
             AlbumsCardsWrap.Children.Add(cardBorder);
+            if (albumEntry.NeedsCoverLoadFor(expectedNav))
+                EnsureAlbumCardCoverLoaded(albumEntry, expectedNav, gridGen);
         }
     }
 
@@ -6029,6 +6227,86 @@ public partial class MainWindow : FluentWindow
             StatusText.Text = Strings.T(
                 $"Đã thêm {selected.Count} mục vào album \"{albumName}\".",
                 $"Added {selected.Count} items to album \"{albumName}\".");
+        }
+    }
+
+    private int _bulkCopyFlashVersion;
+
+    private async void OnBulkCopyClick(object sender, RoutedEventArgs e)
+    {
+        var selected = GetSelectedMediaItems();
+        if (selected.Count == 0)
+            return;
+
+        try
+        {
+            var files = new System.Collections.Specialized.StringCollection();
+            foreach (var item in selected)
+            {
+                string full = _session.Paths.ToFullPath(item.RelativePath);
+                if (File.Exists(full))
+                    files.Add(full);
+            }
+
+            if (files.Count == 0)
+            {
+                StatusText.Text = Strings.T("Không tìm thấy tệp gốc để sao chép.", "No original files found to copy.");
+                return;
+            }
+
+            var data = new DataObject();
+            data.SetFileDropList(files);
+
+            // Nếu chỉ chọn 1 ảnh duy nhất, đính kèm thêm Bitmap để dán được cả vào Paint/Word/v.v.
+            if (selected.Count == 1 && selected[0].MediaType != MediaKind.Video)
+            {
+                string singlePath = files[0]!;
+                var bmp = await Task.Run(() => DecodeHighResImageFast(singlePath));
+                if (_isWindowClosing) return;
+                if (bmp is not null)
+                    data.SetImage(bmp);
+            }
+
+            Exception? lastErr = null;
+            bool copied = false;
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    Clipboard.SetDataObject(data, true);
+                    copied = true;
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    lastErr = ex;
+                    await Task.Delay(45);
+                }
+            }
+
+            if (!copied)
+            {
+                StatusText.Text = Strings.T($"Không thể truy cập khay nhớ tạm: {lastErr?.Message}", $"Clipboard busy: {lastErr?.Message}");
+                return;
+            }
+
+            StatusText.Text = Strings.T(
+                $"Đã sao chép {files.Count:N0} mục vào khay nhớ tạm — nhấn Ctrl+V để dán vào Zalo, Messenger, Explorer...",
+                $"Copied {files.Count:N0} item(s) to clipboard — press Ctrl+V to paste anywhere.");
+
+            int flashVer = Interlocked.Increment(ref _bulkCopyFlashVersion);
+            IconBulkCopy.Symbol = SymbolRegular.Checkmark20;
+            IconBulkCopy.Foreground = new SolidColorBrush(Color.FromRgb(22, 163, 74));
+            await Task.Delay(1300);
+            if (!_isWindowClosing && flashVer == _bulkCopyFlashVersion)
+            {
+                IconBulkCopy.Symbol = SymbolRegular.Copy20;
+                IconBulkCopy.Foreground = new SolidColorBrush(Color.FromRgb(37, 99, 235));
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = Strings.T($"Lỗi sao chép: {ex.Message}", $"Copy failed: {ex.Message}");
         }
     }
 
@@ -9614,6 +9892,111 @@ public partial class MainWindow : FluentWindow
     private void OnViewerPrevClick(object sender, RoutedEventArgs e) => NavigateViewerByOffset(-1);
     private void OnViewerNextClick(object sender, RoutedEventArgs e) => NavigateViewerByOffset(1);
 
+    private int _viewerCopyFlashVersion;
+
+    private async void OnViewerCopyClick(object sender, RoutedEventArgs e)
+    {
+        if (_viewingMedia is null) return;
+
+        string srcFull = !string.IsNullOrWhiteSpace(_viewingDirectPathOverride)
+            ? _viewingDirectPathOverride
+            : _session.Paths.ToFullPath(_viewingMedia.RelativePath);
+
+        bool isVideo = _viewingMedia.MediaType == MediaKind.Video;
+        bool fileExists = File.Exists(srcFull);
+
+        try
+        {
+            var data = new DataObject();
+
+            if (isVideo)
+            {
+                if (!fileExists)
+                {
+                    ShowViewerToast(Strings.T("Không tìm thấy tệp video gốc.", "Original video file not found."));
+                    return;
+                }
+                var files = new System.Collections.Specialized.StringCollection { srcFull };
+                data.SetFileDropList(files);
+            }
+            else
+            {
+                BitmapSource? bmp = FullViewerImage.Source as BitmapSource;
+                if (bmp is null && fileExists)
+                {
+                    bmp = await Task.Run(() => DecodeHighResImageFast(srcFull));
+                    if (_isWindowClosing) return;
+                }
+
+                if (bmp is not null)
+                {
+                    int angle = ((_viewerRotationDegrees % 360) + 360) % 360;
+                    if (angle != 0)
+                    {
+                        var rotated = new TransformedBitmap(bmp, new RotateTransform(angle));
+                        rotated.Freeze();
+                        bmp = rotated;
+                    }
+                    data.SetImage(bmp);
+                }
+
+                if (fileExists)
+                {
+                    var files = new System.Collections.Specialized.StringCollection { srcFull };
+                    data.SetFileDropList(files);
+                }
+
+                if (bmp is null && !fileExists)
+                {
+                    ShowViewerToast(Strings.T("Không thể sao chép ảnh này.", "Unable to copy this photo."));
+                    return;
+                }
+            }
+
+            // Thử tối đa 4 lần phòng trường hợp Clipboard Windows bị ứng dụng khác khóa tạm thời
+            Exception? lastErr = null;
+            bool copied = false;
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    Clipboard.SetDataObject(data, true);
+                    copied = true;
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    lastErr = ex;
+                    await Task.Delay(45);
+                }
+            }
+
+            if (!copied)
+            {
+                ShowViewerToast(Strings.T($"Không thể truy cập khay nhớ tạm: {lastErr?.Message}", $"Clipboard busy: {lastErr?.Message}"));
+                return;
+            }
+
+            ShowViewerToast(isVideo
+                ? Strings.T("Đã sao chép video (nhấn Ctrl+V để dán)", "Video copied (press Ctrl+V to paste)")
+                : Strings.T("Đã sao chép ảnh (nhấn Ctrl+V để dán)", "Photo copied (press Ctrl+V to paste)"));
+
+            int flashVer = Interlocked.Increment(ref _viewerCopyFlashVersion);
+            IconViewerCopy.Symbol = SymbolRegular.Checkmark20;
+            IconViewerCopy.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
+            await Task.Delay(1300);
+            if (!_isWindowClosing && flashVer == _viewerCopyFlashVersion)
+            {
+                IconViewerCopy.Symbol = SymbolRegular.Copy20;
+                IconViewerCopy.Foreground = Brushes.White;
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowViewerToast(Strings.T($"Lỗi sao chép: {ex.Message}", $"Copy failed: {ex.Message}"));
+        }
+    }
+
     private void OnViewerDownloadClick(object sender, RoutedEventArgs e)
     {
         if (_viewingMedia is null) return;
@@ -12412,7 +12795,8 @@ public partial class MainWindow : FluentWindow
         {
             ApplyAiProgressToUi(result);
 
-            if (_currentSection is "people" or "pets")
+            if ((_currentSection == "people" && (result.FacesFound > 0 || _peopleCacheWriteVersion != _session.ConnectionFactory.WriteVersion))
+                || _currentSection == "pets")
                 RefreshCurrentView();
 
             if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
@@ -12694,13 +13078,78 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private sealed record PersonCardVisual(
-        Border Card,
-        Ellipse Avatar,
-        TextBlock CountText,
-        Border DropOverlay,
-        Border SuccessOverlay,
-        double BaseOpacity);
+    private sealed class PersonCardVisual
+    {
+        private int _avatarState; // 0 = NotLoaded, >0 = Loading for navVer, -1 = Loaded, -2 = Failed
+
+        public Border Card { get; }
+        public Ellipse Avatar { get; }
+        public TextBlock CountText { get; }
+        public Border DropOverlay { get; }
+        public Border SuccessOverlay { get; }
+        public double BaseOpacity { get; }
+        public string? CoverAvatarRelativePath { get; private set; }
+
+        public PersonCardVisual(
+            Border card,
+            Ellipse avatar,
+            TextBlock countText,
+            Border dropOverlay,
+            Border successOverlay,
+            double baseOpacity,
+            string? coverAvatarRelativePath,
+            bool alreadyLoaded)
+        {
+            Card = card;
+            Avatar = avatar;
+            CountText = countText;
+            DropOverlay = dropOverlay;
+            SuccessOverlay = successOverlay;
+            BaseOpacity = baseOpacity;
+            CoverAvatarRelativePath = coverAvatarRelativePath;
+            _avatarState = alreadyLoaded ? -1 : 0;
+        }
+
+        public bool NeedsAvatarLoadFor(int navVer)
+        {
+            if (string.IsNullOrWhiteSpace(CoverAvatarRelativePath))
+                return false;
+            int s = Volatile.Read(ref _avatarState);
+            return s >= 0 && s != navVer;
+        }
+
+        public bool TryBeginAvatarLoad(int navVer)
+        {
+            while (true)
+            {
+                int cur = Volatile.Read(ref _avatarState);
+                if (cur < 0 || cur == navVer)
+                    return false;
+                if (Interlocked.CompareExchange(ref _avatarState, navVer, cur) == cur)
+                    return true;
+            }
+        }
+
+        public void MarkAvatarLoaded() => Volatile.Write(ref _avatarState, -1);
+        public void MarkAvatarFailed(int navVer) => Interlocked.CompareExchange(ref _avatarState, -2, navVer);
+        public void ResetAvatarLoading(int navVer) => Interlocked.CompareExchange(ref _avatarState, 0, navVer);
+
+        public void SetCoverAvatar(string? newRelPath, BitmapImage? bmp)
+        {
+            CoverAvatarRelativePath = newRelPath;
+            if (bmp is not null)
+            {
+                var brush = new ImageBrush(bmp) { Stretch = Stretch.UniformToFill };
+                brush.Freeze();
+                Avatar.Fill = brush;
+                Volatile.Write(ref _avatarState, -1);
+            }
+            else
+            {
+                Volatile.Write(ref _avatarState, 0);
+            }
+        }
+    }
 
     private const string PersonDragFormat = "LocalVault.PersonGroupDrag";
     private readonly Dictionary<long, PersonCardVisual> _personCardRefs = new();
@@ -12727,6 +13176,13 @@ public partial class MainWindow : FluentWindow
             OnPersonMergeClick(_popupContextPerson);
     }
 
+    private void OnPopupPersonChangeCoverClick(object sender, RoutedEventArgs e)
+    {
+        PersonCardMenuPopup.IsOpen = false;
+        if (_popupContextPerson is not null)
+            OnPersonChangeCoverClick(_popupContextPerson);
+    }
+
     private void OnPopupPersonToggleHideClick(object sender, RoutedEventArgs e)
     {
         PersonCardMenuPopup.IsOpen = false;
@@ -12734,10 +13190,156 @@ public partial class MainWindow : FluentWindow
             OnPersonToggleHideClick(_popupContextPerson);
     }
 
+    private void OnPopupPersonMoveBottomClick(object sender, RoutedEventArgs e)
+    {
+        PersonCardMenuPopup.IsOpen = false;
+        if (_popupContextPerson is not null)
+            _ = OnPersonMoveBottomClickAsync(_popupContextPerson);
+    }
+
+    private void OnPopupPersonDismissClick(object sender, RoutedEventArgs e)
+    {
+        PersonCardMenuPopup.IsOpen = false;
+        if (_popupContextPerson is not null)
+            _ = OnPersonDismissClickAsync(_popupContextPerson);
+    }
+
+    private void EnsurePersonCardAvatarLoaded(PersonCardVisual vis, int expectedNav, int expectedGen)
+    {
+        if (!vis.NeedsAvatarLoadFor(expectedNav) || string.IsNullOrWhiteSpace(vis.CoverAvatarRelativePath))
+            return;
+
+        string relAvatar = vis.CoverAvatarRelativePath;
+        var cached = TryGetCachedThumbnailOnly(relAvatar);
+        if (cached is not null)
+        {
+            var brush = new ImageBrush(cached) { Stretch = Stretch.UniformToFill };
+            brush.Freeze();
+            vis.Avatar.Fill = brush;
+            vis.MarkAvatarLoaded();
+            return;
+        }
+
+        if (!vis.TryBeginAvatarLoad(expectedNav))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            if (expectedNav != _navVersion || expectedGen != _peopleGridGeneration)
+            {
+                vis.ResetAvatarLoading(expectedNav);
+                return;
+            }
+
+            await _thumbLoadConcurrency.WaitAsync();
+            _session.BeginUiThumbnailLoad();
+            try
+            {
+                if (expectedNav != _navVersion || expectedGen != _peopleGridGeneration)
+                {
+                    vis.ResetAvatarLoading(expectedNav);
+                    return;
+                }
+
+                var bmp = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(relAvatar), decodePixelHeight: 160);
+                if (bmp is null)
+                {
+                    vis.MarkAvatarFailed(expectedNav);
+                    return;
+                }
+
+                _thumbCache.Set(relAvatar, bmp);
+                if (expectedNav != _navVersion || expectedGen != _peopleGridGeneration)
+                {
+                    vis.ResetAvatarLoading(expectedNav);
+                    return;
+                }
+
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_isWindowClosing && expectedNav == _navVersion && expectedGen == _peopleGridGeneration)
+                    {
+                        var brush = new ImageBrush(bmp) { Stretch = Stretch.UniformToFill };
+                        brush.Freeze();
+                        vis.Avatar.Fill = brush;
+                        vis.MarkAvatarLoaded();
+                    }
+                    else
+                    {
+                        vis.ResetAvatarLoading(expectedNav);
+                    }
+                }, DispatcherPriority.Loaded);
+            }
+            catch
+            {
+                vis.ResetAvatarLoading(expectedNav);
+            }
+            finally
+            {
+                _session.EndUiThumbnailLoad();
+                _thumbLoadConcurrency.Release();
+            }
+        });
+    }
+
+    private void LoadVisiblePeopleAvatars(int expectedNav)
+    {
+        if (expectedNav != _navVersion
+            || _currentSection != "people"
+            || _selectedPersonId.HasValue
+            || PeopleOverviewPanel.Visibility != Visibility.Visible)
+            return;
+
+        int gen = _peopleGridGeneration;
+        double vpHeight = PeopleOverviewPanel.ViewportHeight;
+        bool hasViewport = vpHeight > 1.0 && PeopleCardsWrap.ActualWidth > 1.0;
+        double vpTop = PeopleOverviewPanel.VerticalOffset - 520;
+        double vpBottom = PeopleOverviewPanel.VerticalOffset + vpHeight + 520;
+
+        int fallbackCount = 0;
+        foreach (UIElement child in PeopleCardsWrap.Children)
+        {
+            if (child is not Border card || card.Tag is not PersonGroup pg)
+                continue;
+            if (!_personCardRefs.TryGetValue(pg.Id, out var vis) || !vis.NeedsAvatarLoadFor(expectedNav))
+                continue;
+
+            if (!hasViewport || card.ActualHeight <= 0)
+            {
+                if (fallbackCount < 48)
+                {
+                    EnsurePersonCardAvatarLoaded(vis, expectedNav, gen);
+                    fallbackCount++;
+                }
+                continue;
+            }
+
+            double cardY = card.TranslatePoint(new Point(0, 0), PeopleCardsWrap).Y;
+            if (cardY + card.ActualHeight >= vpTop && cardY <= vpBottom)
+            {
+                EnsurePersonCardAvatarLoaded(vis, expectedNav, gen);
+            }
+        }
+    }
+
+    private void PeopleOverviewPanel_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (_currentSection == "people" && !_selectedPersonId.HasValue && PeopleOverviewPanel.Visibility == Visibility.Visible)
+            LoadVisiblePeopleAvatars(_navVersion);
+    }
+
+    private void PeopleOverviewPanel_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_currentSection == "people" && !_selectedPersonId.HasValue && PeopleOverviewPanel.Visibility == Visibility.Visible)
+            LoadVisiblePeopleAvatars(_navVersion);
+    }
+
     private void BuildPeopleCardsGrid(int navVer = -1)
     {
         PeopleCardsWrap.Children.Clear();
         _personCardRefs.Clear();
+        _peopleCardsBuildComplete = false;
+        int gridGen = Interlocked.Increment(ref _peopleGridGeneration);
         bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
         int expectedNav = navVer >= 0 ? navVer : _navVersion;
         var groupsSnapshot = _peopleGroups.ToList();
@@ -12746,7 +13348,7 @@ public partial class MainWindow : FluentWindow
         const int batchSize = 40;
         void AppendBatch(int startIndex)
         {
-            if (expectedNav != _navVersion || _currentSection != "people" || _selectedPersonId.HasValue)
+            if (expectedNav != _navVersion || gridGen != _peopleGridGeneration || _currentSection != "people" || _selectedPersonId.HasValue)
                 return;
 
             int endIndex = Math.Min(startIndex + batchSize, groupsSnapshot.Count);
@@ -12784,41 +13386,15 @@ public partial class MainWindow : FluentWindow
                     ? TryGetCachedThumbnailOnly(person.CoverAvatarRelativePath)
                     : null;
 
-                avatarCircle.Fill = avatarBmp is not null
-                    ? new ImageBrush(avatarBmp) { Stretch = Stretch.UniformToFill }
-                    : new SolidColorBrush(Color.FromRgb(226, 232, 240));
-
-                if (avatarBmp is null && !string.IsNullOrWhiteSpace(person.CoverAvatarRelativePath))
+                if (avatarBmp is not null)
                 {
-                    string relAvatar = person.CoverAvatarRelativePath;
-                    _ = Task.Run(async () =>
-                    {
-                        if (expectedNav != _navVersion) return null;
-                        await _thumbLoadConcurrency.WaitAsync();
-                        _session.BeginUiThumbnailLoad();
-                        try
-                        {
-                            if (expectedNav != _navVersion) return null;
-                            var bmp = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(relAvatar), decodePixelHeight: 160);
-                            if (bmp is not null)
-                                _thumbCache.Set(relAvatar, bmp);
-                            return bmp;
-                        }
-                        finally
-                        {
-                            _session.EndUiThumbnailLoad();
-                            _thumbLoadConcurrency.Release();
-                        }
-                    }).ContinueWith(t =>
-                    {
-                        if (!t.IsCompletedSuccessfully || t.Result is null || expectedNav != _navVersion)
-                            return;
-                        Dispatcher.BeginInvoke(() =>
-                        {
-                            if (expectedNav == _navVersion)
-                                avatarCircle.Fill = new ImageBrush(t.Result) { Stretch = Stretch.UniformToFill };
-                        }, DispatcherPriority.Background);
-                    }, TaskScheduler.Default);
+                    var cachedBrush = new ImageBrush(avatarBmp) { Stretch = Stretch.UniformToFill };
+                    cachedBrush.Freeze();
+                    avatarCircle.Fill = cachedBrush;
+                }
+                else
+                {
+                    avatarCircle.Fill = new SolidColorBrush(Color.FromRgb(226, 232, 240));
                 }
 
                 stack.Children.Add(avatarCircle);
@@ -12925,9 +13501,20 @@ public partial class MainWindow : FluentWindow
                 Panel.SetZIndex(successOverlay, 25);
                 cardRoot.Children.Add(successOverlay);
 
-                _personCardRefs[captured.Id] = new PersonCardVisual(
-                    cardBorder, avatarCircle, countTextBlock, dropOverlay, successOverlay, cardBorder.Opacity);
+                var cardVisual = new PersonCardVisual(
+                    cardBorder,
+                    avatarCircle,
+                    countTextBlock,
+                    dropOverlay,
+                    successOverlay,
+                    cardBorder.Opacity,
+                    person.CoverAvatarRelativePath,
+                    alreadyLoaded: avatarBmp is not null);
+                _personCardRefs[captured.Id] = cardVisual;
                 cardBorder.Tag = captured;
+
+                if (idx < batchSize && cardVisual.NeedsAvatarLoadFor(expectedNav))
+                    EnsurePersonCardAvatarLoaded(cardVisual, expectedNav, gridGen);
 
                 var moreBtn = new Wpf.Ui.Controls.Button
                 {
@@ -12947,10 +13534,16 @@ public partial class MainWindow : FluentWindow
                 {
                     ev.Handled = true;
                     _popupContextPerson = captured;
+                    PopupPersonChangeCoverText.Text = Strings.T("Đổi ảnh bìa...", "Change cover photo...");
+                    PopupPersonMoveBottomText.Text = captured.IsDemoted
+                        ? Strings.T("Đưa lại vị trí cũ", "Restore normal order")
+                        : Strings.T("Đưa xuống cuối", "Move to bottom");
+                    PopupPersonMoveBottomIcon.Symbol = captured.IsDemoted ? SymbolRegular.ArrowUp20 : SymbolRegular.ArrowDown20;
                     PopupPersonHideText.Text = captured.IsHidden
                         ? Strings.T("Hiện lại khuôn mặt này", "Unhide person")
                         : Strings.T("Ẩn khuôn mặt này", "Hide person");
                     PopupPersonHideIcon.Symbol = captured.IsHidden ? SymbolRegular.Eye20 : SymbolRegular.EyeOff20;
+                    PopupPersonDismissText.Text = Strings.T("Loại bỏ người này", "Remove this person");
                     PersonCardMenuPopup.PlacementTarget = moreBtn;
                     PersonCardMenuPopup.IsOpen = true;
                 };
@@ -12999,6 +13592,11 @@ public partial class MainWindow : FluentWindow
             if (endIndex < groupsSnapshot.Count)
             {
                 Dispatcher.BeginInvoke(() => AppendBatch(endIndex), DispatcherPriority.Background);
+            }
+            else
+            {
+                _peopleCardsBuildComplete = true;
+                Dispatcher.BeginInvoke(() => LoadVisiblePeopleAvatars(expectedNav), DispatcherPriority.Loaded);
             }
         }
 
@@ -13190,12 +13788,264 @@ public partial class MainWindow : FluentWindow
         catch { }
     }
 
+    private void OnDismissPersonSuggestionsClick(object sender, RoutedEventArgs e)
+    {
+        PersonSuggestionsBanner.Visibility = Visibility.Collapsed;
+        PersonSuggestionsWrap.Children.Clear();
+    }
+
+    private void LoadPersonMergeSuggestionsAsync(PersonGroup currentPerson, int expectedNav)
+    {
+        PersonSuggestionsBanner.Visibility = Visibility.Collapsed;
+        PersonSuggestionsWrap.Children.Clear();
+
+        _ = Task.Run(() => _session.AiScanner.FindMergeSuggestionsForPerson(currentPerson.Id, maxSuggestions: 5))
+            .ContinueWith(t =>
+            {
+                if (!t.IsCompletedSuccessfully || t.Result.Count == 0 || expectedNav != _navVersion)
+                    return;
+
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (_isWindowClosing || expectedNav != _navVersion || _currentSection != "people" || _selectedPersonId != currentPerson.Id)
+                        return;
+
+                    BuildPersonSuggestionsBanner(currentPerson, t.Result, expectedNav);
+                }, DispatcherPriority.Background);
+            }, TaskScheduler.Default);
+    }
+
+    private void BuildPersonSuggestionsBanner(
+        PersonGroup currentPerson,
+        List<LocalVault.Core.AI.LocalAiScanService.PersonMergeSuggestion> suggestions,
+        int expectedNav)
+    {
+        PersonSuggestionsWrap.Children.Clear();
+        if (suggestions.Count == 0)
+        {
+            PersonSuggestionsBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        PersonSuggestionsTitle.Text = Strings.T(
+            $"Gợi ý học AI: Có phải cùng là \"{currentPerson.DisplayName}\" không?",
+            $"AI Learning: Are these also \"{currentPerson.DisplayName}\"?");
+
+        bool isLight = string.Equals(_session.Config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
+
+        foreach (var sug in suggestions)
+        {
+            var cand = sug.Candidate;
+            int pct = Math.Clamp((int)Math.Round(sug.Similarity * 100f), 1, 99);
+
+            var pill = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8, 6, 8, 6),
+                Margin = new Thickness(0, 0, 8, 6),
+                BorderThickness = new Thickness(1)
+            };
+            pill.SetResourceReference(Border.BackgroundProperty, "ControlFillColorDefaultBrush");
+            pill.SetResourceReference(Border.BorderBrushProperty, "ControlElevationBorderBrush");
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            var avatar = new Ellipse
+            {
+                Width = 38,
+                Height = 38,
+                Stroke = new SolidColorBrush(isLight ? Color.FromRgb(203, 213, 225) : Color.FromRgb(71, 85, 105)),
+                StrokeThickness = 1,
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            var cachedBmp = !string.IsNullOrWhiteSpace(cand.CoverAvatarRelativePath)
+                ? TryGetCachedThumbnailOnly(cand.CoverAvatarRelativePath)
+                : null;
+            if (cachedBmp is not null)
+            {
+                var brush = new ImageBrush(cachedBmp) { Stretch = Stretch.UniformToFill };
+                brush.Freeze();
+                avatar.Fill = brush;
+            }
+            else
+            {
+                avatar.Fill = new SolidColorBrush(Color.FromRgb(226, 232, 240));
+                if (!string.IsNullOrWhiteSpace(cand.CoverAvatarRelativePath))
+                {
+                    string relPath = cand.CoverAvatarRelativePath;
+                    _ = Task.Run(() => LoadCachedThumbnailBitmap(relPath)).ContinueWith(lt =>
+                    {
+                        if (!lt.IsCompletedSuccessfully || lt.Result is null || expectedNav != _navVersion)
+                            return;
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (!_isWindowClosing && expectedNav == _navVersion)
+                            {
+                                var brush = new ImageBrush(lt.Result) { Stretch = Stretch.UniformToFill };
+                                brush.Freeze();
+                                avatar.Fill = brush;
+                            }
+                        }, DispatcherPriority.Loaded);
+                    }, TaskScheduler.Default);
+                }
+            }
+            row.Children.Add(avatar);
+
+            var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            info.Children.Add(new TextBlock
+            {
+                Text = cand.DisplayName,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                MaxWidth = 115,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            info.Children.Add(new TextBlock
+            {
+                Text = Strings.T($"{cand.MediaCount} mục • {pct}%", $"{cand.MediaCount} items • {pct}%"),
+                FontSize = 11,
+                Opacity = 0.68
+            });
+            row.Children.Add(info);
+
+            var btnAccept = new Wpf.Ui.Controls.Button
+            {
+                Content = Strings.T("Đúng", "Yes"),
+                Icon = new SymbolIcon(SymbolRegular.Checkmark16),
+                Appearance = ControlAppearance.Primary,
+                Padding = new Thickness(8, 4, 8, 4),
+                CornerRadius = new CornerRadius(7),
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 4, 0),
+                ToolTip = Strings.T($"Gộp \"{cand.DisplayName}\" vào \"{currentPerson.DisplayName}\" để AI học thêm kiểu mặt này",
+                    $"Merge \"{cand.DisplayName}\" into \"{currentPerson.DisplayName}\" so AI learns this appearance")
+            };
+
+            var btnReject = new Wpf.Ui.Controls.Button
+            {
+                Icon = new SymbolIcon(SymbolRegular.Dismiss16),
+                Appearance = ControlAppearance.Secondary,
+                Padding = new Thickness(6, 4, 6, 4),
+                CornerRadius = new CornerRadius(7),
+                ToolTip = Strings.T("Không phải người này (AI sẽ ghi nhớ để không gợi ý/gộp nhầm nữa)",
+                    "Not this person (AI will remember and avoid false matches)")
+            };
+
+            btnAccept.Click += async (_, _) =>
+            {
+                btnAccept.IsEnabled = false;
+                btnReject.IsEnabled = false;
+                await Task.Run(() => _session.Repository.MergePeople(cand.Id, currentPerson.Id));
+                if (_isWindowClosing) return;
+
+                PersonSuggestionsWrap.Children.Remove(pill);
+                if (PersonSuggestionsWrap.Children.Count == 0)
+                    PersonSuggestionsBanner.Visibility = Visibility.Collapsed;
+
+                StatusText.Text = Strings.T(
+                    $"Đã gộp \"{cand.DisplayName}\" vào \"{currentPerson.DisplayName}\" — AI đã ghi nhận dữ liệu học mới.",
+                    $"Merged \"{cand.DisplayName}\" into \"{currentPerson.DisplayName}\" — AI updated.");
+                LoadMediaGrid(forceReload: true);
+            };
+
+            btnReject.Click += async (_, _) =>
+            {
+                btnAccept.IsEnabled = false;
+                btnReject.IsEnabled = false;
+                await Task.Run(() => _session.Repository.RecordPersonRejectedGroup(currentPerson.Id, cand.Id));
+                if (_isWindowClosing) return;
+
+                PersonSuggestionsWrap.Children.Remove(pill);
+                if (PersonSuggestionsWrap.Children.Count == 0)
+                    PersonSuggestionsBanner.Visibility = Visibility.Collapsed;
+
+                StatusText.Text = Strings.T(
+                    $"AI đã ghi nhớ \"{cand.DisplayName}\" không phải \"{currentPerson.DisplayName}\".",
+                    $"AI learned \"{cand.DisplayName}\" is not \"{currentPerson.DisplayName}\".");
+            };
+
+            row.Children.Add(btnAccept);
+            row.Children.Add(btnReject);
+            pill.Child = row;
+            PersonSuggestionsWrap.Children.Add(pill);
+        }
+
+        PersonSuggestionsBanner.Visibility = Visibility.Visible;
+    }
+
     private void OnCurrentPersonRenameClick(object sender, RoutedEventArgs e)
     {
         if (!_selectedPersonId.HasValue) return;
         var person = _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
         if (person is not null)
             OnPersonRenameClick(person);
+    }
+
+    private void OnCurrentPersonChangeCoverClick(object sender, RoutedEventArgs e)
+    {
+        if (!_selectedPersonId.HasValue) return;
+        var person = _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
+        if (person is not null)
+            OnPersonChangeCoverClick(person);
+    }
+
+    private async void OnPersonChangeCoverClick(PersonGroup person)
+    {
+        var faces = await Task.Run(() => _session.Repository.GetFaceAvatarsForPerson(person.Id));
+        if (_isWindowClosing || !IsLoaded)
+            return;
+
+        if (faces.Count == 0)
+        {
+            ModernMessageDialog.ShowInfo(
+                owner: this,
+                title: "LocalVault",
+                headline: Strings.T("Chưa có ảnh khuôn mặt nào trong nhóm này.", "No face photos available in this person's group."),
+                kind: ModernDialogKind.Info);
+            return;
+        }
+
+        var dlg = new PickPersonCoverDialog(
+            person,
+            faces,
+            LoadCachedThumbnailBitmap,
+            TryGetCachedThumbnailOnly,
+            owner: this);
+
+        if (dlg.ShowDialog() == true && dlg.SelectedFace is { } chosen)
+        {
+            await Task.Run(() => _session.Repository.SetPersonCoverFace(person.Id, chosen.FaceId));
+            if (_isWindowClosing || !IsLoaded)
+                return;
+
+            person.CoverFaceId = chosen.FaceId;
+            person.CoverAvatarRelativePath = chosen.AvatarRelativePath;
+
+            var inList = _peopleGroups.FirstOrDefault(p => p.Id == person.Id);
+            if (inList is not null)
+            {
+                inList.CoverFaceId = chosen.FaceId;
+                inList.CoverAvatarRelativePath = chosen.AvatarRelativePath;
+            }
+
+            if (_personCardRefs.TryGetValue(person.Id, out var cardVis))
+            {
+                var bmp = TryGetCachedThumbnailOnly(chosen.AvatarRelativePath)
+                    ?? LoadCachedThumbnailBitmap(chosen.AvatarRelativePath);
+                cardVis.SetCoverAvatar(chosen.AvatarRelativePath, bmp);
+                if (bmp is null && _currentSection == "people" && !_selectedPersonId.HasValue)
+                    EnsurePersonCardAvatarLoaded(cardVis, _navVersion, _peopleGridGeneration);
+            }
+
+            if (_currentSection == "people" && !_selectedPersonId.HasValue && _peopleCardsBuildComplete)
+                _peopleCacheWriteVersion = _session.ConnectionFactory.WriteVersion;
+
+            StatusText.Text = Strings.T(
+                $"Đã đổi ảnh bìa cho \"{person.DisplayName}\".",
+                $"Updated cover photo for \"{person.DisplayName}\".");
+        }
     }
 
     private void OnCurrentPersonMergeClick(object sender, RoutedEventArgs e)
@@ -13212,6 +14062,218 @@ public partial class MainWindow : FluentWindow
         var person = _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
         if (person is not null)
             OnPersonToggleHideClick(person);
+    }
+
+    private void OnCurrentPersonMoveBottomClick(object sender, RoutedEventArgs e)
+    {
+        if (!_selectedPersonId.HasValue) return;
+        var person = _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
+        if (person is not null)
+            _ = OnPersonMoveBottomClickAsync(person);
+    }
+
+    private void OnCurrentPersonDismissClick(object sender, RoutedEventArgs e)
+    {
+        if (!_selectedPersonId.HasValue) return;
+        var person = _session.Repository.GetPeopleGroups(includeHidden: true).FirstOrDefault(p => p.Id == _selectedPersonId.Value);
+        if (person is not null)
+            _ = OnPersonDismissClickAsync(person);
+    }
+
+    private async Task OnPersonMoveBottomClickAsync(PersonGroup person)
+    {
+        if (person.IsDemoted)
+        {
+            await Task.Run(() => _session.Repository.RestorePersonSortOrder(person.Id));
+            if (_isWindowClosing) return;
+            person.DemotedOrder = 0;
+            StatusText.Text = Strings.T(
+                $"Đã đưa \"{person.DisplayName}\" trở lại vị trí sắp xếp bình thường.",
+                $"Restored \"{person.DisplayName}\" to normal order.");
+            RefreshCurrentView(forceReload: true);
+            return;
+        }
+
+        bool isPeopleOverview = _currentSection == "people" && !_selectedPersonId.HasValue;
+        Border? card = null;
+        if (isPeopleOverview && _personCardRefs.TryGetValue(person.Id, out var vis) && PeopleCardsWrap.Children.Contains(vis.Card))
+            card = vis.Card;
+
+        var dbTask = Task.Run(() => _session.Repository.MovePersonToBottom(person.Id));
+
+        if (card is not null)
+        {
+            var fadeDur = TimeSpan.FromMilliseconds(150);
+            var fadeEase = new CubicEase { EasingMode = EasingMode.EaseInOut };
+            card.BeginAnimation(OpacityProperty, new DoubleAnimation(card.Opacity, 0.0, fadeDur) { EasingFunction = fadeEase });
+            await Task.WhenAll(dbTask, Task.Delay(fadeDur));
+        }
+        else
+        {
+            await dbTask;
+        }
+
+        if (_isWindowClosing) return;
+
+        int newOrder = dbTask.Result;
+        person.DemotedOrder = newOrder;
+        StatusText.Text = Strings.T(
+            $"Đã đưa \"{person.DisplayName}\" xuống cuối danh sách.",
+            $"Moved \"{person.DisplayName}\" to the bottom.");
+
+        if (!isPeopleOverview || _currentSection != "people" || _selectedPersonId.HasValue)
+        {
+            if (_selectedPersonId == person.Id)
+            {
+                BtnPersonMoveBottom.Content = Strings.T("Đưa lại vị trí cũ", "Restore order");
+                BtnPersonMoveBottom.Icon = new SymbolIcon(SymbolRegular.ArrowUp20);
+            }
+            return;
+        }
+
+        if (card is not null)
+        {
+            double vpTop = PeopleOverviewPanel.VerticalOffset - 220;
+            double vpBottom = PeopleOverviewPanel.VerticalOffset + PeopleOverviewPanel.ViewportHeight + 220;
+            var beforePositions = new Dictionary<Border, Point>();
+            foreach (UIElement child in PeopleCardsWrap.Children)
+            {
+                if (child is Border b && !ReferenceEquals(b, card))
+                {
+                    var pt = b.TranslatePoint(new Point(0, 0), PeopleCardsWrap);
+                    if (pt.Y >= vpTop && pt.Y <= vpBottom)
+                        beforePositions[b] = pt;
+                }
+            }
+
+            PeopleCardsWrap.Children.Remove(card);
+            card.BeginAnimation(OpacityProperty, null);
+            card.Opacity = person.IsHidden ? 0.52 : 1.0;
+            PeopleCardsWrap.Children.Add(card);
+
+            var inList = _peopleGroups.FirstOrDefault(p => p.Id == person.Id);
+            if (inList is not null)
+            {
+                inList.DemotedOrder = newOrder;
+                _peopleGroups.Remove(inList);
+                _peopleGroups.Add(inList);
+            }
+
+            _peopleCacheWriteVersion = _session.ConnectionFactory.WriteVersion;
+            PeopleCardsWrap.UpdateLayout();
+            LoadVisiblePeopleAvatars(_navVersion);
+
+            var shiftEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var shiftDur = TimeSpan.FromMilliseconds(220);
+            foreach (var (otherCard, oldPt) in beforePositions)
+            {
+                var newPt = otherCard.TranslatePoint(new Point(0, 0), PeopleCardsWrap);
+                double dx = oldPt.X - newPt.X;
+                double dy = oldPt.Y - newPt.Y;
+                if (Math.Abs(dx) > 0.5 || Math.Abs(dy) > 0.5)
+                {
+                    var (_, tr) = EnsureTileTransforms(otherCard);
+                    tr.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(dx, 0.0, shiftDur) { EasingFunction = shiftEase });
+                    tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(dy, 0.0, shiftDur) { EasingFunction = shiftEase });
+                }
+            }
+        }
+    }
+
+    private async Task OnPersonDismissClickAsync(PersonGroup person)
+    {
+        bool confirmed = ModernMessageDialog.ShowConfirm(
+            owner: this,
+            title: Strings.T("Loại bỏ người này — LocalVault", "Remove person — LocalVault"),
+            headline: Strings.T($"Loại bỏ \"{person.DisplayName}\" khỏi mục Người?", $"Remove \"{person.DisplayName}\" from People?"),
+            subtitle: Strings.T(
+                "Ảnh và video gốc trong Thư viện vẫn được giữ nguyên 100%. Nhóm khuôn mặt này sẽ bị gỡ khỏi danh sách Người và AI sẽ không tự gom lại.",
+                "Original photos and videos in your Library are 100% preserved. This face group will be removed from People and won't be auto-clustered again."),
+            kind: ModernDialogKind.Danger,
+            confirmText: Strings.T("Loại bỏ", "Remove"),
+            cancelText: Strings.T("Hủy", "Cancel"));
+
+        if (!confirmed || _isWindowClosing)
+            return;
+
+        bool isPeopleOverview = _currentSection == "people" && !_selectedPersonId.HasValue;
+        Border? card = null;
+        if (isPeopleOverview && _personCardRefs.TryGetValue(person.Id, out var vis) && PeopleCardsWrap.Children.Contains(vis.Card))
+            card = vis.Card;
+
+        var dbTask = Task.Run(() => _session.Repository.DismissPersonGroup(person.Id));
+
+        if (card is not null)
+        {
+            var fadeEase = new CubicEase { EasingMode = EasingMode.EaseInOut };
+            var fadeDur = TimeSpan.FromMilliseconds(170);
+            card.IsHitTestVisible = false;
+            var (scale, translate) = EnsureTileTransforms(card);
+            card.BeginAnimation(OpacityProperty, new DoubleAnimation(card.Opacity, 0.0, fadeDur) { EasingFunction = fadeEase });
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 0.90, fadeDur) { EasingFunction = fadeEase });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 0.90, fadeDur) { EasingFunction = fadeEase });
+            translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, 8.0, fadeDur) { EasingFunction = fadeEase });
+            await Task.WhenAll(dbTask, Task.Delay(fadeDur));
+        }
+        else
+        {
+            await dbTask;
+        }
+
+        if (_isWindowClosing) return;
+
+        StatusText.Text = Strings.T(
+            $"Đã loại bỏ \"{person.DisplayName}\" khỏi mục Người (ảnh gốc vẫn được giữ nguyên).",
+            $"Removed \"{person.DisplayName}\" from People (originals preserved).");
+
+        if (_selectedPersonId == person.Id)
+        {
+            _selectedPersonId = null;
+            RefreshCurrentView(forceReload: true);
+            return;
+        }
+
+        if (!isPeopleOverview || _currentSection != "people" || _selectedPersonId.HasValue)
+            return;
+
+        double vpTop = PeopleOverviewPanel.VerticalOffset - 220;
+        double vpBottom = PeopleOverviewPanel.VerticalOffset + PeopleOverviewPanel.ViewportHeight + 220;
+        var beforePositions = new Dictionary<Border, Point>();
+        foreach (UIElement child in PeopleCardsWrap.Children)
+        {
+            if (child is Border b && !ReferenceEquals(b, card))
+            {
+                var pt = b.TranslatePoint(new Point(0, 0), PeopleCardsWrap);
+                if (pt.Y >= vpTop && pt.Y <= vpBottom)
+                    beforePositions[b] = pt;
+            }
+        }
+
+        if (card is not null)
+            PeopleCardsWrap.Children.Remove(card);
+        _personCardRefs.Remove(person.Id);
+        _peopleGroups.RemoveAll(p => p.Id == person.Id);
+
+        SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count:N0} người", $"{_peopleGroups.Count:N0} people");
+        _peopleCacheWriteVersion = _session.ConnectionFactory.WriteVersion;
+
+        PeopleCardsWrap.UpdateLayout();
+        LoadVisiblePeopleAvatars(_navVersion);
+
+        var shiftEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var shiftDur = TimeSpan.FromMilliseconds(220);
+        foreach (var (otherCard, oldPt) in beforePositions)
+        {
+            var newPt = otherCard.TranslatePoint(new Point(0, 0), PeopleCardsWrap);
+            double dx = oldPt.X - newPt.X;
+            double dy = oldPt.Y - newPt.Y;
+            if (Math.Abs(dx) > 0.5 || Math.Abs(dy) > 0.5)
+            {
+                var (_, tr) = EnsureTileTransforms(otherCard);
+                tr.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(dx, 0.0, shiftDur) { EasingFunction = shiftEase });
+                tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(dy, 0.0, shiftDur) { EasingFunction = shiftEase });
+            }
+        }
     }
 
     private void OnPersonRenameClick(PersonGroup person)
@@ -13298,10 +14360,9 @@ public partial class MainWindow : FluentWindow
         var dbTask = Task.Run(() =>
         {
             _session.Repository.MergePeople(sourcePerson.Id, targetPerson.Id);
-            var updatedTarget = _session.Repository
+            return _session.Repository
                 .GetPeopleGroups(includeHidden: true, includeSingletons: true)
                 .FirstOrDefault(p => p.Id == targetPerson.Id);
-            return updatedTarget?.MediaCount ?? (targetPerson.MediaCount + sourcePerson.MediaCount);
         });
 
         if (sourceCard is not null)
@@ -13322,10 +14383,11 @@ public partial class MainWindow : FluentWindow
             await dbTask;
         }
 
-        int newTargetCount = dbTask.Result;
+        var updatedTarget = dbTask.Result;
+        int newTargetCount = updatedTarget?.MediaCount ?? (targetPerson.MediaCount + sourcePerson.MediaCount);
         StatusText.Text = Strings.T(
-            $"Đã gộp \"{sourcePerson.DisplayName}\" vào \"{targetPerson.DisplayName}\".",
-            $"Merged \"{sourcePerson.DisplayName}\" into \"{targetPerson.DisplayName}\".");
+            $"Đã gộp \"{sourcePerson.DisplayName}\" vào \"{updatedTarget?.DisplayName ?? targetPerson.DisplayName}\".",
+            $"Merged \"{sourcePerson.DisplayName}\" into \"{updatedTarget?.DisplayName ?? targetPerson.DisplayName}\".");
 
         if (_selectedPersonId == sourcePerson.Id)
         {
@@ -13358,17 +14420,35 @@ public partial class MainWindow : FluentWindow
 
         var targetInList = _peopleGroups.FirstOrDefault(p => p.Id == targetPerson.Id);
         if (targetInList is not null)
+        {
             targetInList.MediaCount = newTargetCount;
+            if (updatedTarget is not null)
+            {
+                targetInList.CoverFaceId = updatedTarget.CoverFaceId;
+                targetInList.CoverAvatarRelativePath = updatedTarget.CoverAvatarRelativePath;
+                targetInList.Name = updatedTarget.Name;
+            }
+        }
 
         if (_personCardRefs.TryGetValue(targetPerson.Id, out var tgtRef))
         {
             tgtRef.CountText.Text = Strings.T($"{newTargetCount} mục", $"{newTargetCount} items");
+            if (updatedTarget is not null
+                && !string.Equals(tgtRef.CoverAvatarRelativePath, updatedTarget.CoverAvatarRelativePath, StringComparison.OrdinalIgnoreCase))
+            {
+                var coverBmp = !string.IsNullOrWhiteSpace(updatedTarget.CoverAvatarRelativePath)
+                    ? (TryGetCachedThumbnailOnly(updatedTarget.CoverAvatarRelativePath)
+                       ?? LoadCachedThumbnailBitmap(updatedTarget.CoverAvatarRelativePath))
+                    : null;
+                tgtRef.SetCoverAvatar(updatedTarget.CoverAvatarRelativePath, coverBmp);
+            }
         }
 
         SectionCountLabel.Text = Strings.T($"{_peopleGroups.Count} người", $"{_peopleGroups.Count} people");
         _peopleCacheWriteVersion = _session.ConnectionFactory.WriteVersion;
 
         PeopleCardsWrap.UpdateLayout();
+        LoadVisiblePeopleAvatars(_navVersion);
 
         // Hiệu ứng FLIP trượt mượt các thẻ xung quanh lấp vào chỗ trống
         var shiftEase = new CubicEase { EasingMode = EasingMode.EaseOut };
@@ -13914,12 +14994,181 @@ public partial class MainWindow : FluentWindow
 
     // ==================== OFFLINE PLACES (GOOGLE PHOTOS STYLE GRID) ====================
 
+    private sealed class PlaceCardVisual
+    {
+        private int _coverState; // 0 = NotLoaded, >0 = Loading for navVer, -1 = Loaded, -2 = Failed
+
+        public Border Card { get; }
+        public System.Windows.Controls.Image? CoverImage { get; }
+        public string? CoverRelativePath { get; }
+
+        public PlaceCardVisual(Border card, System.Windows.Controls.Image? coverImage, string? coverRelativePath, bool alreadyLoaded)
+        {
+            Card = card;
+            CoverImage = coverImage;
+            CoverRelativePath = coverRelativePath;
+            _coverState = alreadyLoaded ? -1 : 0;
+        }
+
+        public bool NeedsCoverLoadFor(int navVer)
+        {
+            if (CoverImage is null || string.IsNullOrWhiteSpace(CoverRelativePath))
+                return false;
+            int s = Volatile.Read(ref _coverState);
+            return s >= 0 && s != navVer;
+        }
+
+        public bool TryBeginCoverLoad(int navVer)
+        {
+            while (true)
+            {
+                int cur = Volatile.Read(ref _coverState);
+                if (cur < 0 || cur == navVer)
+                    return false;
+                if (Interlocked.CompareExchange(ref _coverState, navVer, cur) == cur)
+                    return true;
+            }
+        }
+
+        public void MarkCoverLoaded() => Volatile.Write(ref _coverState, -1);
+        public void MarkCoverFailed(int navVer) => Interlocked.CompareExchange(ref _coverState, -2, navVer);
+        public void ResetCoverLoading(int navVer) => Interlocked.CompareExchange(ref _coverState, 0, navVer);
+    }
+
     private string? _selectedPlaceKey;
     private List<PlaceGroup> _placeGroups = new();
+    private readonly List<PlaceCardVisual> _placeCardVisuals = new();
+
+    private void EnsurePlaceCardCoverLoaded(PlaceCardVisual vis, int expectedNav, int expectedGen)
+    {
+        if (!vis.NeedsCoverLoadFor(expectedNav) || vis.CoverImage is null || string.IsNullOrWhiteSpace(vis.CoverRelativePath))
+            return;
+
+        string relCover = vis.CoverRelativePath;
+        var cached = TryGetCachedThumbnailOnly(relCover);
+        if (cached is not null)
+        {
+            vis.CoverImage.Source = cached;
+            vis.MarkCoverLoaded();
+            return;
+        }
+
+        if (!vis.TryBeginCoverLoad(expectedNav))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            if (expectedNav != _navVersion || expectedGen != _placesGridGeneration)
+            {
+                vis.ResetCoverLoading(expectedNav);
+                return;
+            }
+
+            await _thumbLoadConcurrency.WaitAsync();
+            _session.BeginUiThumbnailLoad();
+            try
+            {
+                if (expectedNav != _navVersion || expectedGen != _placesGridGeneration)
+                {
+                    vis.ResetCoverLoading(expectedNav);
+                    return;
+                }
+
+                var bmp = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(relCover), decodePixelHeight: 220);
+                if (bmp is null)
+                {
+                    vis.MarkCoverFailed(expectedNav);
+                    return;
+                }
+
+                _thumbCache.Set(relCover, bmp);
+                if (expectedNav != _navVersion || expectedGen != _placesGridGeneration)
+                {
+                    vis.ResetCoverLoading(expectedNav);
+                    return;
+                }
+
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_isWindowClosing && expectedNav == _navVersion && expectedGen == _placesGridGeneration)
+                    {
+                        vis.CoverImage.Source = bmp;
+                        vis.MarkCoverLoaded();
+                    }
+                    else
+                    {
+                        vis.ResetCoverLoading(expectedNav);
+                    }
+                }, DispatcherPriority.Loaded);
+            }
+            catch
+            {
+                vis.ResetCoverLoading(expectedNav);
+            }
+            finally
+            {
+                _session.EndUiThumbnailLoad();
+                _thumbLoadConcurrency.Release();
+            }
+        });
+    }
+
+    private void LoadVisiblePlaceCovers(int expectedNav)
+    {
+        if (expectedNav != _navVersion
+            || _currentSection != "places"
+            || !string.IsNullOrEmpty(_selectedPlaceKey)
+            || PlacesOverviewPanel.Visibility != Visibility.Visible)
+            return;
+
+        int gen = _placesGridGeneration;
+        double vpHeight = PlacesOverviewPanel.ViewportHeight;
+        bool hasViewport = vpHeight > 1.0 && PlacesCardsWrap.ActualWidth > 1.0;
+        double vpTop = PlacesOverviewPanel.VerticalOffset - 520;
+        double vpBottom = PlacesOverviewPanel.VerticalOffset + vpHeight + 520;
+
+        int fallbackCount = 0;
+        foreach (var vis in _placeCardVisuals)
+        {
+            if (!vis.NeedsCoverLoadFor(expectedNav))
+                continue;
+
+            if (!hasViewport || vis.Card.ActualHeight <= 0)
+            {
+                if (fallbackCount < 42)
+                {
+                    EnsurePlaceCardCoverLoaded(vis, expectedNav, gen);
+                    fallbackCount++;
+                }
+                continue;
+            }
+
+            double cardY = vis.Card.TranslatePoint(new Point(0, 0), PlacesCardsWrap).Y;
+            if (cardY + vis.Card.ActualHeight >= vpTop && cardY <= vpBottom)
+            {
+                EnsurePlaceCardCoverLoaded(vis, expectedNav, gen);
+            }
+        }
+    }
+
+    private void PlacesOverviewPanel_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (_currentSection == "places" && string.IsNullOrEmpty(_selectedPlaceKey) && PlacesOverviewPanel.Visibility == Visibility.Visible)
+            LoadVisiblePlaceCovers(_navVersion);
+    }
+
+    private void PlacesOverviewPanel_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_currentSection == "places" && string.IsNullOrEmpty(_selectedPlaceKey) && PlacesOverviewPanel.Visibility == Visibility.Visible)
+            LoadVisiblePlaceCovers(_navVersion);
+    }
 
     private void BuildPlacesCardsGrid(int navVer = -1)
     {
         PlacesCardsWrap.Children.Clear();
+        _placeCardVisuals.Clear();
+        _placesCardsBuildComplete = false;
+        int gridGen = Interlocked.Increment(ref _placesGridGeneration);
         int expectedNav = navVer >= 0 ? navVer : _navVersion;
         var placesSnapshot = _placeGroups.ToList();
 
@@ -13927,7 +15176,7 @@ public partial class MainWindow : FluentWindow
         const int batchSize = 36;
         void AppendBatch(int startIndex)
         {
-            if (expectedNav != _navVersion || _currentSection != "places" || !string.IsNullOrEmpty(_selectedPlaceKey))
+            if (expectedNav != _navVersion || gridGen != _placesGridGeneration || _currentSection != "places" || !string.IsNullOrEmpty(_selectedPlaceKey))
                 return;
 
             int endIndex = Math.Min(startIndex + batchSize, placesSnapshot.Count);
@@ -13956,10 +15205,11 @@ public partial class MainWindow : FluentWindow
                     ? TryGetCachedThumbnailOnly(place.CoverThumbnailRelativePath)
                     : null;
 
+                System.Windows.Controls.Image? coverImg = null;
                 if (!string.IsNullOrWhiteSpace(place.CoverThumbnailRelativePath))
                 {
                     var imgScale = new ScaleTransform(1.0, 1.0);
-                    var coverImg = new System.Windows.Controls.Image
+                    coverImg = new System.Windows.Controls.Image
                     {
                         Source = coverBmp,
                         Stretch = Stretch.UniformToFill,
@@ -13971,39 +15221,6 @@ public partial class MainWindow : FluentWindow
 
                     tileBorder.MouseEnter += (_, _) => { imgScale.ScaleX = 1.04; imgScale.ScaleY = 1.04; };
                     tileBorder.MouseLeave += (_, _) => { imgScale.ScaleX = 1.0; imgScale.ScaleY = 1.0; };
-
-                    if (coverBmp is null)
-                    {
-                        string relCover = place.CoverThumbnailRelativePath;
-                        _ = Task.Run(async () =>
-                        {
-                            if (expectedNav != _navVersion) return null;
-                            await _thumbLoadConcurrency.WaitAsync();
-                            _session.BeginUiThumbnailLoad();
-                            try
-                            {
-                                if (expectedNav != _navVersion) return null;
-                                var bmp = LoadThumbnailFromDiskFast(_session.Paths.ToFullPath(relCover), decodePixelHeight: 220);
-                                if (bmp is not null)
-                                    _thumbCache.Set(relCover, bmp);
-                                return bmp;
-                            }
-                            finally
-                            {
-                                _session.EndUiThumbnailLoad();
-                                _thumbLoadConcurrency.Release();
-                            }
-                        }).ContinueWith(t =>
-                        {
-                            if (!t.IsCompletedSuccessfully || t.Result is null || expectedNav != _navVersion)
-                                return;
-                            Dispatcher.BeginInvoke(() =>
-                            {
-                                if (expectedNav == _navVersion)
-                                    coverImg.Source = t.Result;
-                            }, DispatcherPriority.Background);
-                        }, TaskScheduler.Default);
-                    }
                 }
                 else
                 {
@@ -14072,12 +15289,21 @@ public partial class MainWindow : FluentWindow
                     RefreshCurrentView();
                 };
 
+                var placeVis = new PlaceCardVisual(tileBorder, coverImg, place.CoverThumbnailRelativePath, alreadyLoaded: coverBmp is not null);
+                _placeCardVisuals.Add(placeVis);
                 PlacesCardsWrap.Children.Add(tileBorder);
+                if (idx < batchSize && placeVis.NeedsCoverLoadFor(expectedNav))
+                    EnsurePlaceCardCoverLoaded(placeVis, expectedNav, gridGen);
             }
 
             if (endIndex < placesSnapshot.Count)
             {
                 Dispatcher.BeginInvoke(() => AppendBatch(endIndex), DispatcherPriority.Background);
+            }
+            else
+            {
+                _placesCardsBuildComplete = true;
+                Dispatcher.BeginInvoke(() => LoadVisiblePlaceCovers(expectedNav), DispatcherPriority.Loaded);
             }
         }
 

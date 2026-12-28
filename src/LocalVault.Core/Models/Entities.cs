@@ -212,6 +212,8 @@ public sealed class PersonGroup
     public long? CoverFaceId { get; set; }
     public string? CoverAvatarRelativePath { get; set; }
     public bool IsHidden { get; set; }
+    public int DemotedOrder { get; set; }
+    public bool IsDemoted => DemotedOrder > 0;
     public int MediaCount { get; set; }
     public int FaceCount { get; set; }
     public DateTime CreatedAtUtc { get; set; }

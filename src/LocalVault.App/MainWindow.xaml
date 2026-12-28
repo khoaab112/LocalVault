@@ -694,6 +694,17 @@
                                     </ui:Button.Icon>
                                 </ui:Button>
 
+                                <ui:Button x:Name="BtnBulkCopy"
+                                           Background="#FFFFFF" MouseOverBackground="#EFF6FF"
+                                           BorderBrush="#93C5FD" Foreground="#1D4ED8"
+                                           Padding="8,5" CornerRadius="8"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,5,0"
+                                           ToolTip="Sao chép tất cả mục đã chọn (Ctrl+C → dán Ctrl+V vào Zalo, Messenger, Explorer...)"
+                                           Click="OnBulkCopyClick">
+                                    <ui:SymbolIcon x:Name="IconBulkCopy" Symbol="Copy20" FontSize="16" Foreground="#2563EB" />
+                                </ui:Button>
+
                                 <ui:Button x:Name="BtnBulkShareLan"
                                            Background="#ECFDF5" MouseOverBackground="#D1FAE5"
                                            BorderBrush="#6EE7B7" Foreground="#047857"
@@ -815,11 +826,12 @@
                             <StackPanel x:Name="AiHeaderControls" Orientation="Horizontal" VerticalAlignment="Center"
                                         Visibility="Collapsed" Margin="0,0,8,0">
                                 <CheckBox x:Name="ChkShowSingleFacePeople" Content="Hiện nhóm 1 ảnh" Visibility="Collapsed"
-                                          VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12"
-                                          ToolTip="Hiển thị cả những khuôn mặt mới xuất hiện 1 lần trong thư viện"
+                                          VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12" Cursor="Hand"
+                                          ToolTip="Hiển thị cả những khuôn mặt mới xuất hiện 1 lần trong thư viện (nằm ở phía dưới danh sách)"
                                           Checked="OnShowSingleFacePeopleChanged" Unchecked="OnShowSingleFacePeopleChanged" />
                                 <CheckBox x:Name="ChkShowHiddenPeople" Content="Hiện người ẩn" Visibility="Collapsed"
-                                          VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12"
+                                          VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12" Cursor="Hand"
+                                          ToolTip="Hiển thị các khuôn mặt bạn đã ẩn lên đầu danh sách để dễ quản lý/hiện lại"
                                           Checked="OnShowHiddenPeopleChanged" Unchecked="OnShowHiddenPeopleChanged" />
                                 <ui:Button x:Name="BtnPeopleRecluster" Content="Gom nhóm lại" Icon="{ui:SymbolIcon PeopleTeam20}"
                                            Visibility="Collapsed" Padding="10,5" CornerRadius="8" Margin="0,0,6,0"
@@ -1013,15 +1025,21 @@
                                        ToolTip="Tạo mã QR &amp; liên kết tạm thời có PIN để xem/tải album qua trình duyệt trong mạng LAN"
                                        Visibility="Collapsed" Click="OnShareAlbumLanClick" />
 
-                            <!-- Contextual Person Detail Actions (Đổi tên / Gộp người / Ẩn) -->
+                            <!-- Contextual Person Detail Actions (Đổi tên / Đổi ảnh bìa / Gộp người / Đưa xuống cuối / Ẩn / Loại bỏ) -->
                             <StackPanel x:Name="PersonDetailActionsBar" Orientation="Horizontal" VerticalAlignment="Center"
                                         Margin="12,1,0,0" Visibility="Collapsed">
                                 <ui:Button x:Name="BtnPersonRename" Content="Đổi tên" Icon="{ui:SymbolIcon Edit20}"
                                            Padding="10,5" CornerRadius="8" Margin="0,0,6,0" Click="OnCurrentPersonRenameClick" />
+                                <ui:Button x:Name="BtnPersonChangeCover" Content="Đổi ảnh bìa" Icon="{ui:SymbolIcon Image20}"
+                                           Padding="10,5" CornerRadius="8" Margin="0,0,6,0" Click="OnCurrentPersonChangeCoverClick" />
                                 <ui:Button x:Name="BtnPersonMerge" Content="Gộp người..." Icon="{ui:SymbolIcon PeopleTeam20}"
                                            Padding="10,5" CornerRadius="8" Margin="0,0,6,0" Click="OnCurrentPersonMergeClick" />
+                                <ui:Button x:Name="BtnPersonMoveBottom" Content="Đưa xuống cuối" Icon="{ui:SymbolIcon ArrowDown20}"
+                                           Padding="10,5" CornerRadius="8" Margin="0,0,6,0" Click="OnCurrentPersonMoveBottomClick" />
                                 <ui:Button x:Name="BtnPersonHide" Content="Ẩn" Icon="{ui:SymbolIcon EyeOff20}"
-                                           Padding="10,5" CornerRadius="8" Click="OnCurrentPersonToggleHideClick" />
+                                           Padding="10,5" CornerRadius="8" Margin="0,0,6,0" Click="OnCurrentPersonToggleHideClick" />
+                                <ui:Button x:Name="BtnPersonDismiss" Content="Loại bỏ" Icon="{ui:SymbolIcon Delete20}"
+                                           Foreground="#DC2626" Padding="10,5" CornerRadius="8" Click="OnCurrentPersonDismissClick" />
                             </StackPanel>
                         </StackPanel>
                     </DockPanel>
@@ -1084,6 +1102,25 @@
                     <!-- Pet Category Filter Chips (gọn gàng ngay dưới tiêu đề Thú cưng) -->
                     <WrapPanel x:Name="PetsFilterChipsPanel" Visibility="Collapsed" Margin="0,8,0,2" />
 
+                    <!-- Active Learning: Smart Merge Suggestions for Person Detail View -->
+                    <Border x:Name="PersonSuggestionsBanner" Visibility="Collapsed" Margin="0,8,0,4" Padding="12,10" CornerRadius="10"
+                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{DynamicResource ControlElevationBorderBrush}" BorderThickness="1">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,8">
+                                <ui:Button DockPanel.Dock="Right" Icon="{ui:SymbolIcon Dismiss16}"
+                                           Appearance="Transparent" BorderThickness="0" Padding="5,3" CornerRadius="6"
+                                           ToolTip="Ẩn gợi ý" Click="OnDismissPersonSuggestionsClick" />
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ui:SymbolIcon Symbol="Sparkle20" FontSize="16" Foreground="#2563EB" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="PersonSuggestionsTitle" Text="Gợi ý học AI: Có phải cùng là người này không?"
+                                               FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </DockPanel>
+                            <WrapPanel x:Name="PersonSuggestionsWrap" Orientation="Horizontal" />
+                        </StackPanel>
+                    </Border>
+
                     <!-- Modern Fluent Popup Menu for Person Card (matching Ảnh 2 with left blue hover pill!) -->
                     <Popup x:Name="PersonCardMenuPopup" Placement="Bottom" VerticalOffset="4"
                            StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
@@ -1105,11 +1142,29 @@
                                         <TextBlock Text="Gộp với người khác..." FontSize="13.5" Foreground="#111827" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Button>
+                                <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnPopupPersonChangeCoverClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Image20" FontSize="18" Foreground="#1F2937" Margin="4,0,12,0" />
+                                        <TextBlock x:Name="PopupPersonChangeCoverText" Text="Đổi ảnh bìa..." FontSize="13.5" Foreground="#111827" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
                                 <Border Height="1" Background="#E5E7EB" Margin="8,4" />
+                                <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnPopupPersonMoveBottomClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon x:Name="PopupPersonMoveBottomIcon" Symbol="ArrowDown20" FontSize="18" Foreground="#1F2937" Margin="4,0,12,0" />
+                                        <TextBlock x:Name="PopupPersonMoveBottomText" Text="Đưa xuống cuối" FontSize="13.5" Foreground="#111827" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
                                 <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnPopupPersonToggleHideClick">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <ui:SymbolIcon x:Name="PopupPersonHideIcon" Symbol="EyeOff20" FontSize="18" Foreground="#1F2937" Margin="4,0,12,0" />
                                         <TextBlock x:Name="PopupPersonHideText" Text="Ẩn khuôn mặt này" FontSize="13.5" Foreground="#111827" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Style="{StaticResource ViewerMorePopupItemStyle}" Click="OnPopupPersonDismissClick">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:SymbolIcon Symbol="Delete20" FontSize="18" Foreground="#DC2626" Margin="4,0,12,0" />
+                                        <TextBlock x:Name="PopupPersonDismissText" Text="Loại bỏ người này" FontSize="13.5" Foreground="#DC2626" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Button>
                             </StackPanel>
@@ -1162,6 +1217,8 @@
                               PreviewMouseMove="PeopleOverviewPanel_PreviewMouseMove"
                               PreviewMouseLeftButtonUp="PeopleOverviewPanel_PreviewMouseLeftButtonUp"
                               LostMouseCapture="PeopleOverviewPanel_LostMouseCapture"
+                              ScrollChanged="PeopleOverviewPanel_ScrollChanged"
+                              SizeChanged="PeopleOverviewPanel_SizeChanged"
                               Padding="4,10,8,16">
                     <WrapPanel x:Name="PeopleCardsWrap" Orientation="Horizontal" />
                 </ScrollViewer>
@@ -1195,6 +1252,8 @@
                 <ScrollViewer x:Name="PlacesOverviewPanel" Grid.Row="2" Visibility="Collapsed"
                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                               PreviewMouseWheel="CardGridScrollViewer_PreviewMouseWheel"
+                              ScrollChanged="PlacesOverviewPanel_ScrollChanged"
+                              SizeChanged="PlacesOverviewPanel_SizeChanged"
                               Padding="0,8,4,16">
                     <WrapPanel x:Name="PlacesCardsWrap" Orientation="Horizontal" />
                 </ScrollViewer>
@@ -3619,6 +3678,11 @@
                         <ui:Button x:Name="BtnPlayLivePhoto" Style="{StaticResource ViewerTopIconButtonStyle}"
                                    Visibility="Collapsed" ToolTip="Bật chuyển động" Click="OnPlayLivePhotoClick">
                             <controls:GoogleMotionPhotoIcon x:Name="GoogleLiveMotionIcon" Foreground="White" />
+                        </ui:Button>
+
+                        <ui:Button x:Name="BtnViewerCopy" Style="{StaticResource ViewerTopIconButtonStyle}"
+                                   ToolTip="Sao chép (Ctrl+C)" Click="OnViewerCopyClick">
+                            <ui:SymbolIcon x:Name="IconViewerCopy" Symbol="Copy20" FontSize="19" Foreground="White" />
                         </ui:Button>
 
                         <ui:Button x:Name="BtnViewerZoomToggle" Style="{StaticResource ViewerTopIconButtonStyle}"

@@ -444,15 +444,23 @@ public sealed class LocalAiScanService : IDisposable
         await Task.CompletedTask;
     }
 
+    private readonly record struct FacePrototype(float[] Vector, int SupportCount, bool HasManualSupport);
+
     private sealed class FaceClusterState
     {
         public long? ExistingPersonId { get; set; }
         public bool IsProtected { get; set; }
         public double[] WeightedSum { get; }
         public float[] Centroid { get; set; }
+        public List<FacePrototype> Prototypes { get; } = new();
+        public List<MediaFaceRecord> MemberFaces { get; } = new();
+        public HashSet<long> NegativeFaceIds { get; } = new();
+        public List<float[]> NegativeEmbeddings { get; } = new();
         public HashSet<long> MediaIds { get; } = new();
         public List<long> NewlyAssignedFaceIds { get; } = new();
         public int TotalFaceCount { get; set; }
+        public int ManualFaceCount { get; set; }
+        public float AdaptiveThreshold { get; set; } = FaceClusterThreshold;
         public long BestCoverFaceId { get; set; }
         public float BestCoverScore { get; set; }
         public bool CoverChanged { get; set; }
@@ -462,6 +470,327 @@ public sealed class LocalAiScanService : IDisposable
             WeightedSum = new double[dim];
             Centroid = Array.Empty<float>();
         }
+    }
+
+    public sealed record PersonMergeSuggestion(PersonGroup Candidate, float Similarity);
+
+    private const int MaxPrototypesPerPerson = 8;
+    private const float PrototypeDiversityCutoff = 0.72f;
+    private const float AdaptiveMinThreshold = 0.44f;
+    private const float AdaptiveMinMargin = 0.06f;
+    private const float NegativeHardRejectThreshold = 0.72f;
+    private const float NegativeMargin = 0.03f;
+
+    private static void BuildClusterPrototypes(FaceClusterState state, int dim, float baseThreshold)
+    {
+        state.Prototypes.Clear();
+        state.AdaptiveThreshold = baseThreshold;
+
+        if (state.MemberFaces.Count == 0)
+            return;
+
+        // Chỉ xây dựng đa tâm cụm cho nhóm đã được xác nhận/gộp thủ công hoặc có từ 4 khuôn mặt trở lên
+        if (!state.IsProtected && state.ManualFaceCount == 0 && state.MemberFaces.Count < 4)
+            return;
+
+        // Ưu tiên chọn hạt giống từ khuôn mặt đã xác nhận thủ công và chất lượng cao
+        var ordered = state.MemberFaces
+            .OrderByDescending(f => f.IsManualOverride)
+            .ThenByDescending(ComputeFaceQuality)
+            .ToList();
+
+        var seeds = new List<float[]>(MaxPrototypesPerPerson)
+        {
+            ArcFaceRecognizer.L2Normalize(ordered[0].Embedding)
+        };
+
+        // Greedy farthest-first seeding: chỉ thêm prototype mới khi góc mặt/tuổi/đeo kính đủ khác biệt (< 0.72)
+        while (seeds.Count < MaxPrototypesPerPerson)
+        {
+            float lowestMaxSim = float.MaxValue;
+            MediaFaceRecord? farthest = null;
+
+            foreach (var f in ordered)
+            {
+                // Bỏ qua mặt chất lượng quá thấp nếu không phải do người dùng xác nhận thủ công
+                if (!f.IsManualOverride && ComputeFaceQuality(f) < 0.22f)
+                    continue;
+
+                float maxSim = -1f;
+                for (int s = 0; s < seeds.Count; s++)
+                {
+                    float sim = ArcFaceRecognizer.CosineSimilarity(f.Embedding, seeds[s]);
+                    if (sim > maxSim) maxSim = sim;
+                }
+
+                if (maxSim < lowestMaxSim)
+                {
+                    lowestMaxSim = maxSim;
+                    farthest = f;
+                }
+            }
+
+            if (farthest is null || lowestMaxSim >= PrototypeDiversityCutoff)
+                break;
+
+            seeds.Add(ArcFaceRecognizer.L2Normalize(farthest.Embedding));
+        }
+
+        if (seeds.Count <= 1)
+        {
+            state.Prototypes.Add(new FacePrototype(state.Centroid, state.TotalFaceCount, state.ManualFaceCount > 0));
+            return;
+        }
+
+        // 2 vòng tinh chỉnh Spherical K-Means có trọng số chất lượng
+        int k = seeds.Count;
+        var sums = new double[k][];
+        var counts = new int[k];
+        var hasManual = new bool[k];
+        for (int i = 0; i < k; i++)
+            sums[i] = new double[dim];
+
+        for (int iter = 0; iter < 2; iter++)
+        {
+            for (int i = 0; i < k; i++)
+            {
+                Array.Clear(sums[i], 0, dim);
+                counts[i] = 0;
+                hasManual[i] = false;
+            }
+
+            foreach (var f in ordered)
+            {
+                int bestIdx = 0;
+                float bestSim = -2f;
+                for (int s = 0; s < k; s++)
+                {
+                    float sim = ArcFaceRecognizer.CosineSimilarity(f.Embedding, seeds[s]);
+                    if (sim > bestSim)
+                    {
+                        bestSim = sim;
+                        bestIdx = s;
+                    }
+                }
+
+                float w = ComputeFaceQuality(f) * (f.IsManualOverride ? 1.5f : 1.0f);
+                var sum = sums[bestIdx];
+                for (int d = 0; d < dim; d++)
+                    sum[d] += f.Embedding[d] * w;
+                counts[bestIdx]++;
+                if (f.IsManualOverride)
+                    hasManual[bestIdx] = true;
+            }
+
+            for (int i = 0; i < k; i++)
+            {
+                if (counts[i] > 0)
+                    seeds[i] = NormalizeDoubleToFloat(sums[i]);
+            }
+        }
+
+        for (int i = 0; i < k; i++)
+        {
+            if (counts[i] > 0)
+                state.Prototypes.Add(new FacePrototype(seeds[i], counts[i], hasManual[i]));
+        }
+
+        // Ngưỡng thích nghi theo từng người đã xác nhận: đo phân vị 15% độ khớp nội bộ của chính người đó
+        if ((state.IsProtected || state.ManualFaceCount >= 4) && ordered.Count >= 6)
+        {
+            var selfSims = new List<float>(ordered.Count);
+            foreach (var f in ordered)
+            {
+                float best = ArcFaceRecognizer.CosineSimilarity(f.Embedding, state.Centroid);
+                for (int p = 0; p < state.Prototypes.Count; p++)
+                {
+                    var proto = state.Prototypes[p];
+                    if (proto.SupportCount < 2 && !proto.HasManualSupport) continue;
+                    float ps = ArcFaceRecognizer.CosineSimilarity(f.Embedding, proto.Vector);
+                    if (ps > best) best = ps;
+                }
+                selfSims.Add(best);
+            }
+            selfSims.Sort();
+            int p15Idx = Math.Clamp((int)(selfSims.Count * 0.15), 0, selfSims.Count - 1);
+            float p15 = selfSims[p15Idx];
+            state.AdaptiveThreshold = Math.Clamp(p15 - 0.02f, AdaptiveMinThreshold, baseThreshold);
+        }
+    }
+
+    private static float ComputeSimilarityToCluster(float[] emb, FaceClusterState c)
+    {
+        float best = ArcFaceRecognizer.CosineSimilarity(emb, c.Centroid);
+        for (int i = 0; i < c.Prototypes.Count; i++)
+        {
+            var proto = c.Prototypes[i];
+            float s = ArcFaceRecognizer.CosineSimilarity(emb, proto.Vector);
+            if (!proto.HasManualSupport && proto.SupportCount < 2)
+                s -= 0.02f;
+            if (s > best)
+                best = s;
+        }
+        return best;
+    }
+
+    private static float ComputeClusterPairSimilarity(FaceClusterState a, FaceClusterState b)
+    {
+        float best = ArcFaceRecognizer.CosineSimilarity(a.Centroid, b.Centroid);
+        // Nếu 1 trong 2 cụm đã được người dùng xác nhận/gộp tay, so thêm với các tâm cụm con (đa góc mặt/tuổi)
+        if (a.IsProtected && a.Prototypes.Count > 1)
+        {
+            for (int i = 0; i < a.Prototypes.Count; i++)
+            {
+                var p = a.Prototypes[i];
+                if (!p.HasManualSupport && p.SupportCount < 2) continue;
+                float s = ArcFaceRecognizer.CosineSimilarity(p.Vector, b.Centroid);
+                if (s > best) best = s;
+            }
+        }
+        if (b.IsProtected && b.Prototypes.Count > 1)
+        {
+            for (int i = 0; i < b.Prototypes.Count; i++)
+            {
+                var p = b.Prototypes[i];
+                if (!p.HasManualSupport && p.SupportCount < 2) continue;
+                float s = ArcFaceRecognizer.CosineSimilarity(p.Vector, a.Centroid);
+                if (s > best) best = s;
+            }
+        }
+        return best;
+    }
+
+    private static bool IsBlockedByNegativeFeedback(long faceId, float[] emb, float positiveSim, FaceClusterState c)
+    {
+        if (faceId > 0 && c.NegativeFaceIds.Contains(faceId))
+            return true;
+
+        for (int i = 0; i < c.NegativeEmbeddings.Count; i++)
+        {
+            float negSim = ArcFaceRecognizer.CosineSimilarity(emb, c.NegativeEmbeddings[i]);
+            if (negSim >= NegativeHardRejectThreshold || negSim >= positiveSim - NegativeMargin)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasNegativeClusterConflict(FaceClusterState a, FaceClusterState b, float pairSim)
+    {
+        if (a.NegativeFaceIds.Count > 0)
+        {
+            foreach (var f in b.MemberFaces)
+                if (a.NegativeFaceIds.Contains(f.Id))
+                    return true;
+            if (IsBlockedByNegativeFeedback(0, b.Centroid, pairSim, a))
+                return true;
+        }
+
+        if (b.NegativeFaceIds.Count > 0)
+        {
+            foreach (var f in a.MemberFaces)
+                if (b.NegativeFaceIds.Contains(f.Id))
+                    return true;
+            if (IsBlockedByNegativeFeedback(0, a.Centroid, pairSim, b))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Tìm các nhóm người khác có khả năng cùng là một người với personId (dựa trên Đa tâm cụm & Phản hồi âm)
+    /// để hiển thị thanh gợi ý Active Learning "Có phải cùng là [Tên] không?".
+    /// </summary>
+    public List<PersonMergeSuggestion> FindMergeSuggestionsForPerson(long personId, int maxSuggestions = 5)
+    {
+        var allFaces = _repo.GetAllFacesForClustering();
+        if (allFaces.Count == 0)
+            return new List<PersonMergeSuggestion>();
+
+        int dim = allFaces.FirstOrDefault(f => f.Embedding.Length > 0)?.Embedding.Length ?? 0;
+        if (dim == 0)
+            return new List<PersonMergeSuggestion>();
+
+        var negativeMap = _repo.GetAllPersonNegativeFaces();
+        var protectedPids = _repo.GetProtectedPersonIds();
+        var faceById = new Dictionary<long, MediaFaceRecord>(allFaces.Count);
+        var clusterByPid = new Dictionary<long, FaceClusterState>();
+
+        foreach (var f in allFaces)
+        {
+            faceById[f.Id] = f;
+            if (!f.PersonId.HasValue || f.Embedding.Length != dim)
+                continue;
+
+            long pid = f.PersonId.Value;
+            if (!clusterByPid.TryGetValue(pid, out var state))
+            {
+                state = new FaceClusterState(dim)
+                {
+                    ExistingPersonId = pid,
+                    IsProtected = protectedPids.Contains(pid)
+                };
+                clusterByPid[pid] = state;
+            }
+
+            float q = ComputeFaceQuality(f);
+            for (int i = 0; i < dim; i++)
+                state.WeightedSum[i] += f.Embedding[i] * q;
+            state.MediaIds.Add(f.MediaId);
+            state.MemberFaces.Add(f);
+            state.TotalFaceCount++;
+            if (f.IsManualOverride)
+                state.ManualFaceCount++;
+        }
+
+        if (!clusterByPid.TryGetValue(personId, out var targetState) || targetState.TotalFaceCount == 0)
+            return new List<PersonMergeSuggestion>();
+
+        foreach (var (pid, state) in clusterByPid)
+        {
+            state.Centroid = NormalizeDoubleToFloat(state.WeightedSum);
+            if (negativeMap.TryGetValue(pid, out var negIds))
+            {
+                foreach (long fid in negIds)
+                {
+                    state.NegativeFaceIds.Add(fid);
+                    if (state.NegativeEmbeddings.Count < 64 && faceById.TryGetValue(fid, out var nf) && nf.Embedding.Length == dim)
+                        state.NegativeEmbeddings.Add(nf.Embedding);
+                }
+            }
+        }
+
+        BuildClusterPrototypes(targetState, dim, FaceClusterThreshold);
+
+        var peopleGroups = _repo.GetPeopleGroups(includeHidden: false, includeSingletons: true);
+        var suggestions = new List<PersonMergeSuggestion>();
+
+        foreach (var pg in peopleGroups)
+        {
+            if (pg.Id == personId || pg.IsHidden)
+                continue;
+            // Không gợi ý gộp 2 người đã được đặt tên rõ ràng khác nhau
+            if (!string.IsNullOrWhiteSpace(pg.Name))
+                continue;
+            if (!clusterByPid.TryGetValue(pg.Id, out var candState))
+                continue;
+
+            float sim = ComputeSimilarityToCluster(candState.Centroid, targetState);
+            if (sim < 0.39f)
+                continue;
+            if (HasNegativeClusterConflict(targetState, candState, sim))
+                continue;
+            if (HasSamePhotoConflict(targetState.MediaIds, candState.MediaIds, sim))
+                continue;
+
+            suggestions.Add(new PersonMergeSuggestion(pg, sim));
+        }
+
+        return suggestions
+            .OrderByDescending(s => s.Similarity)
+            .ThenByDescending(s => s.Candidate.MediaCount)
+            .Take(maxSuggestions)
+            .ToList();
     }
 
     private static float ComputeFaceQuality(MediaFaceRecord f)
@@ -530,12 +859,15 @@ public sealed class LocalAiScanService : IDisposable
             return (0, 0);
 
         var protectedPids = _repo.GetProtectedPersonIds();
+        var negativeMap = _repo.GetAllPersonNegativeFaces();
+        var faceById = new Dictionary<long, MediaFaceRecord>(allFaces.Count);
         var clusterByPid = new Dictionary<long, FaceClusterState>();
         var clusters = new List<FaceClusterState>();
 
-        // 1. Khôi phục trạng thái tâm cụm có trọng số từ các nhóm người đã có trong DB
+        // 1. Khôi phục trạng thái tâm cụm có trọng số + đa tâm cụm (Prototypes) + phản hồi âm từ DB
         foreach (var f in allFaces)
         {
+            faceById[f.Id] = f;
             if (!f.PersonId.HasValue || f.Embedding.Length != dim)
                 continue;
 
@@ -555,7 +887,10 @@ public sealed class LocalAiScanService : IDisposable
             for (int i = 0; i < dim; i++)
                 state.WeightedSum[i] += f.Embedding[i] * q;
             state.MediaIds.Add(f.MediaId);
+            state.MemberFaces.Add(f);
             state.TotalFaceCount++;
+            if (f.IsManualOverride)
+                state.ManualFaceCount++;
             if (q > state.BestCoverScore)
             {
                 state.BestCoverScore = q;
@@ -564,7 +899,19 @@ public sealed class LocalAiScanService : IDisposable
         }
 
         foreach (var c in clusters)
+        {
             c.Centroid = NormalizeDoubleToFloat(c.WeightedSum);
+            if (c.ExistingPersonId.HasValue && negativeMap.TryGetValue(c.ExistingPersonId.Value, out var negIds))
+            {
+                foreach (long fid in negIds)
+                {
+                    c.NegativeFaceIds.Add(fid);
+                    if (c.NegativeEmbeddings.Count < 64 && faceById.TryGetValue(fid, out var nf) && nf.Embedding.Length == dim)
+                        c.NegativeEmbeddings.Add(nf.Embedding);
+                }
+            }
+            BuildClusterPrototypes(c, dim, similarityThreshold);
+        }
 
         var unassigned = allFaces
             .Where(f => !f.PersonId.HasValue && !f.IsManualOverride && f.Embedding.Length == dim)
@@ -583,29 +930,45 @@ public sealed class LocalAiScanService : IDisposable
         int assignedCount = 0;
         float coreUpdateThreshold = MathF.Max(similarityThreshold + 0.04f, CoreCentroidUpdateThreshold);
 
-        // 2. Pha 1: Gom nhóm khuôn mặt chất lượng tốt (Core) với ràng buộc Cannot-Link (cùng ảnh)
+        // 2. Pha 1: Gom nhóm khuôn mặt chất lượng tốt (Core) với Đa tâm cụm + Phản hồi âm + Ngưỡng thích nghi + Cannot-Link
         foreach (var face in coreUnassigned)
         {
             float q = ComputeFaceQuality(face);
             FaceClusterState? bestCluster = null;
-            float bestSim = similarityThreshold;
+            float bestSim = -1f;
+            float secondBestSim = -1f;
 
             foreach (var c in clusters)
             {
-                float sim = ArcFaceRecognizer.CosineSimilarity(face.Embedding, c.Centroid);
-                if (sim < bestSim)
+                float sim = ComputeSimilarityToCluster(face.Embedding, c);
+                if (sim < AdaptiveMinThreshold)
                     continue;
                 if (c.MediaIds.Contains(face.MediaId) && sim < SamePhotoOverrideThreshold)
                     continue;
+                if (IsBlockedByNegativeFeedback(face.Id, face.Embedding, sim, c))
+                    continue;
 
-                bestSim = sim;
-                bestCluster = c;
+                if (sim > bestSim)
+                {
+                    secondBestSim = bestSim;
+                    bestSim = sim;
+                    bestCluster = c;
+                }
+                else if (sim > secondBestSim)
+                {
+                    secondBestSim = sim;
+                }
             }
 
-            if (bestCluster is not null)
+            bool matched = bestCluster is not null
+                && (bestSim >= similarityThreshold
+                    || (bestSim >= bestCluster.AdaptiveThreshold && (bestSim - secondBestSim) >= AdaptiveMinMargin));
+
+            if (matched && bestCluster is not null)
             {
                 bestCluster.NewlyAssignedFaceIds.Add(face.Id);
                 bestCluster.MediaIds.Add(face.MediaId);
+                bestCluster.MemberFaces.Add(face);
                 bestCluster.TotalFaceCount++;
 
                 // Chỉ cập nhật tâm cụm khi khuôn mặt đủ khớp, tránh ảnh góc nghiêng làm trôi tâm cụm
@@ -631,12 +994,14 @@ public sealed class LocalAiScanService : IDisposable
                     IsProtected = false,
                     TotalFaceCount = 1,
                     BestCoverFaceId = face.Id,
-                    BestCoverScore = q
+                    BestCoverScore = q,
+                    AdaptiveThreshold = similarityThreshold
                 };
                 for (int i = 0; i < dim; i++)
                     created.WeightedSum[i] = face.Embedding[i] * q;
                 created.Centroid = ArcFaceRecognizer.L2Normalize(face.Embedding);
                 created.MediaIds.Add(face.MediaId);
+                created.MemberFaces.Add(face);
                 created.NewlyAssignedFaceIds.Add(face.Id);
                 clusters.Add(created);
             }
@@ -663,11 +1028,11 @@ public sealed class LocalAiScanService : IDisposable
 
             for (int i = 0; i < n; i++)
             {
-                var ci = clusters[i].Centroid;
+                var ci = clusters[i];
                 int row = i * n;
                 for (int j = i + 1; j < n; j++)
                 {
-                    float s = ArcFaceRecognizer.CosineSimilarity(ci, clusters[j].Centroid);
+                    float s = ComputeClusterPairSimilarity(ci, clusters[j]);
                     simMatrix[row + j] = s;
                     simMatrix[j * n + i] = s;
                 }
@@ -703,6 +1068,8 @@ public sealed class LocalAiScanService : IDisposable
 
                         if (HasSamePhotoConflict(ci.MediaIds, cj.MediaIds, sim))
                             continue;
+                        if (HasNegativeClusterConflict(ci, cj, sim))
+                            continue;
 
                         bestPairSim = sim;
                         bestI = i;
@@ -729,8 +1096,21 @@ public sealed class LocalAiScanService : IDisposable
                     target.WeightedSum[k] += source.WeightedSum[k];
                 target.Centroid = NormalizeDoubleToFloat(target.WeightedSum);
                 target.MediaIds.UnionWith(source.MediaIds);
+                target.MemberFaces.AddRange(source.MemberFaces);
+                target.NegativeFaceIds.UnionWith(source.NegativeFaceIds);
+                if (source.NegativeEmbeddings.Count > 0 && target.NegativeEmbeddings.Count < 64)
+                {
+                    foreach (var ne in source.NegativeEmbeddings)
+                    {
+                        if (target.NegativeEmbeddings.Count >= 64) break;
+                        target.NegativeEmbeddings.Add(ne);
+                    }
+                }
                 target.TotalFaceCount += source.TotalFaceCount;
+                target.ManualFaceCount += source.ManualFaceCount;
                 target.NewlyAssignedFaceIds.AddRange(source.NewlyAssignedFaceIds);
+                if (target.IsProtected)
+                    BuildClusterPrototypes(target, dim, similarityThreshold);
 
                 if (source.BestCoverScore > target.BestCoverScore && !target.IsProtected)
                 {
@@ -756,12 +1136,11 @@ public sealed class LocalAiScanService : IDisposable
                 mergeCount++;
 
                 // Chỉ tính lại 1 hàng/cột của targetIdx trong ma trận tương đồng (~0.1ms)
-                var tCent = target.Centroid;
                 int tRow = targetIdx * n;
                 for (int k = 0; k < n; k++)
                 {
                     if (!active[k] || k == targetIdx) continue;
-                    float s = ArcFaceRecognizer.CosineSimilarity(tCent, clusters[k].Centroid);
+                    float s = ComputeClusterPairSimilarity(target, clusters[k]);
                     simMatrix[tRow + k] = s;
                     simMatrix[k * n + targetIdx] = s;
                 }
@@ -775,21 +1154,36 @@ public sealed class LocalAiScanService : IDisposable
         foreach (var face in auxUnassigned)
         {
             FaceClusterState? bestCluster = null;
-            float bestSim = auxThreshold;
+            float bestSim = -1f;
+            float secondBestSim = -1f;
 
             foreach (var c in clusters)
             {
-                float sim = ArcFaceRecognizer.CosineSimilarity(face.Embedding, c.Centroid);
-                if (sim < bestSim)
+                float sim = ComputeSimilarityToCluster(face.Embedding, c);
+                if (sim < AdaptiveMinThreshold)
                     continue;
                 if (c.MediaIds.Contains(face.MediaId) && sim < SamePhotoOverrideThreshold)
                     continue;
+                if (IsBlockedByNegativeFeedback(face.Id, face.Embedding, sim, c))
+                    continue;
 
-                bestSim = sim;
-                bestCluster = c;
+                if (sim > bestSim)
+                {
+                    secondBestSim = bestSim;
+                    bestSim = sim;
+                    bestCluster = c;
+                }
+                else if (sim > secondBestSim)
+                {
+                    secondBestSim = sim;
+                }
             }
 
-            if (bestCluster is not null)
+            bool matched = bestCluster is not null
+                && (bestSim >= auxThreshold
+                    || (bestSim >= bestCluster.AdaptiveThreshold && (bestSim - secondBestSim) >= AdaptiveMinMargin));
+
+            if (matched && bestCluster is not null)
             {
                 bestCluster.NewlyAssignedFaceIds.Add(face.Id);
                 bestCluster.MediaIds.Add(face.MediaId);

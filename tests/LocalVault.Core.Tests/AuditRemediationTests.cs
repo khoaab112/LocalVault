@@ -130,7 +130,7 @@ public sealed class AuditRemediationTests : IDisposable
     public void LV010_V13IndexesExist_And_FindActiveBySha256_MatchesLiveVideoSha256()
     {
         using var session = OpenVault("lv010");
-        Assert.Equal(13, SchemaMigrator.LatestSchemaVersion);
+        Assert.True(SchemaMigrator.LatestSchemaVersion >= 13);
 
         using (var conn = session.ConnectionFactory.OpenConnection())
         using (var cmd = conn.CreateCommand())
